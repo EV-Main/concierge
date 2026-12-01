@@ -38,6 +38,12 @@ pub enum ConciergeError {
 	#[error("concierge failed ({code:?}): {message}")]
 	Failed { code: Code, message: String },
 }
+impl ConciergeError {
+	/// Whether retrying the same call later may succeed.
+	pub fn is_transient(&self) -> bool {
+		matches!(self, Self::Unavailable(_))
+	}
+}
 
 impl From<Status> for ConciergeError {
 	fn from(status: Status) -> Self {
@@ -58,12 +64,5 @@ impl From<Status> for ConciergeError {
 			| Code::Internal
 			| Code::DataLoss => Self::Failed { code, message },
 		}
-	}
-}
-
-impl ConciergeError {
-	/// Whether retrying the same call later may succeed.
-	pub fn is_transient(&self) -> bool {
-		matches!(self, Self::Unavailable(_))
 	}
 }

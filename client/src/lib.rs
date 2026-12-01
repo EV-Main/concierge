@@ -11,6 +11,8 @@
 //!   [`ConciergeClient::publish_scope_catalog`] (approval kinds and notification topics).
 //! - The direction's own inbox (`ScopeInboxService`): reads by `user_id` under the client
 //!   credential alone, writes with the user's access token as well — see [`inbox`].
+//! - A staff user's connections (`ConnectionService`): their GitHub login, and a token to act
+//!   on GitHub as them — see [`connections`].
 //!
 //! The client secret authenticates the server-to-server calls: in the request body for
 //! the `AuthService` ones (their wire says so), as `x-ev-client-id` + `authorization:
@@ -31,20 +33,22 @@
 //! let me = concierge.get_me(&tokens.access_token).await?;
 //! ```
 
+pub mod connections;
 mod error;
 pub mod inbox;
 mod pkce;
 
 use std::time::Duration;
 
+pub use connections::{ConnectionToken, ConnectionUnusable};
 pub use error::ConciergeError;
 pub use evconcierge_contracts::concierge::v1 as proto;
 pub use inbox::{DEFAULT_INBOX_LIMIT, InboxQuery, MarkRead};
 pub use pkce::{Authorize, PkceVerifier, Prompt, random_state};
 use proto::{
 	CatalogAlias, ClientTokenResponse, ExchangeCodeRequest, GetMeRequest, PublishCatalogRequest, PublishScopeCatalogRequest, RefreshClientTokenRequest, UserProfile,
-	auth_service_client::AuthServiceClient, scope_catalog_service_client::ScopeCatalogServiceClient, scope_inbox_service_client::ScopeInboxServiceClient,
-	user_directory_client::UserDirectoryClient,
+	auth_service_client::AuthServiceClient, connection_service_client::ConnectionServiceClient, scope_catalog_service_client::ScopeCatalogServiceClient,
+	scope_inbox_service_client::ScopeInboxServiceClient, user_directory_client::UserDirectoryClient,
 };
 use tonic::{
 	Request,
@@ -177,18 +181,12 @@ pub struct ConciergeClient {
 	directory: UserDirectoryClient<Channel>,
 	scope_catalog: ScopeCatalogServiceClient<Channel>,
 	inbox: ScopeInboxServiceClient<Channel>,
+	connections_service: ConnectionServiceClient<Channel>,
 	client_id: String,
 	client_secret: String,
 	client_id_header: AsciiMetadataValue,
 	bearer_header: AsciiMetadataValue,
 }
-
-impl std::fmt::Debug for ConciergeClient {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("ConciergeClient").field("client_id", &self.client_id).finish_non_exhaustive()
-	}
-}
-
 impl ConciergeClient {
 	pub fn connect_lazy(config: ClientConfig) -> Result<Self, ConciergeError> {
 		let channel = Endpoint::from_shared(config.endpoint.clone())
@@ -211,7 +209,8 @@ impl ConciergeClient {
 			auth: AuthServiceClient::new(channel.clone()),
 			directory: UserDirectoryClient::new(channel.clone()),
 			scope_catalog: ScopeCatalogServiceClient::new(channel.clone()),
-			inbox: ScopeInboxServiceClient::new(channel),
+			inbox: ScopeInboxServiceClient::new(channel.clone()),
+			connections_service: ConnectionServiceClient::new(channel),
 			client_id,
 			client_secret,
 			client_id_header,
@@ -301,6 +300,12 @@ impl ConciergeClient {
 		metadata.insert("x-ev-client-id", self.client_id_header.clone());
 		metadata.insert("authorization", self.bearer_header.clone());
 		request
+	}
+}
+
+impl std::fmt::Debug for ConciergeClient {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("ConciergeClient").field("client_id", &self.client_id).finish_non_exhaustive()
 	}
 }
 
