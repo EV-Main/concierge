@@ -3,7 +3,12 @@
 //! a trait object. Every arm runs authorization code + PKCE (S256) and answers the same
 //! [`OAuthIdentity`]; what an identity opens is the directory's decision, not this one's.
 
-use crate::{AuthError, config::OAuthClientConfig, github::GithubOauth, google::GoogleOauth};
+use crate::{
+	AuthError,
+	config::OAuthClientConfig,
+	github::{Delegation, GithubOauth},
+	google::GoogleOauth,
+};
 
 /// What a provider vouched for. Primitive on purpose: this crate stays free of `domain`.
 #[derive(Clone, Debug)]
@@ -13,6 +18,11 @@ pub struct OAuthIdentity {
 	pub email: String,
 	/// The provider says it verified the mailbox.
 	pub email_verified: bool,
+	/// The provider's handle for the person, where it has one (GitHub).
+	pub login: Option<String>,
+	pub display_name: Option<String>,
+	/// The grant to act as the person, where the provider gives one this plane keeps (GitHub).
+	pub delegation: Option<Delegation>,
 }
 
 pub enum OAuthProvider {

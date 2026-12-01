@@ -141,6 +141,9 @@ impl GoogleOauth {
 			subject: claims.sub,
 			email,
 			email_verified: claims.email_verified.unwrap_or(false),
+			login: None,
+			display_name: None,
+			delegation: None,
 		})
 	}
 
