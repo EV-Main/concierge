@@ -26,6 +26,7 @@ alias!(SA_ADMIN = "sa:admin", [Leads::Read, Leads::Edit, Sources::Manage], deleg
 #[test]
 fn derived_names_and_may() {
 	assert_eq!(Leads::Edit.as_str(), "sa:work:leads:edit");
+	assert_eq!(SA_EVERYONE.members, [Own::Payments.as_str()]);
 	assert_eq!(SA_OPERATOR.members, ["sa:work:leads:read", "sa:work:leads:edit"]);
 	let held: PermissionSet = SA_OPERATOR.members.iter().copied().collect();
 	assert!(held.may(Leads::Read));
