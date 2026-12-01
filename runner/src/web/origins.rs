@@ -45,33 +45,12 @@ impl DevOrigins {
 	}
 }
 
-/// Exactly `http://<loopback host>:<port>`, nothing after the port.
-fn is_loopback_origin(raw: &str) -> bool {
-	let Some(authority) = raw.strip_prefix("http://") else {
-		return false;
-	};
-	["localhost:", "127.0.0.1:"].iter().any(|host| {
-		authority.strip_prefix(host).is_some_and(|port| {
-			(1..=5).contains(&port.len()) && !port.starts_with('0') && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u32>().is_ok_and(|p| p <= u32::from(u16::MAX))
-		})
-	})
-}
-
 /// The origins of every scope that still signs people in, each with the paths an OAuth
 /// sign-in may land on there.
 #[derive(Clone, Debug, Default)]
 pub struct ScopeOrigins {
 	scopes: Vec<ScopeHosts>,
 }
-
-#[derive(Clone, Debug)]
-struct ScopeHosts {
-	id: String,
-	namespace: String,
-	origins: Vec<String>,
-	return_paths: Vec<String>,
-}
-
 impl ScopeOrigins {
 	pub fn none() -> Self {
 		Self::default()
@@ -135,6 +114,26 @@ impl ScopeOrigins {
 				.any(|origin| raw.strip_prefix(origin.as_str()).is_some_and(|path| scope.return_paths.iter().any(|p| p == path)))
 		})
 	}
+}
+
+/// Exactly `http://<loopback host>:<port>`, nothing after the port.
+fn is_loopback_origin(raw: &str) -> bool {
+	let Some(authority) = raw.strip_prefix("http://") else {
+		return false;
+	};
+	["localhost:", "127.0.0.1:"].iter().any(|host| {
+		authority.strip_prefix(host).is_some_and(|port| {
+			(1..=5).contains(&port.len()) && !port.starts_with('0') && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u32>().is_ok_and(|p| p <= u32::from(u16::MAX))
+		})
+	})
+}
+
+#[derive(Clone, Debug)]
+struct ScopeHosts {
+	id: String,
+	namespace: String,
+	origins: Vec<String>,
+	return_paths: Vec<String>,
 }
 
 #[cfg(test)]

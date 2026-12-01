@@ -22,7 +22,10 @@
 //! and a replay — the one event here that means somebody else holds a user's credential —
 //! goes out at `error!`, which is Sentry.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+	collections::{BTreeMap, HashMap},
+	sync::Arc,
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use color_eyre::eyre::{Result, bail, ensure};
@@ -92,16 +95,6 @@ pub fn parse_dev_redirects(raw: &str, production: bool) -> Result<HashMap<String
 	Ok(extras)
 }
 
-/// A redirect URI this plane will ever send a code to: absolute, no fragment (a code in a
-/// fragment is where the client cannot read it and scripts can), no whitespace, no
-/// userinfo, no backslash (browsers read it as `/`, which moves the host).
-fn valid_redirect_shape(uri: &str) -> bool {
-	let rest = uri.strip_prefix("https://").or_else(|| uri.strip_prefix("http://"));
-	let Some(rest) = rest else { return false };
-	let authority = rest.split(['/', '?']).next().unwrap_or("");
-	!authority.is_empty() && !authority.contains('@') && !uri.contains('#') && !uri.contains('\\') && !uri.chars().any(char::is_whitespace)
-}
-
 /// Refuse to serve a registry row that would redirect somewhere it should not.
 pub fn check_registered_redirects(client: &ClientRecord) -> Result<()> {
 	for uri in &client.redirect_uris {
@@ -114,10 +107,6 @@ pub fn check_registered_redirects(client: &ClientRecord) -> Result<()> {
 	Ok(())
 }
 
-fn sha256(input: &[u8]) -> [u8; 32] {
-	Sha256::digest(input).into()
-}
-
 /// The S256 challenge of a PKCE verifier (RFC 7636 §4.2).
 pub fn s256_challenge(verifier: &str) -> String {
 	URL_SAFE_NO_PAD.encode(sha256(verifier.as_bytes()))
@@ -126,21 +115,6 @@ pub fn s256_challenge(verifier: &str) -> String {
 /// A syntactically valid S256 challenge: base64url of 32 bytes, no padding.
 pub fn is_s256_challenge(challenge: &str) -> bool {
 	challenge.len() == 43 && challenge.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-/// A PKCE verifier of the RFC's shape: 43-128 unreserved characters.
-fn is_pkce_verifier(verifier: &str) -> bool {
-	(43..=128).contains(&verifier.len()) && verifier.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
-}
-
-fn random_secret() -> String {
-	let mut buf = [0u8; 32];
-	getrandom::fill(&mut buf).expect("CSPRNG unavailable");
-	URL_SAFE_NO_PAD.encode(buf)
-}
-
-fn now_secs() -> i64 {
-	std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 /// Whether a user may be signed into a client right now.
@@ -170,7 +144,6 @@ pub struct RelyingParties {
 	/// `RP_DEV_REDIRECT_URIS`, already refused in production.
 	dev_redirects: HashMap<String, Vec<String>>,
 }
-
 impl RelyingParties {
 	pub fn new(repo: Arc<dyn RelyingPartyRepository>, users: Arc<dyn UserDirectoryRepository>, grants: Arc<dyn GrantRepository>, dev_redirects: HashMap<String, Vec<String>>) -> Self {
 		Self { repo, users, grants, dev_redirects }
@@ -312,8 +285,8 @@ impl RelyingParties {
 				publication.version
 			)));
 		}
-		let mut aliases = std::collections::BTreeMap::new();
-		let mut delegations = std::collections::BTreeMap::new();
+		let mut aliases = BTreeMap::new();
+		let mut delegations = BTreeMap::new();
 		for alias in publication.aliases {
 			if !alias.delegates.is_empty() {
 				delegations.insert(alias.name.clone(), alias.delegates.into_iter().collect());
@@ -484,6 +457,54 @@ impl RelyingParties {
 	}
 }
 
+/// The inbound authenticator for relying parties' access tokens, mounted as the
+/// restricted half of the gRPC auth layer (`AuthLayer::with_restricted`) on `GetMe`
+/// alone.
+///
+/// A signature and an unexpired `exp` are not enough here: such a token is held by a
+/// backend on another origin, and "revoke" has to mean now. Its `jti` names the refresh
+/// family it was minted under, and a family that is revoked (a replayed code, a reused
+/// refresh token, a suspension, a token_version bump seen at refresh) ends it on the spot.
+#[derive(Clone)]
+pub struct ClientTokenAuthenticator {
+	verifier: Verifier,
+	relying_parties: Arc<RelyingParties>,
+}
+impl ClientTokenAuthenticator {
+	pub fn new(verifier: Verifier, relying_parties: Arc<RelyingParties>) -> Self {
+		Self { verifier, relying_parties }
+	}
+}
+
+/// A redirect URI this plane will ever send a code to: absolute, no fragment (a code in a
+/// fragment is where the client cannot read it and scripts can), no whitespace, no
+/// userinfo, no backslash (browsers read it as `/`, which moves the host).
+fn valid_redirect_shape(uri: &str) -> bool {
+	let rest = uri.strip_prefix("https://").or_else(|| uri.strip_prefix("http://"));
+	let Some(rest) = rest else { return false };
+	let authority = rest.split(['/', '?']).next().unwrap_or("");
+	!authority.is_empty() && !authority.contains('@') && !uri.contains('#') && !uri.contains('\\') && !uri.chars().any(char::is_whitespace)
+}
+
+fn sha256(input: &[u8]) -> [u8; 32] {
+	Sha256::digest(input).into()
+}
+
+/// A PKCE verifier of the RFC's shape: 43-128 unreserved characters.
+fn is_pkce_verifier(verifier: &str) -> bool {
+	(43..=128).contains(&verifier.len()) && verifier.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+fn random_secret() -> String {
+	let mut buf = [0u8; 32];
+	getrandom::fill(&mut buf).expect("CSPRNG unavailable");
+	URL_SAFE_NO_PAD.encode(buf)
+}
+
+fn now_secs() -> i64 {
+	std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
 impl CodeOutcome {
 	fn label(&self) -> &'static str {
 		match self {
@@ -533,26 +554,6 @@ impl ClientGrants for RelyingParties {
 
 	fn publish_catalog(&self, publication: CatalogPublication) -> BoxFuture<'_, Result<(), ClientGrantError>> {
 		Box::pin(self.publish(publication))
-	}
-}
-
-/// The inbound authenticator for relying parties' access tokens, mounted as the
-/// restricted half of the gRPC auth layer (`AuthLayer::with_restricted`) on `GetMe`
-/// alone.
-///
-/// A signature and an unexpired `exp` are not enough here: such a token is held by a
-/// backend on another origin, and "revoke" has to mean now. Its `jti` names the refresh
-/// family it was minted under, and a family that is revoked (a replayed code, a reused
-/// refresh token, a suspension, a token_version bump seen at refresh) ends it on the spot.
-#[derive(Clone)]
-pub struct ClientTokenAuthenticator {
-	verifier: Verifier,
-	relying_parties: Arc<RelyingParties>,
-}
-
-impl ClientTokenAuthenticator {
-	pub fn new(verifier: Verifier, relying_parties: Arc<RelyingParties>) -> Self {
-		Self { verifier, relying_parties }
 	}
 }
 

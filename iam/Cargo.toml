@@ -12,7 +12,7 @@ catalog = ["dep:inventory"]
 ts = ["catalog", "dep:ev", "dep:serde_json"]
 
 [dependencies]
-concierge_iam_derive = { workspace = true }
+concierge_iam_derive.workspace = true
 ev = { workspace = true, features = ["ts_gen"], optional = true }
 inventory = { workspace = true, optional = true }
 serde.workspace = true

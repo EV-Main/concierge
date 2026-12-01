@@ -12,11 +12,16 @@
 //! enforced here, `bank:*` enforced by the money plane. Every check asks [`Role::may`];
 //! nothing compares seats by rank.
 
+use bank::*;
 use concierge_iam::{Permission, alias};
 use serde::{Deserialize, Serialize};
 use strum::{EnumString, IntoStaticStr, VariantArray};
 
 use crate::error::DomainError;
+
+/// Orders what each seat's `bank:*` set means across binaries: a running older binary must
+/// not overwrite a newer meaning. Bump it whenever any [`Role::bank_permissions`] changes.
+pub const SEAT_GENERATION: u32 = 2;
 
 /// The platform-wide seat. `Investor` is the default (every provisioned user). Written
 /// only by governance; what a seat may do is [`Role::permissions`].
@@ -42,6 +47,27 @@ impl Role {
 	/// row never quietly grants or drops privilege.
 	pub fn parse(raw: &str) -> Result<Self, DomainError> {
 		raw.parse().map_err(|_| DomainError::Validation(format!("unknown role: {raw}")))
+	}
+
+	/// The concrete permissions this seat holds: `concierge:*`, `iam:*` and `bank:*`.
+	pub fn permissions(self) -> &'static [&'static str] {
+		match self {
+			Self::Investor => SEAT_INVESTOR.members,
+			Self::Operator => SEAT_OPERATOR.members,
+			Self::Admin => SEAT_ADMIN.members,
+			Self::Owner => SEAT_OWNER.members,
+		}
+	}
+
+	pub fn may(self, permission: impl Permission) -> bool {
+		self.permissions().contains(&permission.as_str())
+	}
+
+	/// The `bank:*` part of [`Self::permissions`], sorted: what the money plane mirrors.
+	pub fn bank_permissions(self) -> Vec<&'static str> {
+		let mut bank: Vec<_> = self.permissions().iter().copied().filter(|p| p.starts_with("bank:")).collect();
+		bank.sort_unstable();
+		bank
 	}
 }
 
@@ -209,8 +235,6 @@ pub mod bank {
 	}
 }
 
-use bank::*;
-
 // What a seat means, as separation of duties: an operator views and never acts, an admin
 // does every act except granting seats, an owner does everything. Every seat is an account
 // first, so each holds what an investor does over its own record.
@@ -313,33 +337,6 @@ alias!(
 	]
 );
 
-/// Orders what each seat's `bank:*` set means across binaries: a running older binary must
-/// not overwrite a newer meaning. Bump it whenever any [`Role::bank_permissions`] changes.
-pub const SEAT_GENERATION: u32 = 2;
-
-impl Role {
-	/// The concrete permissions this seat holds: `concierge:*`, `iam:*` and `bank:*`.
-	pub fn permissions(self) -> &'static [&'static str] {
-		match self {
-			Self::Investor => SEAT_INVESTOR.members,
-			Self::Operator => SEAT_OPERATOR.members,
-			Self::Admin => SEAT_ADMIN.members,
-			Self::Owner => SEAT_OWNER.members,
-		}
-	}
-
-	pub fn may(self, permission: impl Permission) -> bool {
-		self.permissions().contains(&permission.as_str())
-	}
-
-	/// The `bank:*` part of [`Self::permissions`], sorted: what the money plane mirrors.
-	pub fn bank_permissions(self) -> Vec<&'static str> {
-		let mut bank: Vec<_> = self.permissions().iter().copied().filter(|p| p.starts_with("bank:")).collect();
-		bank.sort_unstable();
-		bank
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -365,7 +362,8 @@ mod tests {
 	#[test]
 	fn default_role_is_investor() {
 		assert_eq!(Role::default(), Role::Investor);
-		assert!(Role::Investor.may(Own::Profile) && Role::Investor.may(bank::Own::Wallet));
+		assert!(Role::Investor.may(Own::Profile));
+		assert!(Role::Investor.may(bank::Own::Wallet));
 		assert!(!Role::Investor.may(Users::Read));
 	}
 
@@ -415,8 +413,10 @@ mod tests {
 	#[test]
 	fn only_staff_read_every_namespace_s_notifications() {
 		assert_eq!(Notifications::ReadAll.as_str(), "concierge:notifications:read_all");
-		assert!(Role::Owner.may(Notifications::ReadAll) && Role::Admin.may(Notifications::ReadAll));
-		assert!(!Role::Operator.may(Notifications::ReadAll) && !Role::Investor.may(Notifications::ReadAll));
+		assert!(Role::Owner.may(Notifications::ReadAll));
+		assert!(Role::Admin.may(Notifications::ReadAll));
+		assert!(!Role::Operator.may(Notifications::ReadAll));
+		assert!(!Role::Investor.may(Notifications::ReadAll));
 	}
 
 	#[test]

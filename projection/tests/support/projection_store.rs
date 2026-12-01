@@ -4,16 +4,6 @@
 
 use evconcierge_projection::{ParkReason, Parked, ProjectionStore, StoreError, Stream};
 
-fn parked(stream: Stream, position: i64, event_id: &str, key: &str, reason: ParkReason) -> Parked {
-	Parked {
-		stream,
-		position,
-		event_id: event_id.to_owned(),
-		key: key.to_owned(),
-		reason,
-	}
-}
-
 pub async fn cursor_should_start_at_zero(store: &impl ProjectionStore) {
 	assert_eq!(store.cursor(Stream::Scope).await.unwrap(), 0);
 	assert_eq!(store.cursor(Stream::UserLifecycle).await.unwrap(), 0);
@@ -138,6 +128,16 @@ pub async fn unpark_should_remove_only_that_stream_and_position(store: &impl Pro
 	);
 	assert!(store.has_parked("user:ann").await.unwrap());
 	assert_eq!(store.parked_count().await.unwrap(), 2);
+}
+
+fn parked(stream: Stream, position: i64, event_id: &str, key: &str, reason: ParkReason) -> Parked {
+	Parked {
+		stream,
+		position,
+		event_id: event_id.to_owned(),
+		key: key.to_owned(),
+		reason,
+	}
 }
 
 /// One `#[tokio::test]` per contract case. `$fresh` is an async fn returning

@@ -30,6 +30,8 @@ use uuid::Uuid;
 
 use crate::common;
 
+const PERMISSIONS: [&str; 3] = ["work:leads:read", "work:leads:edit", "admin:sources:manage"];
+
 struct Fixture {
 	users: Arc<dyn UserDirectoryRepository>,
 	db: common::Db,
@@ -40,66 +42,6 @@ struct Fixture {
 	audience: String,
 	secret: String,
 }
-
-/// How a request names its subject.
-#[derive(Clone)]
-enum Who {
-	Id(UserId),
-	/// An email or a username.
-	Account(String),
-}
-
-const PERMISSIONS: [&str; 3] = ["work:leads:read", "work:leads:edit", "admin:sources:manage"];
-
-async fn setup() -> Option<Fixture> {
-	tenant(true).await
-}
-
-async fn tenant(granting_seats_hold_all: bool) -> Option<Fixture> {
-	let db = common::Db::migrated().await?;
-	let pool = db.pool.clone();
-	let users: Arc<dyn UserDirectoryRepository> = Arc::new(PgUsers::new(pool.clone()));
-	let grants = Arc::new(PgGrants::new(pool.clone()));
-	let directory = Directory::new(users.clone(), grants.clone(), Arc::new(BreakGlass::new(Vec::new())));
-	let repo = Arc::new(PgRelyingParties::new(pool.clone()));
-	let rp = RelyingParties::new(repo.clone(), users.clone(), grants, Default::default());
-
-	let tag = Uuid::new_v4().simple().to_string()[..12].to_string();
-	let ns = format!("n_{tag}");
-	let client = format!("c_{tag}");
-	let audience = format!("aud_{tag}");
-	let secret = format!("{tag}{tag}{tag}");
-	sqlx::query("INSERT INTO tenants (id, namespace, granting_seats_hold_all, created_at) VALUES ($1, $1, $2, 0)")
-		.bind(&ns)
-		.bind(granting_seats_hold_all)
-		.execute(&pool)
-		.await
-		.expect("register the tenant");
-	sqlx::query("INSERT INTO rp_clients (client_id, audience, redirect_uris, created_at, tenant_id) VALUES ($1, $2, $3, 0, $4)")
-		.bind(&client)
-		.bind(&audience)
-		.bind(vec![format!("https://{tag}.test/cb")])
-		.bind(&ns)
-		.execute(&pool)
-		.await
-		.expect("register the client");
-	repo.set_secret_hash(&client, Some(Sha256::digest(secret.as_bytes()).as_slice()), 0)
-		.await
-		.expect("set the secret");
-	let fx = Fixture {
-		users,
-		db,
-		directory,
-		rp,
-		ns,
-		client,
-		audience,
-		secret,
-	};
-	fx.publish_initial(1).await.expect("the first catalog");
-	Some(fx)
-}
-
 impl Fixture {
 	fn p(&self, rest: &str) -> String {
 		format!("{}:{rest}", self.ns)
@@ -328,6 +270,63 @@ impl Fixture {
 	}
 }
 
+/// How a request names its subject.
+#[derive(Clone)]
+enum Who {
+	Id(UserId),
+	/// An email or a username.
+	Account(String),
+}
+
+async fn setup() -> Option<Fixture> {
+	tenant(true).await
+}
+
+async fn tenant(granting_seats_hold_all: bool) -> Option<Fixture> {
+	let db = common::Db::migrated().await?;
+	let pool = db.pool.clone();
+	let users: Arc<dyn UserDirectoryRepository> = Arc::new(PgUsers::new(pool.clone()));
+	let grants = Arc::new(PgGrants::new(pool.clone()));
+	let directory = Directory::new(users.clone(), grants.clone(), Arc::new(BreakGlass::new(Vec::new())));
+	let repo = Arc::new(PgRelyingParties::new(pool.clone()));
+	let rp = RelyingParties::new(repo.clone(), users.clone(), grants, Default::default());
+
+	let tag = Uuid::new_v4().simple().to_string()[..12].to_string();
+	let ns = format!("n_{tag}");
+	let client = format!("c_{tag}");
+	let audience = format!("aud_{tag}");
+	let secret = format!("{tag}{tag}{tag}");
+	sqlx::query("INSERT INTO tenants (id, namespace, granting_seats_hold_all, created_at) VALUES ($1, $1, $2, 0)")
+		.bind(&ns)
+		.bind(granting_seats_hold_all)
+		.execute(&pool)
+		.await
+		.expect("register the tenant");
+	sqlx::query("INSERT INTO rp_clients (client_id, audience, redirect_uris, created_at, tenant_id) VALUES ($1, $2, $3, 0, $4)")
+		.bind(&client)
+		.bind(&audience)
+		.bind(vec![format!("https://{tag}.test/cb")])
+		.bind(&ns)
+		.execute(&pool)
+		.await
+		.expect("register the client");
+	repo.set_secret_hash(&client, Some(Sha256::digest(secret.as_bytes()).as_slice()), 0)
+		.await
+		.expect("set the secret");
+	let fx = Fixture {
+		users,
+		db,
+		directory,
+		rp,
+		ns,
+		client,
+		audience,
+		secret,
+	};
+	fx.publish_initial(1).await.expect("the first catalog");
+	Some(fx)
+}
+
 fn as_user<T>(user: UserId, audience: &str, inner: T) -> Request<T> {
 	let mut request = Request::new(inner);
 	request.extensions_mut().insert(Claims {
@@ -391,7 +390,8 @@ async fn a_client_reads_its_own_namespace_and_a_session_reads_the_seat_too() {
 		"no seat permission reaches a client"
 	);
 	let mine = fx.mine(operator).await;
-	assert!(mine.contains(&"concierge:user:read".to_owned()) && mine.contains(&"bank:treasury:read".to_owned()), "{mine:?}");
+	assert!(mine.contains(&"concierge:user:read".to_owned()), "{mine:?}");
+	assert!(mine.contains(&"bank:treasury:read".to_owned()), "{mine:?}");
 	assert!(mine.contains(&fx.p("work:leads:read")));
 	assert!(!mine.contains(&"bank:payment:open".to_owned()), "an operator seat views and never acts");
 

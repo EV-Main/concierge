@@ -30,24 +30,17 @@ use crate::{
 	},
 };
 
+/// Sign-in ceremonies one address may begin per minute. A person begins one per attempt;
+/// the headroom is for many people behind one NAT.
+pub const SIGN_IN_STARTS_PER_MINUTE: u32 = 30;
 /// How long a ceremony may take between its two requests: the authenticator's own timeout.
 const CEREMONY_TTL: Duration = webauthn_rs::DEFAULT_AUTHENTICATOR_TIMEOUT;
 /// The unauthenticated sign-in route feeds this store; the cap bounds it whatever the rate.
 const MAX_CEREMONIES: usize = 10_000;
-/// Sign-in ceremonies one address may begin per minute. A person begins one per attempt;
-/// the headroom is for many people behind one NAT.
-pub const SIGN_IN_STARTS_PER_MINUTE: u32 = 30;
 
 pub struct Ceremonies<T> {
 	open: Mutex<HashMap<String, (T, i64)>>,
 }
-
-impl<T> Default for Ceremonies<T> {
-	fn default() -> Self {
-		Self { open: Mutex::new(HashMap::new()) }
-	}
-}
-
 impl<T> Ceremonies<T> {
 	pub(super) async fn put(&self, state: T) -> String {
 		let id = random_token(24);
@@ -69,6 +62,12 @@ impl<T> Ceremonies<T> {
 	}
 }
 
+impl<T> Default for Ceremonies<T> {
+	fn default() -> Self {
+		Self { open: Mutex::new(HashMap::new()) }
+	}
+}
+
 /// The passkey verifier: the relying party is the public origin's host, and an assertion
 /// may come from that origin or from a scope origin under it. Exact origins, never
 /// `allow_subdomains`: a subdomain nobody registered must not be able to run a ceremony.
@@ -86,29 +85,6 @@ pub fn verifier<'a>(public_origin: &str, scope_origins: impl Iterator<Item = &'a
 		}
 	}
 	builder.rp_name("EV Investment").build().context("the passkey verifier refused its configuration")
-}
-
-pub(super) fn base64url(bytes: &[u8]) -> String {
-	use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-	URL_SAFE_NO_PAD.encode(bytes)
-}
-
-pub(super) fn expired() -> Refusal {
-	Refusal::new(axum::http::StatusCode::BAD_REQUEST, "passkey_expired")
-}
-
-pub(super) fn rejected() -> Refusal {
-	Refusal::new(axum::http::StatusCode::UNAUTHORIZED, "passkey_rejected")
-}
-
-/// A passkey on an address nobody has proven is a credential the mailbox's owner cannot
-/// see coming: whoever registered the address could enrol one and keep signing in after
-/// the owner proves the mailbox and takes the account over.
-fn unverified_refused(user: &User) -> Result<(), Refusal> {
-	match user.email_verified() {
-		true => Ok(()),
-		false => Err(Refusal::new(axum::http::StatusCode::FORBIDDEN, "email_unverified")),
-	}
 }
 
 /// `POST /auth/passkey/register/options` — begin registering a passkey for the signed-in
@@ -266,6 +242,29 @@ pub async fn remove(State(st): State<WebState>, jar: CookieJar, headers: HeaderM
 		},
 	};
 	Ok((jar, answer))
+}
+
+pub(super) fn base64url(bytes: &[u8]) -> String {
+	use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+	URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub(super) fn expired() -> Refusal {
+	Refusal::new(axum::http::StatusCode::BAD_REQUEST, "passkey_expired")
+}
+
+pub(super) fn rejected() -> Refusal {
+	Refusal::new(axum::http::StatusCode::UNAUTHORIZED, "passkey_rejected")
+}
+
+/// A passkey on an address nobody has proven is a credential the mailbox's owner cannot
+/// see coming: whoever registered the address could enrol one and keep signing in after
+/// the owner proves the mailbox and takes the account over.
+fn unverified_refused(user: &User) -> Result<(), Refusal> {
+	match user.email_verified() {
+		true => Ok(()),
+		false => Err(Refusal::new(axum::http::StatusCode::FORBIDDEN, "email_unverified")),
+	}
 }
 
 #[cfg(test)]

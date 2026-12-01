@@ -3,8 +3,6 @@
 //! answer gave and never which factor gave it — through the router a browser reaches, over
 //! a real Postgres and Redis.
 
-use crate::common;
-
 use axum::{
 	body::Body,
 	http::{Method, Request, StatusCode, header},
@@ -22,6 +20,8 @@ use evconcierge_auth::{
 use evconcierge_contracts::concierge::v1::Jwk;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+use crate::common;
 
 const SA: &str = "https://sa.evinvest.test";
 const INVEST: &str = "https://invest.evinvest.test";
@@ -199,7 +199,8 @@ async fn an_answered_factor_proves_one_operation_and_the_proof_names_no_factor()
 	keys.sort_unstable();
 	assert_eq!(keys, ["aal", "aud", "exp", "iat", "intent_hash", "iss", "jti", "origin", "sub", "typ"]);
 	let wire = payload.to_string();
-	assert!(!wire.contains("totp") && !wire.contains(&who.factor), "the bank learns no kind and no factor: {wire}");
+	assert!(!wire.contains("totp"), "the bank learns no kind and no factor: {wire}");
+	assert!(!wire.contains(&who.factor), "the bank learns no kind and no factor: {wire}");
 }
 
 #[tokio::test]

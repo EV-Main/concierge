@@ -1,9 +1,7 @@
 //! The account-less notification edge on the web surface (`web::notifications`): the
 //! subscribe form, and the confirm and unsubscribe links every topic mail carries.
 
-use crate::common;
-
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axum::{
@@ -24,6 +22,8 @@ use serde_json::json;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use crate::common;
+
 const TOPIC: &str = "platform:announcements";
 
 macro_rules! fixture {
@@ -34,6 +34,8 @@ macro_rules! fixture {
 		}
 	};
 }
+
+const FORM: Option<&str> = Some("application/x-www-form-urlencoded");
 
 struct Page {
 	status: StatusCode,
@@ -71,8 +73,6 @@ fn query(pairs: &[(&str, &str)]) -> String {
 	}
 	q.finish()
 }
-
-const FORM: Option<&str> = Some("application/x-www-form-urlencoded");
 
 /// An account-less address with a confirmation mail queued: its subscriber id and the token
 /// that mail carries.
@@ -127,7 +127,8 @@ async fn the_confirm_link_shows_a_button_and_only_the_button_confirms() {
 	assert_eq!(shown.status, StatusCode::OK);
 	assert_eq!(shown.hidden("token").as_deref(), Some(token.as_str()));
 	assert!(shown.html.contains("action=\"/api/auth/notifications/confirm\""), "{}", shown.html);
-	assert!(!shown.html.contains("<script") && !shown.html.contains("src="), "the page loads nothing");
+	assert!(!shown.html.contains("<script"), "the page loads nothing");
+	assert!(!shown.html.contains("src="), "the page loads nothing");
 	assert_eq!(shown.headers[header::CACHE_CONTROL], "no-store");
 	assert_eq!(shown.headers[header::REFERRER_POLICY], "no-referrer");
 	assert!(!confirmed(&fx, &email).await, "a scanner fetching the link confirms nothing");
@@ -289,7 +290,7 @@ async fn the_mailed_links_lead_to_these_pages() {
 	let outbox = Outbox::default();
 	let cfg = DispatcherConfig {
 		mail_from: "EV <noreply@evinvest.test>".into(),
-		notice_links: std::sync::Arc::new(concierge::notice_link::NoticeLinkBases::cabinet_only(&format!("{ORIGIN}/cabinet"))),
+		notice_links: Arc::new(concierge::notice_link::NoticeLinkBases::cabinet_only(&format!("{ORIGIN}/cabinet"))),
 		public_origin: ORIGIN.into(),
 		approvals_url: format!("{ORIGIN}/admin/approvals"),
 		daily_budget: i64::MAX,

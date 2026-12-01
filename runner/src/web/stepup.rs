@@ -117,146 +117,9 @@ pub fn parse_origins(raw: &[String], public_origin: &str, production: bool) -> c
 	Ok(origins)
 }
 
-struct Ceremony {
-	user: UserId,
-	intent_hash: [u8; 32],
-	/// The page that asked, from its `Origin` header. The second half must come from it.
-	origin: String,
-	born: Instant,
-	/// The account's second factors, each with what its kind holds until the answer.
-	pending: Vec<second_factor::Pending>,
-}
-
-/// The state behind the routes. Present only where the flag lists an origin.
-pub(super) struct Stepup {
-	origins: Vec<String>,
-	ttl: Duration,
-	open: Mutex<HashMap<String, Ceremony>>,
-	attempts: RateLimiter,
-}
-
-impl Stepup {
-	pub(super) fn new(deps: StepupDeps) -> Self {
-		Self {
-			ttl: Duration::from_secs(deps.ttl_secs.clamp(1, stepup::MAX_TTL_SECS)),
-			origins: deps.origins,
-			open: Mutex::new(HashMap::new()),
-			attempts: RateLimiter::new(Duration::from_secs(ATTEMPT_WINDOW_SECS), ATTEMPTS_PER_WINDOW),
-		}
-	}
-
-	pub(super) fn cors(&self) -> CorsLayer {
-		let origins = self.origins.clone();
-		CorsLayer::new()
-			.allow_origin(AllowOrigin::predicate(move |origin, _| origin.to_str().is_ok_and(|o| origins.iter().any(|allowed| allowed == o))))
-			.allow_credentials(true)
-			.allow_methods([Method::POST])
-			.allow_headers([header::CONTENT_TYPE])
-			.max_age(PREFLIGHT_MAX_AGE)
-	}
-
-	fn ttl_secs(&self) -> u64 {
-		self.ttl.as_secs()
-	}
-
-	/// Keep a new ceremony and name it.
-	async fn begin(&self, ceremony: Ceremony) -> (String, i64) {
-		let id = super::random_token(24);
-		let expires_at = now_secs() + self.ttl_secs() as i64;
-		let mut open = self.open.lock().await;
-		open.retain(|_, c| c.born.elapsed() <= self.ttl);
-		let mut mine: Vec<(String, Instant)> = open.iter().filter(|(_, c)| c.user == ceremony.user).map(|(k, c)| (k.clone(), c.born)).collect();
-		if mine.len() >= MAX_OPEN_PER_USER {
-			mine.sort_by_key(|(_, born)| *born);
-			for (key, _) in mine.iter().take(mine.len() + 1 - MAX_OPEN_PER_USER) {
-				open.remove(key);
-			}
-		}
-		if open.len() >= MAX_CEREMONIES
-			&& let Some(oldest) = open.iter().min_by_key(|(_, c)| c.born).map(|(k, _)| k.clone())
-		{
-			open.remove(&oldest);
-		}
-		open.insert(id.clone(), ceremony);
-		(id, expires_at)
-	}
-
-	/// The ceremony, spent: a second presentation finds nothing. `None` when it is unknown or
-	/// has outlived its lifetime.
-	async fn take(&self, id: &str) -> Option<Ceremony> {
-		let ceremony = self.open.lock().await.remove(id)?;
-		(ceremony.born.elapsed() <= self.ttl).then_some(ceremony)
-	}
-}
-
 /// The caller's `Origin`, once `guard` has found it on the list.
 #[derive(Clone)]
 pub struct Asked(String);
-
-fn fetch_site_ok(headers: &HeaderMap) -> bool {
-	headers
-		.get("sec-fetch-site")
-		.and_then(|v| v.to_str().ok())
-		.is_some_and(|v| matches!(v, "same-origin" | "same-site"))
-}
-
-fn json_body(headers: &HeaderMap) -> bool {
-	headers
-		.get(header::CONTENT_TYPE)
-		.and_then(|v| v.to_str().ok())
-		.is_some_and(|v| v.split(';').next().is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json")))
-}
-
-/// Everything that is decided before the body is read, for every route here. Layered INSIDE
-/// the CORS layer, so a preflight never reaches it.
-pub(super) async fn guard(State(st): State<WebState>, mut request: Request, next: Next) -> Response {
-	let Some(stepup) = st.inner.stepup.as_ref() else {
-		return StatusCode::NOT_FOUND.into_response();
-	};
-	let headers = request.headers();
-	let origin = headers
-		.get(header::ORIGIN)
-		.and_then(|v| v.to_str().ok())
-		.filter(|o| stepup.origins.iter().any(|allowed| allowed == o))
-		.map(str::to_owned);
-	let refusal = match origin {
-		None => Some(Refusal::new(StatusCode::FORBIDDEN, "origin")),
-		Some(_) if !fetch_site_ok(headers) => Some(Refusal::new(StatusCode::FORBIDDEN, "fetch_site")),
-		Some(_) if !json_body(headers) => Some(Refusal::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "content_type")),
-		Some(origin) => {
-			request.extensions_mut().insert(Asked(origin));
-			None
-		}
-	};
-	let mut response = match refusal {
-		Some(refusal) => refusal.into_response(),
-		None => next.run(request).await,
-	};
-	// A proof is a bearer credential for one operation: nothing between here and the page
-	// may keep a copy.
-	response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-	response
-}
-
-fn spend(sp: &Stepup, user: UserId) -> Result<(), Refusal> {
-	match sp.attempts.check(&user.to_string()) {
-		true => Ok(()),
-		false => Err(Refusal::new(StatusCode::TOO_MANY_REQUESTS, "throttled")),
-	}
-}
-
-fn invalid(code: &'static str) -> Refusal {
-	Refusal::new(StatusCode::BAD_REQUEST, code)
-}
-
-/// The signed-in account of a request that carries no CSRF token (see the module note):
-/// gated as every session read is, and with the refresh family checked first-hand, as
-/// the routes that plant a credential do — a session revoked elsewhere must not vouch
-/// for an operation.
-async fn session(st: &Inner, jar: &CookieJar) -> Result<Signed, Halt> {
-	let signed = signed_in_read(st, jar).await?;
-	require_live(st, jar, signed).await
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -337,6 +200,143 @@ pub async fn verify(State(st): State<WebState>, Extension(Asked(origin)): Extens
 	Ok((jar, answer))
 }
 
+struct Ceremony {
+	user: UserId,
+	intent_hash: [u8; 32],
+	/// The page that asked, from its `Origin` header. The second half must come from it.
+	origin: String,
+	born: Instant,
+	/// The account's second factors, each with what its kind holds until the answer.
+	pending: Vec<second_factor::Pending>,
+}
+
+/// The state behind the routes. Present only where the flag lists an origin.
+pub(super) struct Stepup {
+	origins: Vec<String>,
+	ttl: Duration,
+	open: Mutex<HashMap<String, Ceremony>>,
+	attempts: RateLimiter,
+}
+
+impl Stepup {
+	pub(super) fn new(deps: StepupDeps) -> Self {
+		Self {
+			ttl: Duration::from_secs(deps.ttl_secs.clamp(1, stepup::MAX_TTL_SECS)),
+			origins: deps.origins,
+			open: Mutex::new(HashMap::new()),
+			attempts: RateLimiter::new(Duration::from_secs(ATTEMPT_WINDOW_SECS), ATTEMPTS_PER_WINDOW),
+		}
+	}
+
+	pub(super) fn cors(&self) -> CorsLayer {
+		let origins = self.origins.clone();
+		CorsLayer::new()
+			.allow_origin(AllowOrigin::predicate(move |origin, _| origin.to_str().is_ok_and(|o| origins.iter().any(|allowed| allowed == o))))
+			.allow_credentials(true)
+			.allow_methods([Method::POST])
+			.allow_headers([header::CONTENT_TYPE])
+			.max_age(PREFLIGHT_MAX_AGE)
+	}
+
+	fn ttl_secs(&self) -> u64 {
+		self.ttl.as_secs()
+	}
+
+	/// Keep a new ceremony and name it.
+	async fn begin(&self, ceremony: Ceremony) -> (String, i64) {
+		let id = super::random_token(24);
+		let expires_at = now_secs() + self.ttl_secs() as i64;
+		let mut open = self.open.lock().await;
+		open.retain(|_, c| c.born.elapsed() <= self.ttl);
+		let mut mine: Vec<(String, Instant)> = open.iter().filter(|(_, c)| c.user == ceremony.user).map(|(k, c)| (k.clone(), c.born)).collect();
+		if mine.len() >= MAX_OPEN_PER_USER {
+			mine.sort_by_key(|(_, born)| *born);
+			for (key, _) in mine.iter().take(mine.len() + 1 - MAX_OPEN_PER_USER) {
+				open.remove(key);
+			}
+		}
+		if open.len() >= MAX_CEREMONIES
+			&& let Some(oldest) = open.iter().min_by_key(|(_, c)| c.born).map(|(k, _)| k.clone())
+		{
+			open.remove(&oldest);
+		}
+		open.insert(id.clone(), ceremony);
+		(id, expires_at)
+	}
+
+	/// The ceremony, spent: a second presentation finds nothing. `None` when it is unknown or
+	/// has outlived its lifetime.
+	async fn take(&self, id: &str) -> Option<Ceremony> {
+		let ceremony = self.open.lock().await.remove(id)?;
+		(ceremony.born.elapsed() <= self.ttl).then_some(ceremony)
+	}
+}
+
+fn fetch_site_ok(headers: &HeaderMap) -> bool {
+	headers
+		.get("sec-fetch-site")
+		.and_then(|v| v.to_str().ok())
+		.is_some_and(|v| matches!(v, "same-origin" | "same-site"))
+}
+
+fn json_body(headers: &HeaderMap) -> bool {
+	headers
+		.get(header::CONTENT_TYPE)
+		.and_then(|v| v.to_str().ok())
+		.is_some_and(|v| v.split(';').next().is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json")))
+}
+
+/// Everything that is decided before the body is read, for every route here. Layered INSIDE
+/// the CORS layer, so a preflight never reaches it.
+pub(super) async fn guard(State(st): State<WebState>, mut request: Request, next: Next) -> Response {
+	let Some(stepup) = st.inner.stepup.as_ref() else {
+		return StatusCode::NOT_FOUND.into_response();
+	};
+	let headers = request.headers();
+	let origin = headers
+		.get(header::ORIGIN)
+		.and_then(|v| v.to_str().ok())
+		.filter(|o| stepup.origins.iter().any(|allowed| allowed == o))
+		.map(str::to_owned);
+	let refusal = match origin {
+		None => Some(Refusal::new(StatusCode::FORBIDDEN, "origin")),
+		Some(_) if !fetch_site_ok(headers) => Some(Refusal::new(StatusCode::FORBIDDEN, "fetch_site")),
+		Some(_) if !json_body(headers) => Some(Refusal::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "content_type")),
+		Some(origin) => {
+			request.extensions_mut().insert(Asked(origin));
+			None
+		}
+	};
+	let mut response = match refusal {
+		Some(refusal) => refusal.into_response(),
+		None => next.run(request).await,
+	};
+	// A proof is a bearer credential for one operation: nothing between here and the page
+	// may keep a copy.
+	response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+	response
+}
+
+fn spend(sp: &Stepup, user: UserId) -> Result<(), Refusal> {
+	match sp.attempts.check(&user.to_string()) {
+		true => Ok(()),
+		false => Err(Refusal::new(StatusCode::TOO_MANY_REQUESTS, "throttled")),
+	}
+}
+
+fn invalid(code: &'static str) -> Refusal {
+	Refusal::new(StatusCode::BAD_REQUEST, code)
+}
+
+/// The signed-in account of a request that carries no CSRF token (see the module note):
+/// gated as every session read is, and with the refresh family checked first-hand, as
+/// the routes that plant a credential do — a session revoked elsewhere must not vouch
+/// for an operation.
+async fn session(st: &Inner, jar: &CookieJar) -> Result<Signed, Halt> {
+	let signed = signed_in_read(st, jar).await?;
+	require_live(st, jar, signed).await
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -398,8 +398,12 @@ mod tests {
 			}
 			fetch_site_ok(&h)
 		};
-		assert!(with(Some("same-origin")) && with(Some("same-site")));
-		assert!(!with(Some("cross-site")) && !with(Some("none")) && !with(Some("")) && !with(None));
+		assert!(with(Some("same-origin")));
+		assert!(with(Some("same-site")));
+		assert!(!with(Some("cross-site")));
+		assert!(!with(Some("none")));
+		assert!(!with(Some("")));
+		assert!(!with(None));
 	}
 
 	#[test]
@@ -409,8 +413,13 @@ mod tests {
 			h.insert(header::CONTENT_TYPE, HeaderValue::from_str(v).unwrap());
 			json_body(&h)
 		};
-		assert!(with("application/json") && with("application/json; charset=utf-8") && with("Application/JSON"));
-		assert!(!with("text/plain") && !with("application/x-www-form-urlencoded") && !with("multipart/form-data") && !with("application/jsonp"));
+		assert!(with("application/json"));
+		assert!(with("application/json; charset=utf-8"));
+		assert!(with("Application/JSON"));
+		assert!(!with("text/plain"));
+		assert!(!with("application/x-www-form-urlencoded"));
+		assert!(!with("multipart/form-data"));
+		assert!(!with("application/jsonp"));
 		assert!(!json_body(&HeaderMap::new()));
 	}
 }

@@ -58,6 +58,21 @@ pub struct Files {
 	pub key_pem_file: String,
 	pub client_ca_pem_file: Option<String>,
 }
+impl Files {
+	/// Read the PEM files. An unreadable path is a boot refusal naming the variable —
+	/// the mounted-Secret layout puts every key at `/etc/settings/<KEY>`, and a typo
+	/// there must not become a listener that is up and trusting nothing.
+	pub fn load(&self) -> Result<Listener> {
+		let cert = read_pem("BRIDGE_TLS_CERT_PEM_FILE", &self.cert_pem_file)?;
+		let key = read_pem("BRIDGE_TLS_KEY_PEM_FILE", &self.key_pem_file)?;
+		let client_ca = self.client_ca_pem_file.as_deref().map(|path| read_pem("BRIDGE_TLS_CLIENT_CA_PEM_FILE", path)).transpose()?;
+		Ok(Listener {
+			bind: self.bind,
+			identity: Identity::from_pem(cert, key),
+			client_ca: client_ca.map(Certificate::from_pem),
+		})
+	}
+}
 
 /// Decide whether a TLS listener is configured, and refuse a half-configured one.
 ///
@@ -107,22 +122,6 @@ pub struct Listener {
 	pub bind: SocketAddr,
 	identity: Identity,
 	client_ca: Option<Certificate>,
-}
-
-impl Files {
-	/// Read the PEM files. An unreadable path is a boot refusal naming the variable —
-	/// the mounted-Secret layout puts every key at `/etc/settings/<KEY>`, and a typo
-	/// there must not become a listener that is up and trusting nothing.
-	pub fn load(&self) -> Result<Listener> {
-		let cert = read_pem("BRIDGE_TLS_CERT_PEM_FILE", &self.cert_pem_file)?;
-		let key = read_pem("BRIDGE_TLS_KEY_PEM_FILE", &self.key_pem_file)?;
-		let client_ca = self.client_ca_pem_file.as_deref().map(|path| read_pem("BRIDGE_TLS_CLIENT_CA_PEM_FILE", path)).transpose()?;
-		Ok(Listener {
-			bind: self.bind,
-			identity: Identity::from_pem(cert, key),
-			client_ca: client_ca.map(Certificate::from_pem),
-		})
-	}
 }
 
 impl Listener {

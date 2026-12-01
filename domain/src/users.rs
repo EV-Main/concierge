@@ -22,10 +22,6 @@ use serde::{Deserialize, Serialize};
 pub use crate::auth::AuthSubject;
 use crate::{authz::Role, error::DomainError};
 
-/// The IANA tz database's top-level areas — the only prefixes an `Area/Location`
-/// name may start with. Keeping the list here (vs a tz crate) preserves the no-deps
-/// rule; new areas have not been added to the database in decades.
-const IANA_AREAS: [&str; 11] = ["Africa", "America", "Antarctica", "Arctic", "Asia", "Atlantic", "Australia", "Etc", "Europe", "Indian", "Pacific"];
 /// The inclusive ceiling of the platform's KYC tiers, and the aggregate's only bound on
 /// the level.
 ///
@@ -35,6 +31,36 @@ const IANA_AREAS: [&str; 11] = ["Africa", "America", "Antarctica", "Arctic", "As
 /// therefore an invariant of the identity record itself rather than a guard clause in the
 /// one handler that happens to be validated today.
 pub const MAX_KYC_LEVEL: u32 = 3;
+/// How long one admin's emergency brake lasts before it lapses on its own.
+///
+/// TWENTY-FOUR HOURS, and the number is the whole design. Freezing an account is the
+/// only control that stops money ALREADY queued — the money plane re-reads the frozen
+/// flag at dispatch, so a hold catches a withdrawal inside the dispatcher's sweep. A
+/// quorum by mail takes hours, and in those hours a compromised account can have a
+/// broadcast on chain, which is irreversible. So one actor may stop money TEMPORARILY.
+/// Making it permanent is [`Suspension::Governance`], and that needs the owners.
+pub const HOLD_TTL_SECS: i64 = 24 * 60 * 60;
+/// How long after a hold ends before one admin may place another on the same account
+/// without the owners being asked.
+///
+/// SEVEN DAYS, and the number is what keeps [`HOLD_TTL_SECS`] honest. The brake is safe
+/// to hand to one person only because it lapses; a hold that could be pressed again the
+/// moment it lapsed would lapse in name only — twenty-four hours on, one sweep interval
+/// off, forever, with no consilium ever asked. So a second hold inside this window is
+/// refused unless a suspension proposal about the account is OPEN, in which case the
+/// owners are already deciding and keeping the account frozen until they do is the
+/// point. A week is longer than a proposal lives ([`crate::approvals::MAX_TTL_SECS`],
+/// 72h), so "the owners never got round to it" cannot be bridged by re-holding, and
+/// short enough that a threat which genuinely returns after the owners declined can be
+/// braked again without a change of policy.
+pub const HOLD_COOLDOWN_SECS: i64 = HOLD_COOLDOWN_DAYS * 24 * 60 * 60;
+
+/// The IANA tz database's top-level areas — the only prefixes an `Area/Location`
+/// name may start with. Keeping the list here (vs a tz crate) preserves the no-deps
+/// rule; new areas have not been added to the database in decades.
+const IANA_AREAS: [&str; 11] = ["Africa", "America", "Antarctica", "Arctic", "Asia", "Atlantic", "Australia", "Etc", "Europe", "Indian", "Pacific"];
+
+const HOLD_COOLDOWN_DAYS: i64 = 7;
 /// The platform's canonical user id (a UUID). **This** value is the `sub` of the
 /// first-party session JWT — never the IdP's `sub` (see [`AuthSubject`]).
 pub type UserId = Id<UserTag>;
@@ -68,9 +94,7 @@ impl Email {
 	pub fn as_str(&self) -> &str {
 		&self.0
 	}
-}
 
-impl Email {
 	/// The part before the `@`.
 	pub fn local_part(&self) -> &str {
 		self.0.split('@').next().expect("parse requires an '@'")
@@ -151,32 +175,6 @@ impl UserStatus {
 		}
 	}
 }
-
-/// How long one admin's emergency brake lasts before it lapses on its own.
-///
-/// TWENTY-FOUR HOURS, and the number is the whole design. Freezing an account is the
-/// only control that stops money ALREADY queued — the money plane re-reads the frozen
-/// flag at dispatch, so a hold catches a withdrawal inside the dispatcher's sweep. A
-/// quorum by mail takes hours, and in those hours a compromised account can have a
-/// broadcast on chain, which is irreversible. So one actor may stop money TEMPORARILY.
-/// Making it permanent is [`Suspension::Governance`], and that needs the owners.
-pub const HOLD_TTL_SECS: i64 = 24 * 60 * 60;
-
-/// How long after a hold ends before one admin may place another on the same account
-/// without the owners being asked.
-///
-/// SEVEN DAYS, and the number is what keeps [`HOLD_TTL_SECS`] honest. The brake is safe
-/// to hand to one person only because it lapses; a hold that could be pressed again the
-/// moment it lapsed would lapse in name only — twenty-four hours on, one sweep interval
-/// off, forever, with no consilium ever asked. So a second hold inside this window is
-/// refused unless a suspension proposal about the account is OPEN, in which case the
-/// owners are already deciding and keeping the account frozen until they do is the
-/// point. A week is longer than a proposal lives ([`crate::approvals::MAX_TTL_SECS`],
-/// 72h), so "the owners never got round to it" cannot be bridged by re-holding, and
-/// short enough that a threat which genuinely returns after the owners declined can be
-/// braked again without a change of policy.
-pub const HOLD_COOLDOWN_SECS: i64 = HOLD_COOLDOWN_DAYS * 24 * 60 * 60;
-const HOLD_COOLDOWN_DAYS: i64 = 7;
 
 /// WHY a disabled account is disabled — and therefore who is allowed to undo it.
 ///
@@ -494,8 +492,7 @@ impl User {
 				&& now < ended_at.saturating_add(HOLD_COOLDOWN_SECS)
 			{
 				return Err(DomainError::Forbidden(format!(
-					"a hold on this account ended at {ended_at}, less than {} days ago; a second one needs the owners — open ApprovalService.ProposeUserSuspension, and the account may be held again while they decide",
-					HOLD_COOLDOWN_DAYS
+					"a hold on this account ended at {ended_at}, less than {HOLD_COOLDOWN_DAYS} days ago; a second one needs the owners — open ApprovalService.ProposeUserSuspension, and the account may be held again while they decide"
 				)));
 			}
 		}

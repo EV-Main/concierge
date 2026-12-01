@@ -35,10 +35,12 @@ fn derived_names_and_may() {
 #[cfg(feature = "catalog")]
 #[test]
 fn a_lent_set_never_carries_a_bound_permission() {
-	assert!(Own::Payments.bound() && !Leads::Read.bound());
+	assert!(Own::Payments.bound());
+	assert!(!Leads::Read.bound());
 	let held: PermissionSet = [Own::Payments.as_str(), Leads::Read.as_str()].into_iter().collect();
 	let lent = held.lent();
-	assert!(lent.may(Leads::Read) && !lent.may(Own::Payments));
+	assert!(lent.may(Leads::Read));
+	assert!(!lent.may(Own::Payments));
 }
 
 #[cfg(feature = "catalog")]

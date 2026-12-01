@@ -14,11 +14,11 @@ use super::{
 	store::{ParkReason, Parked, ProjectionStore, StoreError},
 };
 
-const TARGET: &str = "evconcierge_projection";
-
 /// concierge's own ceiling on `limit` (its `MAX_LIMIT`). A larger batch would come back
 /// short every time and stop each drain after one page.
 pub const MAX_BATCH: u32 = 500;
+
+const TARGET: &str = "evconcierge_projection";
 
 /// What to do with an event this build cannot read (docs/SCOPES-AND-APPROVALS.md §4.3 of
 /// concierge).
@@ -97,88 +97,6 @@ pub struct Projection<St, H, Src> {
 	source: Src,
 	config: ProjectionConfig,
 }
-
-#[derive(Clone, Debug)]
-enum Event {
-	User(UserEvent),
-	Scope(ScopeEvent),
-}
-
-impl Event {
-	fn event_id(&self) -> &str {
-		match self {
-			Self::User(e) => &e.event_id,
-			Self::Scope(e) => &e.event_id,
-		}
-	}
-
-	fn key(&self) -> String {
-		match self {
-			Self::User(e) => e.key(),
-			Self::Scope(e) => e.key(),
-		}
-	}
-
-	fn sequence(&self) -> u64 {
-		match self {
-			Self::User(e) => e.sequence,
-			Self::Scope(e) => e.sequence,
-		}
-	}
-
-	fn occurred_at(&self) -> i64 {
-		match self {
-			Self::User(e) => e.occurred_at,
-			Self::Scope(e) => e.occurred_at,
-		}
-	}
-}
-
-fn widen_user(p: Pulled<UserEvent>) -> Pulled<Event> {
-	match p {
-		Pulled::Known(e) => Pulled::Known(Event::User(e)),
-		Pulled::Unknown(u) => Pulled::Unknown(u),
-	}
-}
-
-fn widen_scope(p: Pulled<ScopeEvent>) -> Pulled<Event> {
-	match p {
-		Pulled::Known(e) => Pulled::Known(Event::Scope(e)),
-		Pulled::Unknown(u) => Pulled::Unknown(u),
-	}
-}
-
-fn pulled_id(p: &Pulled<Event>) -> &str {
-	match p {
-		Pulled::Known(e) => e.event_id(),
-		Pulled::Unknown(u) => &u.event_id,
-	}
-}
-
-enum Decision {
-	Apply,
-	/// Already applied, or at/below the key's stored sequence.
-	Skip {
-		stale: bool,
-	},
-	Park(ParkReason),
-	Halt,
-}
-
-/// How processing one event ended.
-enum Step {
-	/// Applied or skipped: the cursor may pass it.
-	Done,
-	/// Parked: the cursor may pass it too, the park row owns it now.
-	Parked,
-	/// It must be parked, but its position is unknown (the lifecycle stream's rows do not
-	/// carry one): re-walk the batch one row at a time.
-	NeedPosition,
-	/// Replay only: it still cannot be applied and stays parked.
-	StillParked,
-	Halt,
-}
-
 impl<St, H, Src> Projection<St, H, Src>
 where
 	St: ProjectionStore,
@@ -576,6 +494,87 @@ where
 		}
 		Ok(())
 	}
+}
+
+#[derive(Clone, Debug)]
+enum Event {
+	User(UserEvent),
+	Scope(ScopeEvent),
+}
+
+impl Event {
+	fn event_id(&self) -> &str {
+		match self {
+			Self::User(e) => &e.event_id,
+			Self::Scope(e) => &e.event_id,
+		}
+	}
+
+	fn key(&self) -> String {
+		match self {
+			Self::User(e) => e.key(),
+			Self::Scope(e) => e.key(),
+		}
+	}
+
+	fn sequence(&self) -> u64 {
+		match self {
+			Self::User(e) => e.sequence,
+			Self::Scope(e) => e.sequence,
+		}
+	}
+
+	fn occurred_at(&self) -> i64 {
+		match self {
+			Self::User(e) => e.occurred_at,
+			Self::Scope(e) => e.occurred_at,
+		}
+	}
+}
+
+fn widen_user(p: Pulled<UserEvent>) -> Pulled<Event> {
+	match p {
+		Pulled::Known(e) => Pulled::Known(Event::User(e)),
+		Pulled::Unknown(u) => Pulled::Unknown(u),
+	}
+}
+
+fn widen_scope(p: Pulled<ScopeEvent>) -> Pulled<Event> {
+	match p {
+		Pulled::Known(e) => Pulled::Known(Event::Scope(e)),
+		Pulled::Unknown(u) => Pulled::Unknown(u),
+	}
+}
+
+fn pulled_id(p: &Pulled<Event>) -> &str {
+	match p {
+		Pulled::Known(e) => e.event_id(),
+		Pulled::Unknown(u) => &u.event_id,
+	}
+}
+
+enum Decision {
+	Apply,
+	/// Already applied, or at/below the key's stored sequence.
+	Skip {
+		stale: bool,
+	},
+	Park(ParkReason),
+	Halt,
+}
+
+/// How processing one event ended.
+enum Step {
+	/// Applied or skipped: the cursor may pass it.
+	Done,
+	/// Parked: the cursor may pass it too, the park row owns it now.
+	Parked,
+	/// It must be parked, but its position is unknown (the lifecycle stream's rows do not
+	/// carry one): re-walk the batch one row at a time.
+	NeedPosition,
+	/// Replay only: it still cannot be applied and stays parked.
+	StillParked,
+	Halt,
 }
 
 /// A non-empty answer must move the cursor; otherwise the next pull is this one again and

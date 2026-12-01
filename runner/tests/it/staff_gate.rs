@@ -2,14 +2,14 @@
 //! page on the apex, and relays its answer — a pass naming the account, a sign-in, or a
 //! refusal.
 
-use crate::common;
-
 use axum::{
 	body::Body,
 	http::{HeaderMap, Method, Request, StatusCode, header},
 };
 use common::web::{Browser, ORIGIN, Surface, address, surface};
 use tower::ServiceExt;
+
+use crate::common;
 
 macro_rules! fixture {
 	() => {

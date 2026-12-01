@@ -46,70 +46,6 @@ use crate::{
 pub const WINDOW_SECS: u64 = 300;
 pub const ATTEMPTS_PER_WINDOW: u32 = 10;
 
-fn throttled() -> Refusal {
-	Refusal::new(StatusCode::TOO_MANY_REQUESTS, "throttled")
-}
-
-/// These routes are for `PUBLIC_ORIGIN` alone. A browser always sends `Origin` on a POST;
-/// when it is there and is not ours the request is refused outright, ahead of CSRF.
-fn own_origin(st: &Inner, headers: &HeaderMap) -> Result<(), Refusal> {
-	match headers.get("origin").map(|v| v.to_str().ok()) {
-		None => Ok(()),
-		Some(Some(origin)) if origin.trim_end_matches('/') == st.public_origin => Ok(()),
-		Some(_) => Err(Refusal::new(StatusCode::FORBIDDEN, "origin")),
-	}
-}
-
-/// [`signed_in_live`] behind the origin check.
-pub(super) async fn signed(st: &Inner, jar: &CookieJar, headers: &HeaderMap) -> Result<Signed, Halt> {
-	own_origin(st, headers)?;
-	signed_in_live(st, jar, headers).await
-}
-
-fn spend(st: &Inner, user: UserId) -> Result<(), Refusal> {
-	match st.reauth_attempts.check(&user.to_string()) {
-		true => Ok(()),
-		false => Err(throttled()),
-	}
-}
-
-/// The proof held: move the session's `auth_time` and hand the browser the token that
-/// carries it. The session ends when upstream says it is over, as everywhere else.
-async fn moved(st: &Inner, jar: CookieJar, user: UserId) -> (CookieJar, Result<Json<Value>, Refusal>) {
-	let Some(session) = jar.get(&st.cookies.session).map(|c| c.value().to_owned()) else {
-		return (jar, Err(Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated")));
-	};
-	match st.sessions.reauthenticated(&session, &user.to_string(), &st.auth).await {
-		Ok(Ok(done)) => {
-			let jar = jar.add(st.cookies.server_cookie(st.cookies.access.clone(), done.access_token, done.remaining_secs));
-			(jar, Ok(Json(json!({ "ok": true, "authTime": done.auth_time }))))
-		}
-		Ok(Err(status)) => match status.code() {
-			// The session ends only when the family itself is confirmed dead.
-			Code::Unauthenticated => match live_family_of(st, &session).await {
-				Ok(None) => (end_session(st, jar).await, Err(Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated"))),
-				Ok(Some(_)) => (jar, Err(Refusal::new(StatusCode::CONFLICT, "retry"))),
-				Err(e) => (jar, Err(internal("reauth: session family not read", e))),
-			},
-			Code::PermissionDenied => (end_session(st, jar).await, Err(Refusal::new(StatusCode::FORBIDDEN, "disabled"))),
-			code => {
-				tracing::error!(?code, detail = %status.message(), "reauth: issuance refused");
-				(jar, Err(internal("reauth: auth_time not moved", status.message())))
-			}
-		},
-		Err(e) => (jar, Err(internal("reauth: session store failed", format!("{e:?}")))),
-	}
-}
-
-/// Mailing a code to the address costs us and proves the mailbox only when the address is
-/// the account's verified one.
-pub(super) fn verified_address(user: &domain::users::User) -> Result<(), Refusal> {
-	match user.email_verified() {
-		true => Ok(()),
-		false => Err(Refusal::new(StatusCode::FORBIDDEN, "email_unverified")),
-	}
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodeRequest {
@@ -207,29 +143,6 @@ pub async fn password(State(st): State<WebState>, jar: CookieJar, headers: Heade
 	}
 }
 
-/// The account's passkeys that were there before this session began. A passkey planted
-/// during the session proves nothing about who holds it: a stolen session could add one
-/// and then "re-authenticate" with it. Registration also wants a fresh `auth_time`, but
-/// this is the half that holds when that window is open.
-async fn eligible_passkeys(st: &Inner, jar: &CookieJar, id: UserId) -> Result<Vec<PasskeyRow>, Refusal> {
-	let refresh = refresh_of(st, jar)
-		.await
-		.map_err(|_| internal("reauth: session store failed", "unavailable"))?
-		.ok_or_else(|| Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
-	let listed = AuthRpc::list_sessions(&st.auth, tonic::Request::new(ListSessionsRequest { refresh_token: refresh }))
-		.await
-		.map_err(|e| internal("reauth: session not read", e.message().to_owned()))?
-		.into_inner();
-	let started = listed
-		.sessions
-		.iter()
-		.find(|s| s.current)
-		.map(|s| s.created_at)
-		.ok_or_else(|| Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
-	let rows = st.credentials.passkeys(id).await.map_err(|e| internal("reauth: passkeys not read", e))?;
-	Ok(rows.into_iter().filter(|row| row.created_at < started).collect()) // whole seconds: one from the session's own second may be planted
-}
-
 /// `POST /auth/reauth/passkey/options` — begin an assertion against the signed-in
 /// account's own passkeys (not a discoverable one: the account is already named).
 pub async fn passkey_options(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap) -> Answered {
@@ -297,4 +210,91 @@ pub async fn passkey_verify(State(st): State<WebState>, jar: CookieJar, headers:
 		Ok(()) => Ok(moved(st, jar, id).await),
 		Err(refusal) => Ok((jar, Err(refusal))),
 	}
+}
+
+fn throttled() -> Refusal {
+	Refusal::new(StatusCode::TOO_MANY_REQUESTS, "throttled")
+}
+
+/// These routes are for `PUBLIC_ORIGIN` alone. A browser always sends `Origin` on a POST;
+/// when it is there and is not ours the request is refused outright, ahead of CSRF.
+fn own_origin(st: &Inner, headers: &HeaderMap) -> Result<(), Refusal> {
+	match headers.get("origin").map(|v| v.to_str().ok()) {
+		None => Ok(()),
+		Some(Some(origin)) if origin.trim_end_matches('/') == st.public_origin => Ok(()),
+		Some(_) => Err(Refusal::new(StatusCode::FORBIDDEN, "origin")),
+	}
+}
+
+/// [`signed_in_live`] behind the origin check.
+pub(super) async fn signed(st: &Inner, jar: &CookieJar, headers: &HeaderMap) -> Result<Signed, Halt> {
+	own_origin(st, headers)?;
+	signed_in_live(st, jar, headers).await
+}
+
+fn spend(st: &Inner, user: UserId) -> Result<(), Refusal> {
+	match st.reauth_attempts.check(&user.to_string()) {
+		true => Ok(()),
+		false => Err(throttled()),
+	}
+}
+
+/// The proof held: move the session's `auth_time` and hand the browser the token that
+/// carries it. The session ends when upstream says it is over, as everywhere else.
+async fn moved(st: &Inner, jar: CookieJar, user: UserId) -> (CookieJar, Result<Json<Value>, Refusal>) {
+	let Some(session) = jar.get(&st.cookies.session).map(|c| c.value().to_owned()) else {
+		return (jar, Err(Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated")));
+	};
+	match st.sessions.reauthenticated(&session, &user.to_string(), &st.auth).await {
+		Ok(Ok(done)) => {
+			let jar = jar.add(st.cookies.server_cookie(st.cookies.access.clone(), done.access_token, done.remaining_secs));
+			(jar, Ok(Json(json!({ "ok": true, "authTime": done.auth_time }))))
+		}
+		Ok(Err(status)) => match status.code() {
+			// The session ends only when the family itself is confirmed dead.
+			Code::Unauthenticated => match live_family_of(st, &session).await {
+				Ok(None) => (end_session(st, jar).await, Err(Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated"))),
+				Ok(Some(_)) => (jar, Err(Refusal::new(StatusCode::CONFLICT, "retry"))),
+				Err(e) => (jar, Err(internal("reauth: session family not read", e))),
+			},
+			Code::PermissionDenied => (end_session(st, jar).await, Err(Refusal::new(StatusCode::FORBIDDEN, "disabled"))),
+			code => {
+				tracing::error!(?code, detail = %status.message(), "reauth: issuance refused");
+				(jar, Err(internal("reauth: auth_time not moved", status.message())))
+			}
+		},
+		Err(e) => (jar, Err(internal("reauth: session store failed", format!("{e:?}")))),
+	}
+}
+
+/// Mailing a code to the address costs us and proves the mailbox only when the address is
+/// the account's verified one.
+pub(super) fn verified_address(user: &domain::users::User) -> Result<(), Refusal> {
+	match user.email_verified() {
+		true => Ok(()),
+		false => Err(Refusal::new(StatusCode::FORBIDDEN, "email_unverified")),
+	}
+}
+
+/// The account's passkeys that were there before this session began. A passkey planted
+/// during the session proves nothing about who holds it: a stolen session could add one
+/// and then "re-authenticate" with it. Registration also wants a fresh `auth_time`, but
+/// this is the half that holds when that window is open.
+async fn eligible_passkeys(st: &Inner, jar: &CookieJar, id: UserId) -> Result<Vec<PasskeyRow>, Refusal> {
+	let refresh = refresh_of(st, jar)
+		.await
+		.map_err(|_| internal("reauth: session store failed", "unavailable"))?
+		.ok_or_else(|| Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
+	let listed = AuthRpc::list_sessions(&st.auth, tonic::Request::new(ListSessionsRequest { refresh_token: refresh }))
+		.await
+		.map_err(|e| internal("reauth: session not read", e.message().to_owned()))?
+		.into_inner();
+	let started = listed
+		.sessions
+		.iter()
+		.find(|s| s.current)
+		.map(|s| s.created_at)
+		.ok_or_else(|| Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
+	let rows = st.credentials.passkeys(id).await.map_err(|e| internal("reauth: passkeys not read", e))?;
+	Ok(rows.into_iter().filter(|row| row.created_at < started).collect()) // whole seconds: one from the session's own second may be planted
 }

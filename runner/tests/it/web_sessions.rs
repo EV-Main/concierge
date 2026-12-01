@@ -9,14 +9,14 @@
 //! - a rotation whose answer is lost (the view dropped, its lease lost) does not
 //!   sign anyone out: the next view replays it rather than presenting a spent token.
 
-use crate::common;
-
 use std::sync::Mutex;
 
 use concierge::web::{Issuer, WebSessions};
 use evconcierge_auth::{AuthError, AuthService};
 use evconcierge_contracts::concierge::v1::{TokenResponse, UserSummary};
 use tonic::Status;
+
+use crate::common;
 
 fn summary(user_id: &str, role: &str) -> UserSummary {
 	UserSummary {
@@ -237,7 +237,8 @@ async fn two_processes_rotate_a_session_once() {
 	let upstream = Rotating::holding(std::time::Duration::from_secs(6));
 	let (first, second) = tokio::join!(a.fresh(&id, &upstream), b.fresh(&id, &upstream));
 
-	assert!(first.unwrap().is_some() && second.unwrap().is_some(), "both reads serve the session");
+	assert!(first.unwrap().is_some(), "both reads serve the session");
+	assert!(second.unwrap().is_some(), "both reads serve the session");
 	assert_eq!(*upstream.spent.lock().unwrap(), ["family.secret"]);
 	assert_eq!(b.forget(&id, &upstream).await.unwrap().as_deref(), Some("family.secret.next"));
 }

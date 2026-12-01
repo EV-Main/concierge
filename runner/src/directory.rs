@@ -69,21 +69,13 @@ use crate::{
 	support::domain_to_status,
 };
 
-/// The transport facts a command arrived with, for its audit row.
-fn audit_of<T>(request: &Request<T>) -> Audit {
-	Audit {
-		client_ip: request.remote_addr().map(|addr| addr.ip().to_string()).unwrap_or_default(),
-		user_agent: request.metadata().get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned(),
-	}
-}
-
 /// Grant writes (`GrantPermission` + `RevokePermission`, one budget) a delegate may make
 /// per [`GRANT_WRITE_RATE_WINDOW`]. The defaults of
 /// `GRANT_WRITE_RATE_LIMIT`/`GRANT_WRITE_RATE_WINDOW_SECS`; `main` wires the configured
 /// values through [`Directory::with_grant_write_limiter`].
 pub const GRANT_WRITE_RATE_LIMIT: u32 = 20;
-pub const GRANT_WRITE_RATE_WINDOW: Duration = Duration::from_secs(60 * 60);
 
+pub const GRANT_WRITE_RATE_WINDOW: Duration = Duration::from_secs(60 * 60);
 /// The one answer a delegate gets for an address that cannot be granted, whatever the
 /// reason (see [`GrantOutcome::Ungrantable`]).
 const UNGRANTABLE_ADDRESS: &str = "this address cannot be granted access";
@@ -99,7 +91,6 @@ pub struct Directory {
 	/// spends it, refusals included: the probing it bounds is made of refusals.
 	grant_writes: Arc<RateLimiter>,
 }
-
 impl Directory {
 	pub fn new(users: Arc<dyn UserDirectoryRepository>, grants: Arc<dyn GrantRepository>, break_glass: Arc<BreakGlass>) -> Self {
 		Self {
@@ -218,6 +209,14 @@ pub async fn run_provisioner(mut rx: mpsc::Receiver<ProvisionRequest>, users: Ar
 		let result = handle(users.as_ref(), request.command, break_glass.as_ref()).await;
 		// The auth task may have given up; a dropped responder is not our problem.
 		let _ = request.respond_to.send(result);
+	}
+}
+
+/// The transport facts a command arrived with, for its audit row.
+fn audit_of<T>(request: &Request<T>) -> Audit {
+	Audit {
+		client_ip: request.remote_addr().map(|addr| addr.ip().to_string()).unwrap_or_default(),
+		user_agent: request.metadata().get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned(),
 	}
 }
 

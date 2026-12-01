@@ -14,24 +14,6 @@ pub struct Turnstile {
 	endpoint: String,
 	http: reqwest::Client,
 }
-
-#[derive(Deserialize)]
-struct Verdict {
-	success: bool,
-	/// The host the challenge was solved on. A token is not bound to a site by itself: one
-	/// solved on any page carrying our sitekey would otherwise pass here.
-	#[serde(default)]
-	hostname: Option<String>,
-}
-
-/// Cloudflare's published test secrets — `1x…` always passes, `2x…` always fails, `3x…`
-/// answers "token already spent" — `<digit>x`, zeros, `AA`. Their siteverify answers carry
-/// a placeholder hostname rather than the page's, so the host check cannot apply to them.
-pub fn is_test_secret(secret: &str) -> bool {
-	let bytes = secret.as_bytes();
-	bytes.len() > 4 && bytes[0].is_ascii_digit() && bytes[1] == b'x' && secret.ends_with("AA") && bytes[2..bytes.len() - 2].iter().all(|b| *b == b'0')
-}
-
 impl Turnstile {
 	/// `endpoint` is [`SITEVERIFY`] outside a test.
 	pub fn new(secret: String, endpoint: String) -> Self {
@@ -62,6 +44,23 @@ impl Turnstile {
 		}
 		Ok(verdict.hostname.as_deref().is_some_and(ours))
 	}
+}
+
+/// Cloudflare's published test secrets — `1x…` always passes, `2x…` always fails, `3x…`
+/// answers "token already spent" — `<digit>x`, zeros, `AA`. Their siteverify answers carry
+/// a placeholder hostname rather than the page's, so the host check cannot apply to them.
+pub fn is_test_secret(secret: &str) -> bool {
+	let bytes = secret.as_bytes();
+	bytes.len() > 4 && bytes[0].is_ascii_digit() && bytes[1] == b'x' && secret.ends_with("AA") && bytes[2..bytes.len() - 2].iter().all(|b| *b == b'0')
+}
+
+#[derive(Deserialize)]
+struct Verdict {
+	success: bool,
+	/// The host the challenge was solved on. A token is not bound to a site by itself: one
+	/// solved on any page carrying our sitekey would otherwise pass here.
+	#[serde(default)]
+	hostname: Option<String>,
 }
 
 #[cfg(test)]

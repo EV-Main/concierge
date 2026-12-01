@@ -14,8 +14,6 @@
 
 use std::sync::Arc;
 
-use crate::common;
-
 use concierge::{
 	authz::{BreakGlass, require_permission},
 	directory::{self, Directory},
@@ -35,9 +33,27 @@ use sqlx::PgPool;
 use tonic::{Code, Request};
 use uuid::Uuid;
 
+use crate::common;
+
 struct Fixture {
 	users: Arc<PgUsers>,
 	db: common::Db,
+}
+impl Fixture {
+	fn port(&self) -> Arc<dyn UserDirectoryRepository> {
+		self.users.clone()
+	}
+
+	/// Mint an owner straight through the repository: `SetRole` refuses to, and a fixture
+	/// must not be able to do what the RPC cannot.
+	async fn seat_owner(&self) {
+		let id = self.provision("roster").await;
+		self.users.set_role(id, Role::Owner).await.unwrap();
+	}
+
+	async fn provision(&self, tag: &str) -> UserId {
+		self.users.resolve(common::google(tag, true), 0).await.unwrap().id()
+	}
 }
 
 async fn setup() -> Option<Fixture> {
@@ -54,23 +70,6 @@ async fn clear_roster(pool: &PgPool) {
 		.execute(pool)
 		.await
 		.expect("clear the roster");
-}
-
-impl Fixture {
-	fn port(&self) -> Arc<dyn UserDirectoryRepository> {
-		self.users.clone()
-	}
-
-	/// Mint an owner straight through the repository: `SetRole` refuses to, and a fixture
-	/// must not be able to do what the RPC cannot.
-	async fn seat_owner(&self) {
-		let id = self.provision("roster").await;
-		self.users.set_role(id, Role::Owner).await.unwrap();
-	}
-
-	async fn provision(&self, tag: &str) -> UserId {
-		self.users.resolve(common::google(tag, true), 0).await.unwrap().id()
-	}
 }
 
 fn access_claims(sub: &str, token_version: u64) -> Claims {

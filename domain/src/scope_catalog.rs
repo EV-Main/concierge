@@ -25,6 +25,10 @@ const TOPIC_LABEL_BYTES: usize = 60;
 const TOPIC_DESCRIPTION_BYTES: usize = 200;
 const REQUIRED_REASON_BYTES: usize = 120;
 
+/// Whole digits an amount may carry: beyond any real sum, and a bound on what one field
+/// costs to store, hash and add up in the rolling window.
+const AMOUNT_WHOLE_DIGITS: usize = 30;
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalLevel {
@@ -98,92 +102,6 @@ pub struct ApprovalKind {
 	pub fields: Vec<FieldSpec>,
 	pub escalations: Vec<Escalation>,
 }
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct NotificationTopic {
-	pub topic: String,
-	pub label: String,
-	pub description: String,
-	pub default_subscribed: bool,
-	/// A notice the scope must give its members (a fee change on a fund they hold): a
-	/// member cannot switch it off, and an emit reaches them in-app and by mail to a
-	/// verified address whatever they follow (`docs/SCOPES-AND-APPROVALS.md` §6). A
-	/// catalog stored before the flag existed reads it as `false`; an ordinary topic is
-	/// stored without it, so its JSON is what the previous binary wrote.
-	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub required: bool,
-	/// Why the topic is required, in the publisher's words: what a member reads beside the
-	/// switch they cannot turn off. Set exactly when `required` is.
-	#[serde(default, skip_serializing_if = "String::is_empty")]
-	pub required_reason: String,
-}
-
-/// How an emit on a topic treats a member's choice.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TopicDelivery {
-	/// Only who follows it.
-	OptIn,
-	/// Who follows it, and every account that never touched it (`default_subscribed`).
-	ByDefault,
-	/// Every recipient, whatever they follow or switched off (`required`).
-	Required,
-}
-
-impl NotificationTopic {
-	pub fn delivery(&self) -> TopicDelivery {
-		if self.required {
-			TopicDelivery::Required
-		} else if self.default_subscribed {
-			TopicDelivery::ByDefault
-		} else {
-			TopicDelivery::OptIn
-		}
-	}
-}
-
-/// One publication. Kinds, fields and topics keep the order they were published in: it is
-/// the display order, so two publications differing only in order are different content.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ScopeCatalog {
-	/// The unix seconds of the publisher's build commit.
-	pub version: u64,
-	pub approval_kinds: Vec<ApprovalKind>,
-	pub notification_topics: Vec<NotificationTopic>,
-}
-
-impl ScopeCatalog {
-	/// Everything is `namespace`'s, within the bounds, and renderable. `reserved` are the
-	/// topic keys this plane owns itself: a scope whose namespace happens to share a
-	/// built-in topic's prefix must not shadow it.
-	pub fn check(&self, namespace: &str, reserved: &[&str]) -> Result<(), String> {
-		if self.approval_kinds.len() > MAX_KINDS || self.notification_topics.len() > MAX_TOPICS {
-			return Err(format!("a scope catalog holds at most {MAX_KINDS} approval kinds and {MAX_TOPICS} notification topics"));
-		}
-		for (i, kind) in self.approval_kinds.iter().enumerate() {
-			if self.approval_kinds[..i].iter().any(|k| k.name == kind.name) {
-				return Err(format!("approval kind `{}` is published twice", kind.name));
-			}
-			kind.check(namespace)?;
-		}
-		for (i, topic) in self.notification_topics.iter().enumerate() {
-			if self.notification_topics[..i].iter().any(|t| t.topic == topic.topic) {
-				return Err(format!("notification topic `{}` is published twice", topic.topic));
-			}
-			if reserved.contains(&topic.topic.as_str()) {
-				return Err(format!("notification topic `{}` is this plane's own", topic.topic));
-			}
-			topic.check(namespace)?;
-		}
-		let required = self.notification_topics.iter().filter(|t| t.required).count();
-		if required > MAX_REQUIRED_TOPICS {
-			return Err(format!(
-				"a scope catalog marks at most {MAX_REQUIRED_TOPICS} notification topics required, not {required}: a required topic is a notice members cannot switch off"
-			));
-		}
-		Ok(())
-	}
-}
-
 impl ApprovalKind {
 	fn check(&self, namespace: &str) -> Result<(), String> {
 		let name = &self.name;
@@ -241,7 +159,35 @@ impl ApprovalKind {
 	}
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NotificationTopic {
+	pub topic: String,
+	pub label: String,
+	pub description: String,
+	pub default_subscribed: bool,
+	/// A notice the scope must give its members (a fee change on a fund they hold): a
+	/// member cannot switch it off, and an emit reaches them in-app and by mail to a
+	/// verified address whatever they follow (`docs/SCOPES-AND-APPROVALS.md` §6). A
+	/// catalog stored before the flag existed reads it as `false`; an ordinary topic is
+	/// stored without it, so its JSON is what the previous binary wrote.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub required: bool,
+	/// Why the topic is required, in the publisher's words: what a member reads beside the
+	/// switch they cannot turn off. Set exactly when `required` is.
+	#[serde(default, skip_serializing_if = "String::is_empty")]
+	pub required_reason: String,
+}
 impl NotificationTopic {
+	pub fn delivery(&self) -> TopicDelivery {
+		if self.required {
+			TopicDelivery::Required
+		} else if self.default_subscribed {
+			TopicDelivery::ByDefault
+		} else {
+			TopicDelivery::OptIn
+		}
+	}
+
 	fn check(&self, namespace: &str) -> Result<(), String> {
 		let topic = &self.topic;
 		let mut segments = topic.split(':');
@@ -262,6 +208,60 @@ impl NotificationTopic {
 		plain_text(&self.required_reason, REQUIRED_REASON_BYTES, !self.required).map_err(|why| format!("notification topic `{topic}` required_reason {why}"))?;
 		if !self.required && !self.required_reason.is_empty() {
 			return Err(format!("notification topic `{topic}` gives a required_reason but is not required"));
+		}
+		Ok(())
+	}
+}
+
+/// How an emit on a topic treats a member's choice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TopicDelivery {
+	/// Only who follows it.
+	OptIn,
+	/// Who follows it, and every account that never touched it (`default_subscribed`).
+	ByDefault,
+	/// Every recipient, whatever they follow or switched off (`required`).
+	Required,
+}
+
+/// One publication. Kinds, fields and topics keep the order they were published in: it is
+/// the display order, so two publications differing only in order are different content.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ScopeCatalog {
+	/// The unix seconds of the publisher's build commit.
+	pub version: u64,
+	pub approval_kinds: Vec<ApprovalKind>,
+	pub notification_topics: Vec<NotificationTopic>,
+}
+
+impl ScopeCatalog {
+	/// Everything is `namespace`'s, within the bounds, and renderable. `reserved` are the
+	/// topic keys this plane owns itself: a scope whose namespace happens to share a
+	/// built-in topic's prefix must not shadow it.
+	pub fn check(&self, namespace: &str, reserved: &[&str]) -> Result<(), String> {
+		if self.approval_kinds.len() > MAX_KINDS || self.notification_topics.len() > MAX_TOPICS {
+			return Err(format!("a scope catalog holds at most {MAX_KINDS} approval kinds and {MAX_TOPICS} notification topics"));
+		}
+		for (i, kind) in self.approval_kinds.iter().enumerate() {
+			if self.approval_kinds[..i].iter().any(|k| k.name == kind.name) {
+				return Err(format!("approval kind `{}` is published twice", kind.name));
+			}
+			kind.check(namespace)?;
+		}
+		for (i, topic) in self.notification_topics.iter().enumerate() {
+			if self.notification_topics[..i].iter().any(|t| t.topic == topic.topic) {
+				return Err(format!("notification topic `{}` is published twice", topic.topic));
+			}
+			if reserved.contains(&topic.topic.as_str()) {
+				return Err(format!("notification topic `{}` is this plane's own", topic.topic));
+			}
+			topic.check(namespace)?;
+		}
+		let required = self.notification_topics.iter().filter(|t| t.required).count();
+		if required > MAX_REQUIRED_TOPICS {
+			return Err(format!(
+				"a scope catalog marks at most {MAX_REQUIRED_TOPICS} notification topics required, not {required}: a required topic is a notice members cannot switch off"
+			));
 		}
 		Ok(())
 	}
@@ -311,10 +311,6 @@ pub(crate) fn is_currency(raw: &str) -> bool {
 fn is_unsigned_integer(raw: &str) -> bool {
 	raw == "0" || (!raw.is_empty() && !raw.starts_with('0') && raw.bytes().all(|b| b.is_ascii_digit()))
 }
-
-/// Whole digits an amount may carry: beyond any real sum, and a bound on what one field
-/// costs to store, hash and add up in the rolling window.
-const AMOUNT_WHOLE_DIGITS: usize = 30;
 
 /// `0|[1-9][0-9]{0,29}`, then optionally `.` and at most 18 digits not ending in `0` — the
 /// spelling `ApprovalAmount` requires, so a threshold compares with the amounts it tests.

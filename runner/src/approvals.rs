@@ -52,21 +52,33 @@ use crate::{
 const DEFAULT_PAGE: u32 = 20;
 const MAX_PAGE: u32 = 100;
 
-fn page(limit: u32) -> i64 {
-	i64::from(if limit == 0 { DEFAULT_PAGE } else { limit.min(MAX_PAGE) })
-}
+/// The oldest a user token may be to prove who asked for a proposal (D24(1), review of
+/// #141), and how long ago its holder may have last re-authenticated (`auth_time`,
+/// concierge#171): long enough for the person to re-authenticate and the money plane to
+/// call, short enough that a token lifted from a session cannot be replayed into a proof
+/// later, and that a live session alone is not taken for the person asking.
+const PROOF_MAX_AGE_SECS: i64 = 120;
 
-fn approval_id(raw: &str) -> Result<Uuid, Status> {
-	Uuid::parse_str(raw).map_err(|_| Status::not_found("approval not found"))
-}
+/// The word a proposer matches to send the person through `/auth/reauth/*` and retry. It
+/// is `FAILED_PRECONDITION`, not `UNAUTHENTICATED`: the token is valid and the proposer
+/// is configured right, only the person's last proof is too old, too far ahead or already
+/// spent — the same request fails the same way until they re-authenticate.
+const REAUTH_REQUIRED: &str = "reauth_required";
 
-fn hidden() -> Status {
-	Status::not_found("approval not found")
-}
+/// How far ahead of `now` a claim may be dated. `now` is the database's clock and the
+/// claims are stamped by a replica's, so a few seconds of drift are honest. Without a
+/// bound, a clock that once jumped ahead (a failover) leaves a future `auth_time` in the
+/// session store, which keeps the larger value, and every refresh would prove again.
+const CLAIM_SKEW_SECS: i64 = 30;
 
-fn invalid(why: String) -> Status {
-	Status::invalid_argument(why)
-}
+/// How many due `concierge:*` decisions one executor pass takes on.
+const EXECUTOR_BATCH: i64 = 100;
+
+/// The longest one failing decision waits between attempts.
+const EXECUTOR_MAX_PAUSE: Duration = Duration::from_secs(15 * 60);
+
+/// Outcome mails queued per executor pass.
+const MAIL_BATCH: i64 = 100;
 
 /// The persisted owners see everything; a scope admin their scopes'; anyone a proposal
 /// that names them, as a member of its roster or as the person it is for — the last as a
@@ -85,91 +97,6 @@ pub fn visible(viewer: &ApprovalViewer, record: &ApprovalRecord) -> Option<Reade
 	} else {
 		None
 	}
-}
-
-fn level_to(level: Level) -> cc::ApprovalLevel {
-	match level {
-		Level::Platform => cc::ApprovalLevel::Platform,
-		Level::Scope => cc::ApprovalLevel::Scope,
-	}
-}
-
-fn state_to(state: ApprovalState) -> cc::ApprovalState {
-	match state {
-		ApprovalState::Open => cc::ApprovalState::Open,
-		ApprovalState::Passed => cc::ApprovalState::Passed,
-		ApprovalState::Executed => cc::ApprovalState::Executed,
-		ApprovalState::ExecutionFailed => cc::ApprovalState::ExecutionFailed,
-		ApprovalState::Rejected => cc::ApprovalState::Rejected,
-		ApprovalState::Vetoed => cc::ApprovalState::Vetoed,
-		ApprovalState::Expired => cc::ApprovalState::Expired,
-		ApprovalState::Cancelled => cc::ApprovalState::Cancelled,
-		ApprovalState::Void => cc::ApprovalState::Void,
-	}
-}
-
-fn state_from(raw: i32) -> Result<Option<ApprovalState>, Status> {
-	Ok(Some(match cc::ApprovalState::try_from(raw) {
-		Ok(cc::ApprovalState::Unspecified) => return Ok(None),
-		Ok(cc::ApprovalState::Open) => ApprovalState::Open,
-		Ok(cc::ApprovalState::Passed) => ApprovalState::Passed,
-		Ok(cc::ApprovalState::Executed) => ApprovalState::Executed,
-		Ok(cc::ApprovalState::ExecutionFailed) => ApprovalState::ExecutionFailed,
-		Ok(cc::ApprovalState::Rejected) => ApprovalState::Rejected,
-		Ok(cc::ApprovalState::Vetoed) => ApprovalState::Vetoed,
-		Ok(cc::ApprovalState::Expired) => ApprovalState::Expired,
-		Ok(cc::ApprovalState::Cancelled) => ApprovalState::Cancelled,
-		Ok(cc::ApprovalState::Void) => ApprovalState::Void,
-		Err(_) => return Err(Status::invalid_argument("unknown approval state")),
-	}))
-}
-
-fn vote_to(vote: Vote) -> cc::ApprovalVote {
-	match vote {
-		Vote::Pending => cc::ApprovalVote::Pending,
-		Vote::For => cc::ApprovalVote::For,
-		Vote::Against => cc::ApprovalVote::Against,
-	}
-}
-
-fn outcome_to(outcome: Option<Outcome>) -> cc::ApprovalOutcome {
-	match outcome {
-		None => cc::ApprovalOutcome::Unspecified,
-		Some(Outcome::Executed) => cc::ApprovalOutcome::Executed,
-		Some(Outcome::Failed) => cc::ApprovalOutcome::Failed,
-		Some(Outcome::Void) => cc::ApprovalOutcome::Void,
-	}
-}
-
-fn field_to(field: Field) -> ApprovalFieldValue {
-	use approval_field_value::Value;
-	ApprovalFieldValue {
-		key: field.key,
-		value: Some(match field.value {
-			FieldValue::Text(text) => Value::Text(text),
-			FieldValue::Amount(Amount { value, currency }) => Value::Amount(ApprovalAmount { value, currency }),
-			FieldValue::Bps(bps) => Value::Bps(bps),
-			FieldValue::Flag(flag) => Value::Flag(flag),
-			FieldValue::User(subject) => Value::AuthSubject(subject),
-			FieldValue::Timestamp(at) => Value::Timestamp(at),
-			FieldValue::Count(count) => Value::Count(count),
-		}),
-	}
-}
-
-fn field_from(field: ApprovalFieldValue) -> Result<Field, Status> {
-	use approval_field_value::Value;
-	let value = match field.value {
-		Some(Value::Text(text)) => FieldValue::Text(text),
-		Some(Value::Amount(ApprovalAmount { value, currency })) => FieldValue::Amount(Amount { value, currency }),
-		Some(Value::Bps(bps)) => FieldValue::Bps(bps),
-		Some(Value::Flag(flag)) => FieldValue::Flag(flag),
-		Some(Value::AuthSubject(subject)) => FieldValue::User(subject),
-		Some(Value::Timestamp(at)) => FieldValue::Timestamp(at),
-		Some(Value::Count(count)) => FieldValue::Count(count),
-		None => return Err(invalid(format!("field `{}` carries no value", field.key))),
-	};
-	Ok(Field { key: field.key, value })
 }
 
 /// Who reads a proposal, for what the wire form may carry about the deciders.
@@ -275,40 +202,6 @@ pub fn approval_to(record: ApprovalRecord, reader: Reader) -> Approval {
 	}
 }
 
-fn policy_to(scope: &str, policy: rules::ScopePolicy) -> ScopeApprovalPolicy {
-	ScopeApprovalPolicy {
-		scope: scope.to_owned(),
-		version: policy.version,
-		quorum_bps: policy.quorum_bps,
-		delay_secs: policy.delay_secs,
-		ttl_secs: policy.ttl_secs,
-		thresholds: policy
-			.thresholds
-			.into_iter()
-			.map(|t| cc::ApprovalThreshold {
-				kind: t.kind,
-				parameter: t.parameter,
-				value: t.value,
-			})
-			.collect(),
-	}
-}
-
-/// A list cursor: the `(created_at, id)` of a page's last row. Opaque to the caller.
-fn cursor_to(record: &ApprovalRecord) -> String {
-	format!("{}_{}", record.created_at, record.id)
-}
-
-fn cursor_from(raw: &str) -> Result<Option<(i64, Uuid)>, Status> {
-	if raw.is_empty() {
-		return Ok(None);
-	}
-	raw.split_once('_')
-		.and_then(|(at, id)| Some((at.parse().ok()?, Uuid::parse_str(id).ok()?)))
-		.map(Some)
-		.ok_or_else(|| Status::invalid_argument("cursor is not one this service handed out"))
-}
-
 /// `ApprovalService`: the human side, inside the user auth layer.
 #[derive(Clone)]
 pub struct Approvals {
@@ -317,7 +210,6 @@ pub struct Approvals {
 	approvals: Arc<dyn ApprovalRepository>,
 	catalogs: Arc<dyn ScopeCatalogRepository>,
 }
-
 impl Approvals {
 	pub fn new(
 		users: Arc<dyn UserDirectoryRepository>,
@@ -353,6 +245,488 @@ impl Approvals {
 		let reader = visible(viewer, &record).ok_or_else(hidden)?;
 		Ok((record, reader))
 	}
+
+	/// The decisions about a person share one shape: an owner names an account and a
+	/// reason, and the platform's other owners decide.
+	async fn propose_person(&self, effect: rules::PersonEffect, request: Request<ProposePersonDecisionRequest>) -> Result<Response<Approval>, Status> {
+		let caller = self.caller(&request).await?;
+		let viewer = self.approvals.viewer(caller).await.map_err(domain_to_status)?;
+		if !viewer.owner {
+			return Err(Status::permission_denied(format!("{} is opened by an active platform owner", effect.rpc())));
+		}
+		let req = request.into_inner();
+		if req.reason.trim().is_empty() {
+			return Err(Status::invalid_argument("a reason is required"));
+		}
+		rules::check_text("reason", &req.reason, TEXT_FIELD_BYTES).map_err(invalid)?;
+		let named = match &req.subject {
+			Some(cc::propose_person_decision_request::Subject::UserId(raw)) =>
+				PersonRef::Id(UserId::from_raw(Uuid::parse_str(raw).map_err(|_| Status::invalid_argument("user_id is not a user id"))?)),
+			Some(cc::propose_person_decision_request::Subject::Account(handle)) => PersonRef::Handle(handle),
+			None => return Err(Status::invalid_argument("name the account by user_id or account")),
+		};
+		let account = self
+			.approvals
+			.account(named)
+			.await
+			.map_err(domain_to_status)?
+			.ok_or_else(|| Status::not_found("no account by that name"))?;
+		let fields = vec![
+			Field {
+				key: "account".into(),
+				value: FieldValue::User(account.auth_subject),
+			},
+			Field {
+				key: "reason".into(),
+				value: FieldValue::Text(req.reason.clone()),
+			},
+		];
+		let action = rules::Action::People {
+			effect,
+			user: account.id.raw(),
+			opened_by: caller.raw(),
+		};
+		// One live decision per kind and account: every one about this account collides on
+		// the live-subject index.
+		let record = self
+			.open_own(caller, effect.kind(), ROOT.to_owned(), format!("user:{}", account.id.raw()), fields, req.reason, action)
+			.await?;
+		Ok(Response::new(record))
+	}
+
+	/// The roster as the wire shows it. `below_payout_floor` is the money plane's warning,
+	/// not a rule that blocks anything: two owners is a legal roster that cannot authorize
+	/// a payout.
+	async fn owner_list(&self) -> Result<PlatformOwnerList, Status> {
+		let owners = self.approvals.owner_roster().await.map_err(domain_to_status)?;
+		Ok(PlatformOwnerList {
+			below_payout_floor: owners.len() < domain::governance::PAYOUT_MIN_OWNERS,
+			items: owners
+				.into_iter()
+				.map(|owner| PlatformOwner {
+					user_id: owner.id.to_string(),
+					email: owner.email.unwrap_or_default(),
+					display_name: owner.display_name.unwrap_or_default(),
+					owner_since: owner.owner_since,
+				})
+				.collect(),
+		})
+	}
+
+	/// Open one of this plane's own kinds for `opener`, who is proven by the session and
+	/// so kept off the roster (D23).
+	#[allow(clippy::too_many_arguments)] // why: every argument is a distinct part of the proposal; a struct for one private call would only rename them
+	async fn open_own(&self, opener: UserId, kind: &str, scope: String, subject_ref: String, fields: Vec<Field>, reason: String, action: rules::Action) -> Result<Approval, Status> {
+		let exclude: Vec<UserId> = action.off_roster(opener.raw()).into_iter().map(UserId::from_raw).collect();
+		let kind = rules::builtin_kinds()
+			.into_iter()
+			.find(|k| k.name == kind)
+			.ok_or_else(|| Status::internal("a built-in kind is missing"))?;
+		let fields = rules::check_fields(&kind, fields).map_err(invalid)?;
+		let (_, opener_subject, _) = self
+			.approvals
+			.person(PersonRef::Id(opener))
+			.await
+			.map_err(domain_to_status)?
+			.ok_or_else(|| Status::permission_denied("no active account behind this token"))?;
+		let payload_hash = hex(&Sha256::digest(rules::payload_preimage(&kind.name, &scope, &subject_ref, &fields)));
+		let new = NewApproval {
+			id: Uuid::new_v4(),
+			kind,
+			proposer: rules::OWN_NAMESPACE.to_owned(),
+			scope,
+			subject_ref,
+			fields,
+			payload_hash,
+			requested_by: Some(opener_subject),
+			reason,
+			dedupe_key: Uuid::new_v4().to_string(),
+			client: String::new(),
+			exclude,
+			action: Some(action),
+			proven: None,
+		};
+		let record = match self.approvals.propose(new).await.map_err(domain_to_status)? {
+			Proposed::Opened(record) | Proposed::Existing(record) => record,
+			// A proposal over a session presents no proof, so none can be spent.
+			Proposed::ProofSpent => return Err(Status::internal("a proposal over a session was refused for a spent proof")),
+			Proposed::Saturated =>
+				return Err(Status::resource_exhausted(
+					"too many of this plane's own proposals are live (a person has at most a few decisions about people open at once): withdraw or wait for some",
+				)),
+		};
+		tracing::info!(approval = %record.id, kind = %record.kind, scope = %record.scope, by = %opener, "approval opened over a session");
+		let viewer = self.approvals.viewer(opener).await.map_err(domain_to_status)?;
+		let reader = visible(&viewer, &record).unwrap_or(Reader::Bystander);
+		Ok(approval_to(record, reader))
+	}
+}
+
+/// `ApprovalExecutionService`: the proposing services, outside the user auth layer.
+#[derive(Clone)]
+pub struct ApprovalExecution {
+	callers: ServiceCallers,
+	/// This plane's own access tokens, presented by the bridge. `None` where this plane
+	/// verifies no tokens: a proposal presenting one is refused.
+	user_tokens: Option<Arc<dyn crate::ports::UserTokenVerifier>>,
+	/// A relying party's own access tokens, presented by that client. `None` where no
+	/// client is registered.
+	client_tokens: Option<Arc<dyn crate::ports::UserTokenVerifier>>,
+	approvals: Arc<dyn ApprovalRepository>,
+	catalogs: Arc<dyn ScopeCatalogRepository>,
+}
+impl ApprovalExecution {
+	/// This plane's verifier, for the user token the bridge presents beside `requested_by`.
+	pub fn with_user_tokens(mut self, tokens: Arc<dyn crate::ports::UserTokenVerifier>) -> Self {
+		self.user_tokens = Some(tokens);
+		self
+	}
+
+	/// The relying parties' verifier, for the user token a client presents beside
+	/// `requested_by`: the client's own, never this plane's (a client cannot obtain one) and
+	/// never another client's.
+	pub fn with_client_tokens(mut self, tokens: Arc<dyn crate::ports::UserTokenVerifier>) -> Self {
+		self.client_tokens = Some(tokens);
+		self
+	}
+
+	pub fn new(callers: ServiceCallers, approvals: Arc<dyn ApprovalRepository>, catalogs: Arc<dyn ScopeCatalogRepository>) -> Self {
+		Self {
+			callers,
+			user_tokens: None,
+			client_tokens: None,
+			approvals,
+			catalogs,
+		}
+	}
+
+	async fn caller<T>(&self, request: &Request<T>) -> Result<ServiceCaller, Status> {
+		self.callers.authenticate(request, "approval execution").await
+	}
+
+	/// The proposal, if it is `namespace`'s; any other is the same `NOT_FOUND` as an
+	/// unknown id.
+	async fn own(&self, namespace: &str, id: Uuid) -> Result<ApprovalRecord, Status> {
+		match self.approvals.find(id).await.map_err(domain_to_status)? {
+			Some(record) if record.proposer == namespace => Ok(record),
+			_ => Err(hidden()),
+		}
+	}
+
+	/// The account the proposer proved asked for it: the subject of an access token
+	/// presented in `x-ev-user-token` beside `requested_by` (D24(1)) — this plane's own from
+	/// the bridge, the client's own from a relying party (its audience, a live session of
+	/// that client). Both carry the session's `auth_time` and are held to the same rules. No
+	/// token: the name is information and proves nothing. Whether it is `requested_by`'s,
+	/// and still speaks for an active account, is decided where the proposal is opened.
+	async fn proven_initiator(&self, caller: &ServiceCaller, token: &Option<String>, requested_by: &str) -> Result<Option<crate::ports::ProvenInitiator>, Status> {
+		let Some(token) = token else { return Ok(None) };
+		if requested_by.is_empty() {
+			return Err(Status::invalid_argument("a user token proves who asked: name them in requested_by"));
+		}
+		let verifier = match caller {
+			ServiceCaller::Bridge => self.user_tokens.as_ref(),
+			ServiceCaller::Client(_) => self.client_tokens.as_ref(),
+		};
+		let tokens = verifier.ok_or_else(|| Status::unauthenticated("no user token can be verified on this plane"))?;
+		let claims = tokens.verify(token).await.map_err(|err| match err {
+			evconcierge_auth::AuthError::Unavailable => Status::unavailable("user token not verifiable now"),
+			_ => Status::unauthenticated("invalid user token"),
+		})?;
+		if !claims.is_access() {
+			return Err(Status::unauthenticated("invalid user token"));
+		}
+		// The client verifier admits every client's audience; a client speaks only with a
+		// token issued to itself, as on a scope inbox write.
+		if let ServiceCaller::Client(client) = caller
+			&& claims.aud != client.audience
+		{
+			return Err(Status::permission_denied("the user token was issued to another client"));
+		}
+		let user = Uuid::parse_str(&claims.sub).map_err(|_| Status::unauthenticated("invalid user token"))?;
+		// Fresh: a token kept from a session an hour ago proves the service could act as
+		// that person then, not that they asked for this. Paired with spending the digest,
+		// a proof is one token minted for one request.
+		let now = self.approvals.now().await.map_err(domain_to_status)?;
+		match claim_age(claims.iat, now) {
+			ClaimAge::Fresh => {}
+			ClaimAge::Stale => {
+				return Err(reauth_required(format!(
+					"the user token is older than {PROOF_MAX_AGE_SECS} seconds; re-authenticate and retry with a new token"
+				)));
+			}
+			ClaimAge::Ahead => {
+				return Err(reauth_required(format!(
+					"the user token is dated more than {CLAIM_SKEW_SECS} seconds ahead of this plane's clock; re-authenticate and retry with a new token"
+				)));
+			}
+		}
+		// A young token alone shows only that the session was alive: a refresh mints one
+		// with the old `auth_time` (concierge#171). The person must have proven themselves
+		// again just now (`/auth/reauth/*` moves `auth_time`); a token without the claim
+		// comes from a session older than it and counts as stale.
+		let auth_time = claims.auth_time.unwrap_or(0);
+		match claim_age(auth_time, now) {
+			ClaimAge::Fresh => {}
+			ClaimAge::Stale => {
+				return Err(reauth_required(format!(
+					"the person who asked has not re-authenticated in the last {PROOF_MAX_AGE_SECS} seconds; re-authenticate and retry with a new token"
+				)));
+			}
+			// The session store never moves `auth_time` backwards, so one stamped ahead by a
+			// clock jump stays ahead through every re-authentication; a new sign-in opens a
+			// session stamped by the clock as it is now.
+			ClaimAge::Ahead => {
+				return Err(reauth_required(format!(
+					"the session's last authentication is dated more than {CLAIM_SKEW_SECS} seconds ahead of this plane's clock; sign in again and retry with a new token"
+				)));
+			}
+		}
+		Ok(Some(crate::ports::ProvenInitiator {
+			user: UserId::from_raw(user),
+			token_version: claims.token_version,
+			token_digest: hex(&Sha256::digest(token.as_bytes())),
+			reauth_digest: reauth_digest(user, auth_time),
+		}))
+	}
+}
+
+/// One pass of this plane's executor: carry out every passed `concierge:*` proposal that
+/// is due and not waiting out its own backoff, each in its own transaction with its outcome.
+pub async fn execute_due(approvals: &dyn ApprovalRepository, backoff: &mut ExecutorBackoff, interval: Duration) -> Result<ExecutorPass, domain::error::DomainError> {
+	let mut pass = ExecutorPass::default();
+	let due = approvals.pull(rules::OWN_NAMESPACE, EXECUTOR_BATCH).await?;
+	let now = Instant::now();
+	backoff.forget_all_but(&due.iter().map(|d| d.id).collect::<Vec<_>>());
+	for due in due {
+		// One decision the store cannot carry out must not hold up the ones behind it, nor
+		// be asked again every pass: it waits out its own backoff, until it lapses.
+		if !backoff.due(due.id, now) {
+			pass.deferred += 1;
+			continue;
+		}
+		match approvals.execute(due.id).await {
+			Ok(Some(outcome)) => {
+				tracing::info!(approval = %due.id, kind = %due.kind, scope = %due.scope, outcome = outcome.as_str(), "approval executed by this plane");
+				backoff.succeeded(due.id);
+				pass.closed += 1;
+			}
+			Ok(None) => backoff.succeeded(due.id),
+			Err(err) => {
+				let retry_in = backoff.failed(due.id, now, interval);
+				tracing::error!(approval = %due.id, kind = %due.kind, scope = %due.scope, %err, retry_in_secs = retry_in.as_secs(), "executing an approval failed");
+				pass.failed += 1;
+			}
+		}
+	}
+	Ok(pass)
+}
+
+/// What one executor pass did.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ExecutorPass {
+	pub closed: usize,
+	pub failed: usize,
+	/// Due, and skipped while it waits out its own backoff.
+	pub deferred: usize,
+}
+
+/// The wait after `failing` attempts in a row at one decision: the interval, doubled per
+/// failure, up to `EXECUTOR_MAX_PAUSE`.
+pub fn executor_pause(interval: Duration, failing: u32) -> Duration {
+	interval.saturating_mul(1u32 << failing.min(10)).min(EXECUTOR_MAX_PAUSE.max(interval))
+}
+
+/// Per-decision backoff (review of #142): a decision the store keeps refusing is retried
+/// ever less often, while every other due decision is executed on the ordinary interval —
+/// one poisoned decision must not hold the healthy ones back. In memory: a restart retries
+/// at once, which is the right answer to whatever was wrong before it.
+#[derive(Debug, Default)]
+pub struct ExecutorBackoff {
+	failing: HashMap<Uuid, (u32, Instant)>,
+}
+impl ExecutorBackoff {
+	pub fn due(&self, id: Uuid, now: Instant) -> bool {
+		self.failing.get(&id).is_none_or(|(_, next)| now >= *next)
+	}
+
+	/// Records a failure; answers how long until the next attempt.
+	pub fn failed(&mut self, id: Uuid, now: Instant, interval: Duration) -> Duration {
+		let failures = self.failing.get(&id).map_or(0, |(n, _)| *n).saturating_add(1);
+		let wait = executor_pause(interval, failures);
+		self.failing.insert(id, (failures, now + wait));
+		wait
+	}
+
+	pub fn succeeded(&mut self, id: Uuid) {
+		self.failing.remove(&id);
+	}
+
+	/// Drops every decision no longer due — executed, vetoed, lapsed — so the map holds at
+	/// most one batch.
+	pub fn forget_all_but(&mut self, due: &[Uuid]) {
+		self.failing.retain(|id, _| due.contains(id));
+	}
+}
+
+/// The executor loop (D23): what this plane's own approvals do once passed. A second loop
+/// beside the hold sweep, because a passed decision nobody carries out lapses unexecuted
+/// after its window — and unlike a service, this plane has nobody else to pull it.
+pub async fn run_executor(approvals: Arc<dyn ApprovalRepository>, interval: Duration) {
+	tracing::info!(interval_secs = interval.as_secs(), "approval executor started");
+	let mut backoff = ExecutorBackoff::default();
+	loop {
+		let pass = execute_due(approvals.as_ref(), &mut backoff, interval).await;
+		// The outcome mail rides this loop rather than a third one: it is the same kind of
+		// work — settling what the clock and the other acts moved — and needs no other
+		// cadence. Its failure is its own: it never stops a decision being carried out.
+		match approvals.mail_outcomes(MAIL_BATCH).await {
+			Ok(told) if told > 0 => tracing::info!(told, "approval outcomes queued for mail"),
+			Ok(_) => {}
+			Err(err) => tracing::error!(%err, "queueing approval outcome mail failed; requesters are not being told"),
+		}
+		match pass {
+			Ok(pass) if pass.failed == 0 && pass.deferred == 0 && usize::try_from(EXECUTOR_BATCH).is_ok_and(|batch| pass.closed >= batch) => continue,
+			Ok(_) => {}
+			Err(err) => tracing::error!(%err, "the approval executor failed; passed concierge:* decisions are not being carried out"),
+		}
+		tokio::time::sleep(interval).await;
+	}
+}
+
+fn page(limit: u32) -> i64 {
+	i64::from(if limit == 0 { DEFAULT_PAGE } else { limit.min(MAX_PAGE) })
+}
+
+fn approval_id(raw: &str) -> Result<Uuid, Status> {
+	Uuid::parse_str(raw).map_err(|_| Status::not_found("approval not found"))
+}
+
+fn hidden() -> Status {
+	Status::not_found("approval not found")
+}
+
+fn invalid(why: String) -> Status {
+	Status::invalid_argument(why)
+}
+
+fn level_to(level: Level) -> cc::ApprovalLevel {
+	match level {
+		Level::Platform => cc::ApprovalLevel::Platform,
+		Level::Scope => cc::ApprovalLevel::Scope,
+	}
+}
+
+fn state_to(state: ApprovalState) -> cc::ApprovalState {
+	match state {
+		ApprovalState::Open => cc::ApprovalState::Open,
+		ApprovalState::Passed => cc::ApprovalState::Passed,
+		ApprovalState::Executed => cc::ApprovalState::Executed,
+		ApprovalState::ExecutionFailed => cc::ApprovalState::ExecutionFailed,
+		ApprovalState::Rejected => cc::ApprovalState::Rejected,
+		ApprovalState::Vetoed => cc::ApprovalState::Vetoed,
+		ApprovalState::Expired => cc::ApprovalState::Expired,
+		ApprovalState::Cancelled => cc::ApprovalState::Cancelled,
+		ApprovalState::Void => cc::ApprovalState::Void,
+	}
+}
+
+fn state_from(raw: i32) -> Result<Option<ApprovalState>, Status> {
+	Ok(Some(match cc::ApprovalState::try_from(raw) {
+		Ok(cc::ApprovalState::Unspecified) => return Ok(None),
+		Ok(cc::ApprovalState::Open) => ApprovalState::Open,
+		Ok(cc::ApprovalState::Passed) => ApprovalState::Passed,
+		Ok(cc::ApprovalState::Executed) => ApprovalState::Executed,
+		Ok(cc::ApprovalState::ExecutionFailed) => ApprovalState::ExecutionFailed,
+		Ok(cc::ApprovalState::Rejected) => ApprovalState::Rejected,
+		Ok(cc::ApprovalState::Vetoed) => ApprovalState::Vetoed,
+		Ok(cc::ApprovalState::Expired) => ApprovalState::Expired,
+		Ok(cc::ApprovalState::Cancelled) => ApprovalState::Cancelled,
+		Ok(cc::ApprovalState::Void) => ApprovalState::Void,
+		Err(_) => return Err(Status::invalid_argument("unknown approval state")),
+	}))
+}
+
+fn vote_to(vote: Vote) -> cc::ApprovalVote {
+	match vote {
+		Vote::Pending => cc::ApprovalVote::Pending,
+		Vote::For => cc::ApprovalVote::For,
+		Vote::Against => cc::ApprovalVote::Against,
+	}
+}
+
+fn outcome_to(outcome: Option<Outcome>) -> cc::ApprovalOutcome {
+	match outcome {
+		None => cc::ApprovalOutcome::Unspecified,
+		Some(Outcome::Executed) => cc::ApprovalOutcome::Executed,
+		Some(Outcome::Failed) => cc::ApprovalOutcome::Failed,
+		Some(Outcome::Void) => cc::ApprovalOutcome::Void,
+	}
+}
+
+fn field_to(field: Field) -> ApprovalFieldValue {
+	use approval_field_value::Value;
+	ApprovalFieldValue {
+		key: field.key,
+		value: Some(match field.value {
+			FieldValue::Text(text) => Value::Text(text),
+			FieldValue::Amount(Amount { value, currency }) => Value::Amount(ApprovalAmount { value, currency }),
+			FieldValue::Bps(bps) => Value::Bps(bps),
+			FieldValue::Flag(flag) => Value::Flag(flag),
+			FieldValue::User(subject) => Value::AuthSubject(subject),
+			FieldValue::Timestamp(at) => Value::Timestamp(at),
+			FieldValue::Count(count) => Value::Count(count),
+		}),
+	}
+}
+
+fn field_from(field: ApprovalFieldValue) -> Result<Field, Status> {
+	use approval_field_value::Value;
+	let value = match field.value {
+		Some(Value::Text(text)) => FieldValue::Text(text),
+		Some(Value::Amount(ApprovalAmount { value, currency })) => FieldValue::Amount(Amount { value, currency }),
+		Some(Value::Bps(bps)) => FieldValue::Bps(bps),
+		Some(Value::Flag(flag)) => FieldValue::Flag(flag),
+		Some(Value::AuthSubject(subject)) => FieldValue::User(subject),
+		Some(Value::Timestamp(at)) => FieldValue::Timestamp(at),
+		Some(Value::Count(count)) => FieldValue::Count(count),
+		None => return Err(invalid(format!("field `{}` carries no value", field.key))),
+	};
+	Ok(Field { key: field.key, value })
+}
+
+fn policy_to(scope: &str, policy: rules::ScopePolicy) -> ScopeApprovalPolicy {
+	ScopeApprovalPolicy {
+		scope: scope.to_owned(),
+		version: policy.version,
+		quorum_bps: policy.quorum_bps,
+		delay_secs: policy.delay_secs,
+		ttl_secs: policy.ttl_secs,
+		thresholds: policy
+			.thresholds
+			.into_iter()
+			.map(|t| cc::ApprovalThreshold {
+				kind: t.kind,
+				parameter: t.parameter,
+				value: t.value,
+			})
+			.collect(),
+	}
+}
+
+/// A list cursor: the `(created_at, id)` of a page's last row. Opaque to the caller.
+fn cursor_to(record: &ApprovalRecord) -> String {
+	format!("{}_{}", record.created_at, record.id)
+}
+
+fn cursor_from(raw: &str) -> Result<Option<(i64, Uuid)>, Status> {
+	if raw.is_empty() {
+		return Ok(None);
+	}
+	raw.split_once('_')
+		.and_then(|(at, id)| Some((at.parse().ok()?, Uuid::parse_str(id).ok()?)))
+		.map(Some)
+		.ok_or_else(|| Status::invalid_argument("cursor is not one this service handed out"))
 }
 
 #[tonic::async_trait]
@@ -665,257 +1039,6 @@ impl ApprovalService for Approvals {
 	}
 }
 
-impl Approvals {
-	/// The decisions about a person share one shape: an owner names an account and a
-	/// reason, and the platform's other owners decide.
-	async fn propose_person(&self, effect: rules::PersonEffect, request: Request<ProposePersonDecisionRequest>) -> Result<Response<Approval>, Status> {
-		let caller = self.caller(&request).await?;
-		let viewer = self.approvals.viewer(caller).await.map_err(domain_to_status)?;
-		if !viewer.owner {
-			return Err(Status::permission_denied(format!("{} is opened by an active platform owner", effect.rpc())));
-		}
-		let req = request.into_inner();
-		if req.reason.trim().is_empty() {
-			return Err(Status::invalid_argument("a reason is required"));
-		}
-		rules::check_text("reason", &req.reason, TEXT_FIELD_BYTES).map_err(invalid)?;
-		let named = match &req.subject {
-			Some(cc::propose_person_decision_request::Subject::UserId(raw)) =>
-				PersonRef::Id(UserId::from_raw(Uuid::parse_str(raw).map_err(|_| Status::invalid_argument("user_id is not a user id"))?)),
-			Some(cc::propose_person_decision_request::Subject::Account(handle)) => PersonRef::Handle(handle),
-			None => return Err(Status::invalid_argument("name the account by user_id or account")),
-		};
-		let account = self
-			.approvals
-			.account(named)
-			.await
-			.map_err(domain_to_status)?
-			.ok_or_else(|| Status::not_found("no account by that name"))?;
-		let fields = vec![
-			Field {
-				key: "account".into(),
-				value: FieldValue::User(account.auth_subject),
-			},
-			Field {
-				key: "reason".into(),
-				value: FieldValue::Text(req.reason.clone()),
-			},
-		];
-		let action = rules::Action::People {
-			effect,
-			user: account.id.raw(),
-			opened_by: caller.raw(),
-		};
-		// One live decision per kind and account: every one about this account collides on
-		// the live-subject index.
-		let record = self
-			.open_own(caller, effect.kind(), ROOT.to_owned(), format!("user:{}", account.id.raw()), fields, req.reason, action)
-			.await?;
-		Ok(Response::new(record))
-	}
-
-	/// The roster as the wire shows it. `below_payout_floor` is the money plane's warning,
-	/// not a rule that blocks anything: two owners is a legal roster that cannot authorize
-	/// a payout.
-	async fn owner_list(&self) -> Result<PlatformOwnerList, Status> {
-		let owners = self.approvals.owner_roster().await.map_err(domain_to_status)?;
-		Ok(PlatformOwnerList {
-			below_payout_floor: owners.len() < domain::governance::PAYOUT_MIN_OWNERS,
-			items: owners
-				.into_iter()
-				.map(|owner| PlatformOwner {
-					user_id: owner.id.to_string(),
-					email: owner.email.unwrap_or_default(),
-					display_name: owner.display_name.unwrap_or_default(),
-					owner_since: owner.owner_since,
-				})
-				.collect(),
-		})
-	}
-}
-
-impl Approvals {
-	/// Open one of this plane's own kinds for `opener`, who is proven by the session and
-	/// so kept off the roster (D23).
-	#[allow(clippy::too_many_arguments)] // why: every argument is a distinct part of the proposal; a struct for one private call would only rename them
-	async fn open_own(&self, opener: UserId, kind: &str, scope: String, subject_ref: String, fields: Vec<Field>, reason: String, action: rules::Action) -> Result<Approval, Status> {
-		let exclude: Vec<UserId> = action.off_roster(opener.raw()).into_iter().map(UserId::from_raw).collect();
-		let kind = rules::builtin_kinds()
-			.into_iter()
-			.find(|k| k.name == kind)
-			.ok_or_else(|| Status::internal("a built-in kind is missing"))?;
-		let fields = rules::check_fields(&kind, fields).map_err(invalid)?;
-		let (_, opener_subject, _) = self
-			.approvals
-			.person(PersonRef::Id(opener))
-			.await
-			.map_err(domain_to_status)?
-			.ok_or_else(|| Status::permission_denied("no active account behind this token"))?;
-		let payload_hash = hex(&Sha256::digest(rules::payload_preimage(&kind.name, &scope, &subject_ref, &fields)));
-		let new = NewApproval {
-			id: Uuid::new_v4(),
-			kind,
-			proposer: rules::OWN_NAMESPACE.to_owned(),
-			scope,
-			subject_ref,
-			fields,
-			payload_hash,
-			requested_by: Some(opener_subject),
-			reason,
-			dedupe_key: Uuid::new_v4().to_string(),
-			client: String::new(),
-			exclude,
-			action: Some(action),
-			proven: None,
-		};
-		let record = match self.approvals.propose(new).await.map_err(domain_to_status)? {
-			Proposed::Opened(record) | Proposed::Existing(record) => record,
-			// A proposal over a session presents no proof, so none can be spent.
-			Proposed::ProofSpent => return Err(Status::internal("a proposal over a session was refused for a spent proof")),
-			Proposed::Saturated =>
-				return Err(Status::resource_exhausted(
-					"too many of this plane's own proposals are live (a person has at most a few decisions about people open at once): withdraw or wait for some",
-				)),
-		};
-		tracing::info!(approval = %record.id, kind = %record.kind, scope = %record.scope, by = %opener, "approval opened over a session");
-		let viewer = self.approvals.viewer(opener).await.map_err(domain_to_status)?;
-		let reader = visible(&viewer, &record).unwrap_or(Reader::Bystander);
-		Ok(approval_to(record, reader))
-	}
-}
-
-/// `ApprovalExecutionService`: the proposing services, outside the user auth layer.
-#[derive(Clone)]
-pub struct ApprovalExecution {
-	callers: ServiceCallers,
-	/// This plane's own access tokens, presented by the bridge. `None` where this plane
-	/// verifies no tokens: a proposal presenting one is refused.
-	user_tokens: Option<Arc<dyn crate::ports::UserTokenVerifier>>,
-	/// A relying party's own access tokens, presented by that client. `None` where no
-	/// client is registered.
-	client_tokens: Option<Arc<dyn crate::ports::UserTokenVerifier>>,
-	approvals: Arc<dyn ApprovalRepository>,
-	catalogs: Arc<dyn ScopeCatalogRepository>,
-}
-
-impl ApprovalExecution {
-	/// This plane's verifier, for the user token the bridge presents beside `requested_by`.
-	pub fn with_user_tokens(mut self, tokens: Arc<dyn crate::ports::UserTokenVerifier>) -> Self {
-		self.user_tokens = Some(tokens);
-		self
-	}
-
-	/// The relying parties' verifier, for the user token a client presents beside
-	/// `requested_by`: the client's own, never this plane's (a client cannot obtain one) and
-	/// never another client's.
-	pub fn with_client_tokens(mut self, tokens: Arc<dyn crate::ports::UserTokenVerifier>) -> Self {
-		self.client_tokens = Some(tokens);
-		self
-	}
-
-	pub fn new(callers: ServiceCallers, approvals: Arc<dyn ApprovalRepository>, catalogs: Arc<dyn ScopeCatalogRepository>) -> Self {
-		Self {
-			callers,
-			user_tokens: None,
-			client_tokens: None,
-			approvals,
-			catalogs,
-		}
-	}
-
-	async fn caller<T>(&self, request: &Request<T>) -> Result<ServiceCaller, Status> {
-		self.callers.authenticate(request, "approval execution").await
-	}
-
-	/// The proposal, if it is `namespace`'s; any other is the same `NOT_FOUND` as an
-	/// unknown id.
-	async fn own(&self, namespace: &str, id: Uuid) -> Result<ApprovalRecord, Status> {
-		match self.approvals.find(id).await.map_err(domain_to_status)? {
-			Some(record) if record.proposer == namespace => Ok(record),
-			_ => Err(hidden()),
-		}
-	}
-}
-
-impl ApprovalExecution {
-	/// The account the proposer proved asked for it: the subject of an access token
-	/// presented in `x-ev-user-token` beside `requested_by` (D24(1)) — this plane's own from
-	/// the bridge, the client's own from a relying party (its audience, a live session of
-	/// that client). Both carry the session's `auth_time` and are held to the same rules. No
-	/// token: the name is information and proves nothing. Whether it is `requested_by`'s,
-	/// and still speaks for an active account, is decided where the proposal is opened.
-	async fn proven_initiator(&self, caller: &ServiceCaller, token: &Option<String>, requested_by: &str) -> Result<Option<crate::ports::ProvenInitiator>, Status> {
-		let Some(token) = token else { return Ok(None) };
-		if requested_by.is_empty() {
-			return Err(Status::invalid_argument("a user token proves who asked: name them in requested_by"));
-		}
-		let verifier = match caller {
-			ServiceCaller::Bridge => self.user_tokens.as_ref(),
-			ServiceCaller::Client(_) => self.client_tokens.as_ref(),
-		};
-		let tokens = verifier.ok_or_else(|| Status::unauthenticated("no user token can be verified on this plane"))?;
-		let claims = tokens.verify(token).await.map_err(|err| match err {
-			evconcierge_auth::AuthError::Unavailable => Status::unavailable("user token not verifiable now"),
-			_ => Status::unauthenticated("invalid user token"),
-		})?;
-		if !claims.is_access() {
-			return Err(Status::unauthenticated("invalid user token"));
-		}
-		// The client verifier admits every client's audience; a client speaks only with a
-		// token issued to itself, as on a scope inbox write.
-		if let ServiceCaller::Client(client) = caller
-			&& claims.aud != client.audience
-		{
-			return Err(Status::permission_denied("the user token was issued to another client"));
-		}
-		let user = Uuid::parse_str(&claims.sub).map_err(|_| Status::unauthenticated("invalid user token"))?;
-		// Fresh: a token kept from a session an hour ago proves the service could act as
-		// that person then, not that they asked for this. Paired with spending the digest,
-		// a proof is one token minted for one request.
-		let now = self.approvals.now().await.map_err(domain_to_status)?;
-		match claim_age(claims.iat, now) {
-			ClaimAge::Fresh => {}
-			ClaimAge::Stale => {
-				return Err(reauth_required(format!(
-					"the user token is older than {PROOF_MAX_AGE_SECS} seconds; re-authenticate and retry with a new token"
-				)));
-			}
-			ClaimAge::Ahead => {
-				return Err(reauth_required(format!(
-					"the user token is dated more than {CLAIM_SKEW_SECS} seconds ahead of this plane's clock; re-authenticate and retry with a new token"
-				)));
-			}
-		}
-		// A young token alone shows only that the session was alive: a refresh mints one
-		// with the old `auth_time` (concierge#171). The person must have proven themselves
-		// again just now (`/auth/reauth/*` moves `auth_time`); a token without the claim
-		// comes from a session older than it and counts as stale.
-		let auth_time = claims.auth_time.unwrap_or(0);
-		match claim_age(auth_time, now) {
-			ClaimAge::Fresh => {}
-			ClaimAge::Stale => {
-				return Err(reauth_required(format!(
-					"the person who asked has not re-authenticated in the last {PROOF_MAX_AGE_SECS} seconds; re-authenticate and retry with a new token"
-				)));
-			}
-			// The session store never moves `auth_time` backwards, so one stamped ahead by a
-			// clock jump stays ahead through every re-authentication; a new sign-in opens a
-			// session stamped by the clock as it is now.
-			ClaimAge::Ahead => {
-				return Err(reauth_required(format!(
-					"the session's last authentication is dated more than {CLAIM_SKEW_SECS} seconds ahead of this plane's clock; sign in again and retry with a new token"
-				)));
-			}
-		}
-		Ok(Some(crate::ports::ProvenInitiator {
-			user: UserId::from_raw(user),
-			token_version: claims.token_version,
-			token_digest: hex(&Sha256::digest(token.as_bytes())),
-			reauth_digest: reauth_digest(user, auth_time),
-		}))
-	}
-}
-
 /// Who the history names for a service's act: the client, or `bridge` for the money plane.
 fn service_actor(caller: &ServiceCaller) -> ApprovalActor<'_> {
 	ApprovalActor::Service(caller.publisher())
@@ -1000,10 +1123,9 @@ impl ApprovalExecutionService for ApprovalExecution {
 			}
 			Proposed::Saturated => {
 				return Err(Status::resource_exhausted(format!(
-					"`{}` already holds {} live proposals in scope `{}`; withdraw or wait for some before opening more",
+					"`{}` already holds {} live proposals in scope `{scope}`; withdraw or wait for some before opening more",
 					caller.namespace(),
-					rules::MAX_LIVE_PER_PROPOSER,
-					scope
+					rules::MAX_LIVE_PER_PROPOSER
 				)));
 			}
 		};
@@ -1087,28 +1209,9 @@ fn hex(bytes: &[u8]) -> String {
 	bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The oldest a user token may be to prove who asked for a proposal (D24(1), review of
-/// #141), and how long ago its holder may have last re-authenticated (`auth_time`,
-/// concierge#171): long enough for the person to re-authenticate and the money plane to
-/// call, short enough that a token lifted from a session cannot be replayed into a proof
-/// later, and that a live session alone is not taken for the person asking.
-const PROOF_MAX_AGE_SECS: i64 = 120;
-
-/// The word a proposer matches to send the person through `/auth/reauth/*` and retry. It
-/// is `FAILED_PRECONDITION`, not `UNAUTHENTICATED`: the token is valid and the proposer
-/// is configured right, only the person's last proof is too old, too far ahead or already
-/// spent — the same request fails the same way until they re-authenticate.
-const REAUTH_REQUIRED: &str = "reauth_required";
-
 fn reauth_required(why: String) -> Status {
 	Status::failed_precondition(format!("{REAUTH_REQUIRED}: {why}"))
 }
-
-/// How far ahead of `now` a claim may be dated. `now` is the database's clock and the
-/// claims are stamped by a replica's, so a few seconds of drift are honest. Without a
-/// bound, a clock that once jumped ahead (a failover) leaves a future `auth_time` in the
-/// session store, which keeps the larger value, and every refresh would prove again.
-const CLAIM_SKEW_SECS: i64 = 30;
 
 enum ClaimAge {
 	Fresh,
@@ -1133,119 +1236,6 @@ fn claim_age(at: u64, now: i64) -> ClaimAge {
 /// one spelling.
 fn reauth_digest(user: Uuid, auth_time: u64) -> String {
 	hex(&Sha256::digest(format!("reauth:{user}:{auth_time}").as_bytes()))
-}
-
-/// How many due `concierge:*` decisions one executor pass takes on.
-const EXECUTOR_BATCH: i64 = 100;
-
-/// One pass of this plane's executor: carry out every passed `concierge:*` proposal that
-/// is due and not waiting out its own backoff, each in its own transaction with its outcome.
-pub async fn execute_due(approvals: &dyn ApprovalRepository, backoff: &mut ExecutorBackoff, interval: Duration) -> Result<ExecutorPass, domain::error::DomainError> {
-	let mut pass = ExecutorPass::default();
-	let due = approvals.pull(rules::OWN_NAMESPACE, EXECUTOR_BATCH).await?;
-	let now = Instant::now();
-	backoff.forget_all_but(&due.iter().map(|d| d.id).collect::<Vec<_>>());
-	for due in due {
-		// One decision the store cannot carry out must not hold up the ones behind it, nor
-		// be asked again every pass: it waits out its own backoff, until it lapses.
-		if !backoff.due(due.id, now) {
-			pass.deferred += 1;
-			continue;
-		}
-		match approvals.execute(due.id).await {
-			Ok(Some(outcome)) => {
-				tracing::info!(approval = %due.id, kind = %due.kind, scope = %due.scope, outcome = outcome.as_str(), "approval executed by this plane");
-				backoff.succeeded(due.id);
-				pass.closed += 1;
-			}
-			Ok(None) => backoff.succeeded(due.id),
-			Err(err) => {
-				let retry_in = backoff.failed(due.id, now, interval);
-				tracing::error!(approval = %due.id, kind = %due.kind, scope = %due.scope, %err, retry_in_secs = retry_in.as_secs(), "executing an approval failed");
-				pass.failed += 1;
-			}
-		}
-	}
-	Ok(pass)
-}
-
-/// What one executor pass did.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ExecutorPass {
-	pub closed: usize,
-	pub failed: usize,
-	/// Due, and skipped while it waits out its own backoff.
-	pub deferred: usize,
-}
-
-/// The longest one failing decision waits between attempts.
-const EXECUTOR_MAX_PAUSE: Duration = Duration::from_secs(15 * 60);
-
-/// The wait after `failing` attempts in a row at one decision: the interval, doubled per
-/// failure, up to `EXECUTOR_MAX_PAUSE`.
-pub fn executor_pause(interval: Duration, failing: u32) -> Duration {
-	interval.saturating_mul(1u32 << failing.min(10)).min(EXECUTOR_MAX_PAUSE.max(interval))
-}
-
-/// Per-decision backoff (review of #142): a decision the store keeps refusing is retried
-/// ever less often, while every other due decision is executed on the ordinary interval —
-/// one poisoned decision must not hold the healthy ones back. In memory: a restart retries
-/// at once, which is the right answer to whatever was wrong before it.
-#[derive(Debug, Default)]
-pub struct ExecutorBackoff {
-	failing: HashMap<Uuid, (u32, Instant)>,
-}
-
-impl ExecutorBackoff {
-	pub fn due(&self, id: Uuid, now: Instant) -> bool {
-		self.failing.get(&id).is_none_or(|(_, next)| now >= *next)
-	}
-
-	/// Records a failure; answers how long until the next attempt.
-	pub fn failed(&mut self, id: Uuid, now: Instant, interval: Duration) -> Duration {
-		let failures = self.failing.get(&id).map_or(0, |(n, _)| *n).saturating_add(1);
-		let wait = executor_pause(interval, failures);
-		self.failing.insert(id, (failures, now + wait));
-		wait
-	}
-
-	pub fn succeeded(&mut self, id: Uuid) {
-		self.failing.remove(&id);
-	}
-
-	/// Drops every decision no longer due — executed, vetoed, lapsed — so the map holds at
-	/// most one batch.
-	pub fn forget_all_but(&mut self, due: &[Uuid]) {
-		self.failing.retain(|id, _| due.contains(id));
-	}
-}
-
-/// Outcome mails queued per executor pass.
-const MAIL_BATCH: i64 = 100;
-
-/// The executor loop (D23): what this plane's own approvals do once passed. A second loop
-/// beside the hold sweep, because a passed decision nobody carries out lapses unexecuted
-/// after its window — and unlike a service, this plane has nobody else to pull it.
-pub async fn run_executor(approvals: Arc<dyn ApprovalRepository>, interval: Duration) {
-	tracing::info!(interval_secs = interval.as_secs(), "approval executor started");
-	let mut backoff = ExecutorBackoff::default();
-	loop {
-		let pass = execute_due(approvals.as_ref(), &mut backoff, interval).await;
-		// The outcome mail rides this loop rather than a third one: it is the same kind of
-		// work — settling what the clock and the other acts moved — and needs no other
-		// cadence. Its failure is its own: it never stops a decision being carried out.
-		match approvals.mail_outcomes(MAIL_BATCH).await {
-			Ok(told) if told > 0 => tracing::info!(told, "approval outcomes queued for mail"),
-			Ok(_) => {}
-			Err(err) => tracing::error!(%err, "queueing approval outcome mail failed; requesters are not being told"),
-		}
-		match pass {
-			Ok(pass) if pass.failed == 0 && pass.deferred == 0 && usize::try_from(EXECUTOR_BATCH).is_ok_and(|batch| pass.closed >= batch) => continue,
-			Ok(_) => {}
-			Err(err) => tracing::error!(%err, "the approval executor failed; passed concierge:* decisions are not being carried out"),
-		}
-		tokio::time::sleep(interval).await;
-	}
 }
 
 #[cfg(test)]

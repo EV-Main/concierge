@@ -39,6 +39,21 @@ use crate::ports::{
 	GrantActor, GrantAuthority, GrantHolderRecord, GrantOutcome, GrantRecord, GrantRepository, GrantSubject, PublishOutcome, RevokeOutcome, TenantCatalog, UngrantableAddress,
 };
 
+const GRANT_COLUMNS: &str = "id, user_id, target, granted_by, granted_at, reason";
+
+/// Each tenant's highest version.
+const CURRENT_CATALOGS: &str = "SELECT DISTINCT ON (c.tenant_id) t.namespace, t.granting_seats_hold_all, c.catalog \
+	 FROM catalogs c JOIN tenants t ON t.id = c.tenant_id";
+
+pub struct PgGrants {
+	pool: PgPool,
+}
+impl PgGrants {
+	pub fn new(pool: PgPool) -> Self {
+		Self { pool }
+	}
+}
+
 #[derive(sqlx::FromRow)]
 struct GrantRow {
 	id: i64,
@@ -88,22 +103,6 @@ impl TryFrom<CatalogRow> for TenantCatalog {
 			granting_seats_hold_all: row.granting_seats_hold_all,
 			catalog: parse_catalog(row.catalog)?,
 		})
-	}
-}
-
-const GRANT_COLUMNS: &str = "id, user_id, target, granted_by, granted_at, reason";
-
-/// Each tenant's highest version.
-const CURRENT_CATALOGS: &str = "SELECT DISTINCT ON (c.tenant_id) t.namespace, t.granting_seats_hold_all, c.catalog \
-	 FROM catalogs c JOIN tenants t ON t.id = c.tenant_id";
-
-pub struct PgGrants {
-	pool: PgPool,
-}
-
-impl PgGrants {
-	pub fn new(pool: PgPool) -> Self {
-		Self { pool }
 	}
 }
 

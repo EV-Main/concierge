@@ -33,21 +33,12 @@ use uuid::Uuid;
 use super::grants::{PgGrants, current_catalog};
 use crate::ports::{GrantRepository, MemberSnapshot, ScopeClientRecord, ScopeEventBody, ScopeEventRecord, ScopeEventRepository, ScopeRecord};
 
-fn repo_err(err: sqlx::Error) -> DomainError {
-	DomainError::Repository(err.to_string())
-}
-
-fn unix_now() -> i64 {
-	std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
-}
-
 /// How a user became visible to a scope (`scope_members.joined_by`).
 #[derive(Clone, Copy, Debug)]
 pub enum JoinedBy {
 	SignIn,
 	Grant,
 }
-
 impl JoinedBy {
 	fn as_str(self) -> &'static str {
 		match self {
@@ -55,6 +46,60 @@ impl JoinedBy {
 			Self::Grant => "grant",
 		}
 	}
+}
+
+/// Bring the stream up to what the tables say: every (scope, user) that ever held a grant
+/// or opened a client session is a member, and every member's last stated set is the set
+/// they hold now. Decided in memory from a few bulk reads, then each disagreement is
+/// re-decided under its locks in a transaction of its own, so this never holds the
+/// stream's lock while waiting on a user's row.
+pub async fn reconcile(pool: &PgPool) -> Result<(), DomainError> {
+	let absent: Vec<(String, Uuid, String)> = sqlx::query_as(
+		"SELECT DISTINCT ON (scope, user_id) scope, user_id, joined_by FROM ( \
+			SELECT t.id AS scope, g.user_id, 'grant' AS joined_by, 0 AS rank FROM grants g JOIN tenants t ON t.namespace = g.namespace \
+			UNION ALL \
+			SELECT c.tenant_id, s.user_id, 'sign_in', 1 FROM rp_sessions s JOIN rp_clients c ON c.client_id = s.client_id \
+		 ) seen \
+		 WHERE NOT EXISTS (SELECT 1 FROM scope_members m WHERE m.scope = seen.scope AND m.user_id = seen.user_id) \
+		 ORDER BY scope, user_id, rank",
+	)
+	.fetch_all(pool)
+	.await
+	.map_err(repo_err)?;
+	for (scope, user, by) in &absent {
+		let by = if by == "grant" { JoinedBy::Grant } else { JoinedBy::SignIn };
+		let mut tx = pool.begin().await.map_err(repo_err)?;
+		join(&mut tx, scope, UserId::from_raw(*user), by).await?;
+		tx.commit().await.map_err(repo_err)?;
+	}
+
+	let stale = stale_members(pool).await?;
+	for (scope, user) in &stale {
+		let mut tx = pool.begin().await.map_err(repo_err)?;
+		sync_member(&mut tx, scope, *user).await?;
+		tx.commit().await.map_err(repo_err)?;
+	}
+	if !absent.is_empty() || !stale.is_empty() {
+		tracing::info!(joined = absent.len(), restated = stale.len(), "scope stream reconciled");
+	}
+	Ok(())
+}
+
+pub struct PgScopeEvents {
+	pool: PgPool,
+}
+impl PgScopeEvents {
+	pub fn new(pool: PgPool) -> Self {
+		Self { pool }
+	}
+}
+
+fn repo_err(err: sqlx::Error) -> DomainError {
+	DomainError::Repository(err.to_string())
+}
+
+fn unix_now() -> i64 {
+	std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -288,43 +333,6 @@ pub(crate) async fn signed_in(conn: &mut PgConnection, client_id: &str, user: Us
 	join(conn, &scope, user, JoinedBy::SignIn).await
 }
 
-/// Bring the stream up to what the tables say: every (scope, user) that ever held a grant
-/// or opened a client session is a member, and every member's last stated set is the set
-/// they hold now. Decided in memory from a few bulk reads, then each disagreement is
-/// re-decided under its locks in a transaction of its own, so this never holds the
-/// stream's lock while waiting on a user's row.
-pub async fn reconcile(pool: &PgPool) -> Result<(), DomainError> {
-	let absent: Vec<(String, Uuid, String)> = sqlx::query_as(
-		"SELECT DISTINCT ON (scope, user_id) scope, user_id, joined_by FROM ( \
-			SELECT t.id AS scope, g.user_id, 'grant' AS joined_by, 0 AS rank FROM grants g JOIN tenants t ON t.namespace = g.namespace \
-			UNION ALL \
-			SELECT c.tenant_id, s.user_id, 'sign_in', 1 FROM rp_sessions s JOIN rp_clients c ON c.client_id = s.client_id \
-		 ) seen \
-		 WHERE NOT EXISTS (SELECT 1 FROM scope_members m WHERE m.scope = seen.scope AND m.user_id = seen.user_id) \
-		 ORDER BY scope, user_id, rank",
-	)
-	.fetch_all(pool)
-	.await
-	.map_err(repo_err)?;
-	for (scope, user, by) in &absent {
-		let by = if by == "grant" { JoinedBy::Grant } else { JoinedBy::SignIn };
-		let mut tx = pool.begin().await.map_err(repo_err)?;
-		join(&mut tx, scope, UserId::from_raw(*user), by).await?;
-		tx.commit().await.map_err(repo_err)?;
-	}
-
-	let stale = stale_members(pool).await?;
-	for (scope, user) in &stale {
-		let mut tx = pool.begin().await.map_err(repo_err)?;
-		sync_member(&mut tx, scope, *user).await?;
-		tx.commit().await.map_err(repo_err)?;
-	}
-	if !absent.is_empty() || !stale.is_empty() {
-		tracing::info!(joined = absent.len(), restated = stale.len(), "scope stream reconciled");
-	}
-	Ok(())
-}
-
 /// The members whose last stated set differs from what they hold now.
 async fn stale_members(pool: &PgPool) -> Result<Vec<(String, UserId)>, DomainError> {
 	#[derive(sqlx::FromRow)]
@@ -360,16 +368,6 @@ async fn stale_members(pool: &PgPool) -> Result<Vec<(String, UserId)>, DomainErr
 		}
 	}
 	Ok(stale)
-}
-
-pub struct PgScopeEvents {
-	pool: PgPool,
-}
-
-impl PgScopeEvents {
-	pub fn new(pool: PgPool) -> Self {
-		Self { pool }
-	}
 }
 
 #[derive(sqlx::FromRow)]

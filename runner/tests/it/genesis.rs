@@ -9,8 +9,6 @@
 
 use std::sync::Arc;
 
-use crate::common;
-
 use concierge::{
 	genesis::{self, GenesisOutcome, Unseatable, UnseatableReason},
 	infrastructure::{governance::PgGovernance, users::PgUsers},
@@ -19,21 +17,13 @@ use concierge::{
 use domain::{authz::Role, users::UserId};
 use uuid::Uuid;
 
+use crate::common;
+
 struct Fixture {
 	seeder: Arc<PgGovernance>,
 	users: Arc<PgUsers>,
 	db: common::Db,
 }
-
-async fn setup() -> Option<Fixture> {
-	let db = common::Db::migrated().await?;
-	Some(Fixture {
-		seeder: Arc::new(PgGovernance::new(db.pool.clone())),
-		users: Arc::new(PgUsers::new(db.pool.clone())),
-		db,
-	})
-}
-
 impl Fixture {
 	/// A provisioned user holding no seat, with a unique address so the mailbox lookups
 	/// below are unambiguous by construction.
@@ -78,6 +68,15 @@ impl Fixture {
 			.await
 			.expect("read the outbox")
 	}
+}
+
+async fn setup() -> Option<Fixture> {
+	let db = common::Db::migrated().await?;
+	Some(Fixture {
+		seeder: Arc::new(PgGovernance::new(db.pool.clone())),
+		users: Arc::new(PgUsers::new(db.pool.clone())),
+		db,
+	})
 }
 
 /// The happy path, and the only one that ever writes. Both entry forms are exercised at

@@ -10,8 +10,6 @@
 //! asserting ordered events, the advancing `next_position` cursor, and that a
 //! wrong/absent bridge token is rejected.
 
-use crate::common;
-
 use std::sync::Arc;
 
 use concierge::{
@@ -30,6 +28,8 @@ use evconcierge_contracts::concierge::v1::{PullUserLifecycleRequest, user_events
 use sqlx::PgPool;
 use tonic::{Request, metadata::MetadataValue};
 use uuid::Uuid;
+
+use crate::common;
 
 const TOKEN: &str = "test-bridge-token";
 

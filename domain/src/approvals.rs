@@ -88,6 +88,32 @@ pub const SECOND_FACTOR_RESET: &str = "concierge:second_factor_reset";
 /// roster's quorum comes to at 100 %.
 pub const UNANIMOUS_QUORUM_BPS: u32 = 10_000;
 
+/// How long platform decisions pause after the owner roster changes, until the owners set
+/// another (D24(2)): long enough for the owners who were there before to notice a seat
+/// that should not have moved, and to act on it before anyone decides with the new roster.
+pub const DEFAULT_COOLDOWN_SECS: u32 = 48 * 60 * 60;
+
+/// The longest pause the owners may set: two weeks. Longer would let one decision of theirs
+/// freeze every platform decision — payments included — for a quarter.
+pub const MAX_COOLDOWN_SECS: u32 = 14 * 24 * 60 * 60;
+/// The version of a platform policy nobody has changed yet.
+pub const DEFAULT_PLATFORM_POLICY_VERSION: u64 = 1;
+/// What `void_reason` says of a decision nobody executed in time.
+pub const LAPSED: &str = "not executed within 72 hours of becoming executable";
+pub const DEFAULT_SCOPE_QUORUM_BPS: u32 = 5001;
+
+pub const DEFAULT_SCOPE_DELAY_SECS: u32 = 60 * 60;
+/// The version of a scope policy nobody has changed yet. Not 0: 0 is what a proposal in
+/// scope `main`, which has no policy, records.
+pub const DEFAULT_POLICY_VERSION: u64 = 1;
+pub const TEXT_FIELD_BYTES: usize = 200;
+
+pub const REASON_BYTES: usize = 500;
+pub const SUBJECT_REF_BYTES: usize = 128;
+pub const DEDUPE_KEY_BYTES: usize = 128;
+const AUTH_SUBJECT_BYTES: usize = 255;
+/// Fractional digits an amount may carry; the scale sums are taken at.
+const AMOUNT_SCALE: usize = 18;
 /// The bar a platform proposal of `kind` is measured by: every owner on the roster for a
 /// change of the seats — nobody may grow or shrink the roster that decides everything else
 /// by a majority: a minority able to add or remove owners grows itself into a majority — and
@@ -99,16 +125,6 @@ pub fn platform_quorum_bps(kind: &str) -> u32 {
 	}
 }
 
-/// How long platform decisions pause after the owner roster changes, until the owners set
-/// another (D24(2)): long enough for the owners who were there before to notice a seat
-/// that should not have moved, and to act on it before anyone decides with the new roster.
-pub const DEFAULT_COOLDOWN_SECS: u32 = 48 * 60 * 60;
-/// The longest pause the owners may set: two weeks. Longer would let one decision of theirs
-/// freeze every platform decision — payments included — for a quarter.
-pub const MAX_COOLDOWN_SECS: u32 = 14 * 24 * 60 * 60;
-/// The version of a platform policy nobody has changed yet.
-pub const DEFAULT_PLATFORM_POLICY_VERSION: u64 = 1;
-
 /// The platform's approval policy: its roster, quorum and delay are the owners'
 /// consilium's; what it sets is the pause after the owners change.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -116,16 +132,6 @@ pub struct PlatformPolicy {
 	pub version: u64,
 	pub cooldown_secs: u32,
 }
-
-impl Default for PlatformPolicy {
-	fn default() -> Self {
-		Self {
-			version: DEFAULT_PLATFORM_POLICY_VERSION,
-			cooldown_secs: DEFAULT_COOLDOWN_SECS,
-		}
-	}
-}
-
 impl PlatformPolicy {
 	pub fn check(&self) -> Result<(), String> {
 		if self.cooldown_secs > MAX_COOLDOWN_SECS {
@@ -141,22 +147,15 @@ impl PlatformPolicy {
 		if now < reopens { Err(reopens) } else { Ok(()) }
 	}
 }
-/// What `void_reason` says of a decision nobody executed in time.
-pub const LAPSED: &str = "not executed within 72 hours of becoming executable";
 
-pub const DEFAULT_SCOPE_QUORUM_BPS: u32 = 5001;
-pub const DEFAULT_SCOPE_DELAY_SECS: u32 = 60 * 60;
-/// The version of a scope policy nobody has changed yet. Not 0: 0 is what a proposal in
-/// scope `main`, which has no policy, records.
-pub const DEFAULT_POLICY_VERSION: u64 = 1;
-
-pub const TEXT_FIELD_BYTES: usize = 200;
-pub const REASON_BYTES: usize = 500;
-pub const SUBJECT_REF_BYTES: usize = 128;
-pub const DEDUPE_KEY_BYTES: usize = 128;
-const AUTH_SUBJECT_BYTES: usize = 255;
-/// Fractional digits an amount may carry; the scale sums are taken at.
-const AMOUNT_SCALE: usize = 18;
+impl Default for PlatformPolicy {
+	fn default() -> Self {
+		Self {
+			version: DEFAULT_PLATFORM_POLICY_VERSION,
+			cooldown_secs: DEFAULT_COOLDOWN_SECS,
+		}
+	}
+}
 
 /// A scope's approval policy. Scope `main` has none: its roster, quorum and delay are the
 /// owners' consilium's.
@@ -168,26 +167,6 @@ pub struct ScopePolicy {
 	pub ttl_secs: u32,
 	pub thresholds: Vec<Threshold>,
 }
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Threshold {
-	pub kind: String,
-	pub parameter: String,
-	pub value: String,
-}
-
-impl Default for ScopePolicy {
-	fn default() -> Self {
-		Self {
-			version: DEFAULT_POLICY_VERSION,
-			quorum_bps: DEFAULT_SCOPE_QUORUM_BPS,
-			delay_secs: DEFAULT_SCOPE_DELAY_SECS,
-			ttl_secs: MAX_TTL_SECS,
-			thresholds: Vec::new(),
-		}
-	}
-}
-
 impl ScopePolicy {
 	/// A policy a scope may be measured against, given the kinds in force (every
 	/// namespace's): a quorum of more than half, a delay of at least an hour, a lifetime
@@ -289,6 +268,25 @@ impl ScopePolicy {
 	}
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Threshold {
+	pub kind: String,
+	pub parameter: String,
+	pub value: String,
+}
+
+impl Default for ScopePolicy {
+	fn default() -> Self {
+		Self {
+			version: DEFAULT_POLICY_VERSION,
+			quorum_bps: DEFAULT_SCOPE_QUORUM_BPS,
+			delay_secs: DEFAULT_SCOPE_DELAY_SECS,
+			ttl_secs: MAX_TTL_SECS,
+			thresholds: Vec::new(),
+		}
+	}
+}
+
 /// The kinds this plane proposes and executes itself, at catalog version 0 (§5.3). Both
 /// are the platform's: who administers a scope, and what a scope's decisions are measured
 /// against, must not be decided by the scope.
@@ -358,17 +356,6 @@ pub fn builtin_kinds() -> Vec<ApprovalKind> {
 	]
 }
 
-fn person_kind(name: &str, label: &str, description: &str, field: &dyn Fn(&str, &str, FieldType) -> FieldSpec) -> ApprovalKind {
-	ApprovalKind {
-		name: name.into(),
-		label: label.into(),
-		description: description.into(),
-		level: ApprovalLevel::Platform,
-		fields: vec![field("account", "Account", FieldType::User), field("reason", "Reason", FieldType::Text)],
-		escalations: Vec::new(),
-	}
-}
-
 /// What a passed `concierge:*` proposal does when this plane's executor carries it out.
 /// Stored with the proposal at open, because the executor acts on what was approved and on
 /// nothing read later.
@@ -385,7 +372,6 @@ pub enum Action {
 	/// A decision about one person's standing, opened by the owner `opened_by`.
 	People { effect: PersonEffect, user: uuid::Uuid, opened_by: uuid::Uuid },
 }
-
 impl Action {
 	/// The account whose own standing this decision is about, if it is that kind of
 	/// decision: it neither votes nor vetoes (nobody judges their own seat).
@@ -422,7 +408,6 @@ pub enum PersonEffect {
 	/// Every second factor and recovery code gone, every session ended.
 	ResetSecondFactor,
 }
-
 impl PersonEffect {
 	pub fn kind(self) -> &'static str {
 		match self {
@@ -583,7 +568,6 @@ pub enum FieldValue {
 	Timestamp(i64),
 	Count(u64),
 }
-
 impl FieldValue {
 	pub fn field_type(&self) -> FieldType {
 		match self {
@@ -617,15 +601,6 @@ pub fn check_subject_ref(raw: &str) -> Result<(), String> {
 	} else {
 		Err(format!("subject_ref is not `<type>:<uuid>` of at most {SUBJECT_REF_BYTES} bytes"))
 	}
-}
-
-fn is_lower_uuid(raw: &str) -> bool {
-	let groups: Vec<&str> = raw.split('-').collect();
-	groups.len() == 5
-		&& groups
-			.iter()
-			.zip([8, 4, 4, 4, 12])
-			.all(|(g, len)| g.len() == len && g.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
 /// A reason, a veto reason, an outcome detail or a TEXT field: rendered as somebody
@@ -702,41 +677,6 @@ pub fn payload_preimage(kind: &str, scope: &str, subject_ref: &str, fields: &[Fi
 		.collect();
 	lines.sort();
 	format!("ev-approval-v1\n{kind}\n{scope}\n{subject_ref}\n{}", lines.concat())
-}
-
-/// A canonical amount as base-10 digits at [`AMOUNT_SCALE`], most significant first,
-/// without leading zeros. Amounts are unbounded decimal strings on the wire, so they are
-/// summed and compared as digits rather than squeezed into a machine integer.
-fn scaled_digits(raw: &str) -> Vec<u8> {
-	let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
-	let mut digits: Vec<u8> = whole.bytes().chain(fraction.bytes()).map(|b| b - b'0').collect();
-	digits.extend(std::iter::repeat_n(0, AMOUNT_SCALE - fraction.len()));
-	let first = digits.iter().position(|&d| d != 0).unwrap_or(digits.len());
-	digits.split_off(first)
-}
-
-fn compare_digits(a: &[u8], b: &[u8]) -> Ordering {
-	a.len().cmp(&b.len()).then_with(|| a.cmp(b))
-}
-
-fn add_digits(a: &[u8], b: &[u8]) -> Vec<u8> {
-	let mut sum = Vec::with_capacity(a.len().max(b.len()) + 1);
-	let (mut i, mut j, mut carry) = (a.len(), b.len(), 0u8);
-	while i > 0 || j > 0 || carry > 0 {
-		let mut digit = carry;
-		if i > 0 {
-			i -= 1;
-			digit += a[i];
-		}
-		if j > 0 {
-			j -= 1;
-			digit += b[j];
-		}
-		sum.push(digit % 10);
-		carry = digit.div_euclid(10);
-	}
-	sum.reverse();
-	sum
 }
 
 /// `a > b` for two canonical amounts.
@@ -888,7 +828,6 @@ pub enum ApprovalState {
 	Cancelled,
 	Void,
 }
-
 impl ApprovalState {
 	pub fn as_str(self) -> &'static str {
 		match self {
@@ -934,7 +873,6 @@ pub enum Vote {
 	For,
 	Against,
 }
-
 impl Vote {
 	pub fn as_str(self) -> &'static str {
 		match self {
@@ -960,7 +898,6 @@ pub enum Outcome {
 	Failed,
 	Void,
 }
-
 impl Outcome {
 	pub fn as_str(self) -> &'static str {
 		match self {
@@ -1004,7 +941,6 @@ pub enum ApprovalEvent {
 	/// Passed and never executed within its execution window.
 	Lapsed,
 }
-
 impl ApprovalEvent {
 	pub fn as_str(self) -> &'static str {
 		match self {
@@ -1051,15 +987,6 @@ pub struct Decision {
 	/// Transitions not yet written to the audit log.
 	pub pending: Vec<ApprovalEvent>,
 }
-
-/// What a repeated report did.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Reported {
-	Applied,
-	/// The same outcome was reported before: nothing moved.
-	Repeated,
-}
-
 impl Decision {
 	pub fn open(roster: &[UserId], threshold: u32, delay_secs: i64, expires_at: i64) -> Self {
 		Self {
@@ -1271,6 +1198,69 @@ impl Decision {
 		self.close(outcome.state(), event, now);
 		Ok(Reported::Applied)
 	}
+}
+
+/// What a repeated report did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reported {
+	Applied,
+	/// The same outcome was reported before: nothing moved.
+	Repeated,
+}
+
+fn person_kind(name: &str, label: &str, description: &str, field: &dyn Fn(&str, &str, FieldType) -> FieldSpec) -> ApprovalKind {
+	ApprovalKind {
+		name: name.into(),
+		label: label.into(),
+		description: description.into(),
+		level: ApprovalLevel::Platform,
+		fields: vec![field("account", "Account", FieldType::User), field("reason", "Reason", FieldType::Text)],
+		escalations: Vec::new(),
+	}
+}
+
+fn is_lower_uuid(raw: &str) -> bool {
+	let groups: Vec<&str> = raw.split('-').collect();
+	groups.len() == 5
+		&& groups
+			.iter()
+			.zip([8, 4, 4, 4, 12])
+			.all(|(g, len)| g.len() == len && g.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// A canonical amount as base-10 digits at [`AMOUNT_SCALE`], most significant first,
+/// without leading zeros. Amounts are unbounded decimal strings on the wire, so they are
+/// summed and compared as digits rather than squeezed into a machine integer.
+fn scaled_digits(raw: &str) -> Vec<u8> {
+	let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+	let mut digits: Vec<u8> = whole.bytes().chain(fraction.bytes()).map(|b| b - b'0').collect();
+	digits.extend(std::iter::repeat_n(0, AMOUNT_SCALE - fraction.len()));
+	let first = digits.iter().position(|&d| d != 0).unwrap_or(digits.len());
+	digits.split_off(first)
+}
+
+fn compare_digits(a: &[u8], b: &[u8]) -> Ordering {
+	a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn add_digits(a: &[u8], b: &[u8]) -> Vec<u8> {
+	let mut sum = Vec::with_capacity(a.len().max(b.len()) + 1);
+	let (mut i, mut j, mut carry) = (a.len(), b.len(), 0u8);
+	while i > 0 || j > 0 || carry > 0 {
+		let mut digit = carry;
+		if i > 0 {
+			i -= 1;
+			digit += a[i];
+		}
+		if j > 0 {
+			j -= 1;
+			digit += b[j];
+		}
+		sum.push(digit % 10);
+		carry = digit.div_euclid(10);
+	}
+	sum.reverse();
+	sum
 }
 
 #[cfg(test)]

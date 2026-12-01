@@ -25,106 +25,6 @@ use crate::{
 	scope_catalog::{ApprovalKind, ApprovalLevel, Escalation, EscalationTest, is_canonical_amount},
 };
 
-/// The money caps of the scope kinds, in USDT, as canonical amounts.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MoneyCaps {
-	per_operation: String,
-	daily: String,
-}
-
-impl MoneyCaps {
-	/// §4.4 of the organisation plan.
-	pub const DEFAULT: (&'static str, &'static str) = ("1000", "5000");
-
-	/// Both caps must be positive canonical amounts — the spelling a threshold is compared
-	/// in, so `1000.0` or `1e3` is refused rather than compared wrongly.
-	pub fn new(per_operation: &str, daily: &str) -> Result<Self, String> {
-		let valid = |name: &str, raw: &str| {
-			if is_canonical_amount(raw) && raw != "0" {
-				Ok(raw.to_owned())
-			} else {
-				Err(format!(
-					"{name} must be a positive decimal amount without leading or trailing zeros (e.g. `1000` or `2500.5`), got `{raw}`"
-				))
-			}
-		};
-		Ok(Self {
-			per_operation: valid("APPROVAL_FLOOR_PER_OPERATION_USDT", per_operation)?,
-			daily: valid("APPROVAL_FLOOR_DAILY_USDT", daily)?,
-		})
-	}
-
-	pub fn per_operation(&self) -> &str {
-		&self.per_operation
-	}
-
-	pub fn daily(&self) -> &str {
-		&self.daily
-	}
-}
-
-static MONEY_CAPS: OnceLock<MoneyCaps> = OnceLock::new();
-
-/// Installs the caps for the life of the process. Refused once caps are installed: two
-/// values in one process would measure proposals against two different floors.
-pub fn configure(caps: MoneyCaps) -> Result<(), String> {
-	MONEY_CAPS.set(caps).map_err(|_| "the money floor caps are already configured".to_owned())
-}
-
-/// A floor's highest threshold allowed.
-#[derive(Clone, Copy, Debug)]
-pub enum Cap {
-	Fixed(&'static str),
-	/// [`MoneyCaps::per_operation`].
-	PerOperation,
-	/// [`MoneyCaps::daily`].
-	Daily,
-}
-
-impl Cap {
-	pub fn value(self) -> &'static str {
-		match self {
-			Cap::Fixed(cap) => cap,
-			Cap::PerOperation => MONEY_CAPS.get().map_or(MoneyCaps::DEFAULT.0, |c| c.per_operation.as_str()),
-			Cap::Daily => MONEY_CAPS.get().map_or(MoneyCaps::DEFAULT.1, |c| c.daily.as_str()),
-		}
-	}
-}
-
-/// One escalation the table holds a kind to. `parameter` is what `escalated_by` names
-/// when the table, not the catalog, sent the proposal to the owners.
-#[derive(Clone, Copy, Debug)]
-pub struct Floor {
-	pub parameter: &'static str,
-	pub field_key: &'static str,
-	pub test: EscalationTest,
-	/// Empty for FLAG_SET.
-	pub cap: Cap,
-	pub currency: &'static str,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum KindFloor {
-	/// Always decided by the owners.
-	Platform,
-	/// Decided in the scope up to these limits.
-	Scope(&'static [Floor]),
-	/// A kind of a money namespace that moves no money, named here so that it may be
-	/// decided in its scope without limits. A kind of such a namespace the table does not
-	/// name is the owners' (see [`floor_of`]).
-	Unbounded,
-}
-
-const fn floor(parameter: &'static str, field_key: &'static str, test: EscalationTest, cap: Cap, currency: &'static str) -> Floor {
-	Floor {
-		parameter,
-		field_key,
-		test,
-		cap,
-		currency,
-	}
-}
-
 /// §4.4 of the organisation plan: what leaves the platform, crosses scopes, seeds or
 /// sweeps capital, sets a compartment's limits, grants holdings or changes a fund's fees
 /// beyond its envelope is always the owners'; inside a scope, [`MoneyCaps`] per operation
@@ -170,6 +70,93 @@ const TABLE: &[(&str, KindFloor)] = &[
 	),
 ];
 
+/// The money caps of the scope kinds, in USDT, as canonical amounts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MoneyCaps {
+	per_operation: String,
+	daily: String,
+}
+
+impl MoneyCaps {
+	/// §4.4 of the organisation plan.
+	pub const DEFAULT: (&'static str, &'static str) = ("1000", "5000");
+
+	/// Both caps must be positive canonical amounts — the spelling a threshold is compared
+	/// in, so `1000.0` or `1e3` is refused rather than compared wrongly.
+	pub fn try_new(per_operation: &str, daily: &str) -> Result<Self, String> {
+		let valid = |name: &str, raw: &str| {
+			if is_canonical_amount(raw) && raw != "0" {
+				Ok(raw.to_owned())
+			} else {
+				Err(format!(
+					"{name} must be a positive decimal amount without leading or trailing zeros (e.g. `1000` or `2500.5`), got `{raw}`"
+				))
+			}
+		};
+		Ok(Self {
+			per_operation: valid("APPROVAL_FLOOR_PER_OPERATION_USDT", per_operation)?,
+			daily: valid("APPROVAL_FLOOR_DAILY_USDT", daily)?,
+		})
+	}
+
+	pub fn per_operation(&self) -> &str {
+		&self.per_operation
+	}
+
+	pub fn daily(&self) -> &str {
+		&self.daily
+	}
+}
+
+/// Installs the caps for the life of the process. Refused once caps are installed: two
+/// values in one process would measure proposals against two different floors.
+pub fn configure(caps: MoneyCaps) -> Result<(), String> {
+	MONEY_CAPS.set(caps).map_err(|_| "the money floor caps are already configured".to_owned())
+}
+
+/// A floor's highest threshold allowed.
+#[derive(Clone, Copy, Debug)]
+pub enum Cap {
+	Fixed(&'static str),
+	/// [`MoneyCaps::per_operation`].
+	PerOperation,
+	/// [`MoneyCaps::daily`].
+	Daily,
+}
+impl Cap {
+	pub fn value(self) -> &'static str {
+		match self {
+			Cap::Fixed(cap) => cap,
+			Cap::PerOperation => MONEY_CAPS.get().map_or(MoneyCaps::DEFAULT.0, |c| c.per_operation.as_str()),
+			Cap::Daily => MONEY_CAPS.get().map_or(MoneyCaps::DEFAULT.1, |c| c.daily.as_str()),
+		}
+	}
+}
+
+/// One escalation the table holds a kind to. `parameter` is what `escalated_by` names
+/// when the table, not the catalog, sent the proposal to the owners.
+#[derive(Clone, Copy, Debug)]
+pub struct Floor {
+	pub parameter: &'static str,
+	pub field_key: &'static str,
+	pub test: EscalationTest,
+	/// Empty for FLAG_SET.
+	pub cap: Cap,
+	pub currency: &'static str,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum KindFloor {
+	/// Always decided by the owners.
+	Platform,
+	/// Decided in the scope up to these limits.
+	Scope(&'static [Floor]),
+	/// A kind of a money namespace that moves no money, named here so that it may be
+	/// decided in its scope without limits. A kind of such a namespace the table does not
+	/// name is the owners' (see [`floor_of`]).
+	Unbounded,
+}
+
 /// What the table holds `kind` to. `None` for a kind of a namespace the table does not
 /// govern. A kind of a governed namespace (`bank`, `invest`) the table does not name is
 /// [`KindFloor::Platform`]: an allow-list, so a money kind added to a catalog before it is
@@ -194,18 +181,6 @@ pub fn stricter(test: EscalationTest, a: &str, b: &str) -> Option<String> {
 		EscalationTest::AmountAbove | EscalationTest::Rolling24hAmountAbove => Some(if amount_above(a, b) { b } else { a }.to_owned()),
 		EscalationTest::AbsBpsAbove | EscalationTest::CountAbove | EscalationTest::Rolling24hCountAbove => Some(a.parse::<u64>().ok()?.min(b.parse::<u64>().ok()?).to_string()),
 		EscalationTest::FlagSet => Some(String::new()),
-	}
-}
-
-/// Whether `threshold` is looser than the floor's cap.
-fn looser(floor: &Floor, threshold: &str) -> bool {
-	match floor.test {
-		EscalationTest::AmountAbove | EscalationTest::Rolling24hAmountAbove => amount_above(threshold, floor.cap.value()),
-		EscalationTest::AbsBpsAbove | EscalationTest::CountAbove | EscalationTest::Rolling24hCountAbove => match (threshold.parse::<u64>(), floor.cap.value().parse::<u64>()) {
-			(Ok(value), Ok(cap)) => value > cap,
-			_ => true,
-		},
-		EscalationTest::FlagSet => false,
 	}
 }
 
@@ -296,6 +271,30 @@ pub fn special_fired(kind: &str, fields: &[crate::approvals::Field]) -> Vec<Stri
 		fired.push("floor_no_recipients".to_owned());
 	}
 	fired
+}
+
+static MONEY_CAPS: OnceLock<MoneyCaps> = OnceLock::new();
+
+const fn floor(parameter: &'static str, field_key: &'static str, test: EscalationTest, cap: Cap, currency: &'static str) -> Floor {
+	Floor {
+		parameter,
+		field_key,
+		test,
+		cap,
+		currency,
+	}
+}
+
+/// Whether `threshold` is looser than the floor's cap.
+fn looser(floor: &Floor, threshold: &str) -> bool {
+	match floor.test {
+		EscalationTest::AmountAbove | EscalationTest::Rolling24hAmountAbove => amount_above(threshold, floor.cap.value()),
+		EscalationTest::AbsBpsAbove | EscalationTest::CountAbove | EscalationTest::Rolling24hCountAbove => match (threshold.parse::<u64>(), floor.cap.value().parse::<u64>()) {
+			(Ok(value), Ok(cap)) => value > cap,
+			_ => true,
+		},
+		EscalationTest::FlagSet => false,
+	}
 }
 
 #[cfg(test)]
@@ -459,15 +458,15 @@ mod tests {
 
 	#[test]
 	fn money_caps_take_positive_canonical_amounts_only() {
-		let caps = MoneyCaps::new("2500.5", "10000").expect("valid caps");
+		let caps = MoneyCaps::try_new("2500.5", "10000").expect("valid caps");
 		assert_eq!((caps.per_operation(), caps.daily()), ("2500.5", "10000"));
 		for bad in ["0", "", "-1", "1000.0", "01000", "1e3", " 1000", "1000 USDT"] {
-			let error = MoneyCaps::new(bad, "5000").expect_err(bad);
+			let error = MoneyCaps::try_new(bad, "5000").expect_err(bad);
 			assert!(error.contains("APPROVAL_FLOOR_PER_OPERATION_USDT"), "{error}");
 		}
-		assert!(MoneyCaps::new("1000", "0").unwrap_err().contains("APPROVAL_FLOOR_DAILY_USDT"));
+		assert!(MoneyCaps::try_new("1000", "0").unwrap_err().contains("APPROVAL_FLOOR_DAILY_USDT"));
 		let (per_operation, daily) = MoneyCaps::DEFAULT;
-		assert!(MoneyCaps::new(per_operation, daily).is_ok(), "the defaults pass their own check");
+		assert!(MoneyCaps::try_new(per_operation, daily).is_ok(), "the defaults pass their own check");
 	}
 
 	/// Nothing in this binary installs caps — that would leak into every other test of the

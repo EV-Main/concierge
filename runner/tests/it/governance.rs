@@ -7,8 +7,6 @@
 
 use std::sync::Arc;
 
-use crate::common;
-
 use concierge::{
 	authz::BreakGlass,
 	directory::Directory,
@@ -22,6 +20,8 @@ use sqlx::{Connection, PgConnection};
 use tonic::{Code, Request};
 use uuid::Uuid;
 
+use crate::common;
+
 /// A fixed instant, so every assertion about time is exact rather than racy.
 const T0: i64 = 1_800_000_000;
 
@@ -30,16 +30,6 @@ struct Fixture {
 	users: Arc<PgUsers>,
 	db: common::Db,
 }
-
-async fn setup() -> Option<Fixture> {
-	let db = common::Db::migrated().await?;
-	Some(Fixture {
-		governance: Arc::new(PgGovernance::new(db.pool.clone())),
-		users: Arc::new(PgUsers::new(db.pool.clone())),
-		db,
-	})
-}
-
 impl Fixture {
 	/// Mint a fresh owner. Every fixture user carries a unique subject, so runs neither
 	/// collide nor need a clean database beyond the roster.
@@ -102,6 +92,15 @@ impl Fixture {
 	async fn role_of(&self, id: UserId) -> Role {
 		self.users.find_by_id(id).await.expect("read").expect("user exists").role()
 	}
+}
+
+async fn setup() -> Option<Fixture> {
+	let db = common::Db::migrated().await?;
+	Some(Fixture {
+		governance: Arc::new(PgGovernance::new(db.pool.clone())),
+		users: Arc::new(PgUsers::new(db.pool.clone())),
+		db,
+	})
 }
 
 #[tokio::test]
@@ -290,7 +289,8 @@ async fn a_parked_delivery_is_redacted_but_a_retried_one_is_not() {
 	assert_eq!(payload_after["consilium_id"], "c-66", "the rest is kept for the operator who looks at the parked row");
 	assert_eq!(payload_after["amount"], "1 USDT");
 	let dumped = payload_after.to_string();
-	assert!(!dumped.contains("ABCDEFGH") && !dumped.contains("consilium/c-66"), "nothing secret survives in any form");
+	assert!(!dumped.contains("ABCDEFGH"), "nothing secret survives in any form");
+	assert!(!dumped.contains("consilium/c-66"), "nothing secret survives in any form");
 }
 
 // ---------------------------------------------------------------------------------

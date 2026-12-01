@@ -54,10 +54,6 @@ use crate::{
 	},
 };
 
-/// The public path of this route — what `returnTo` must name for the login to come back.
-const PUBLIC_PATH: &str = "/api/auth/authorize";
-/// OAuth `state` is the client's opaque value; bounded so it stays a value.
-const MAX_STATE_LEN: usize = 512;
 /// The page on this origin that asks the signed-in person to confirm it is them
 /// (`mfe-concierge-reauth`) and then, confirmed or not, sends the browser to its
 /// `return_to` — always a path back to this route, built here.
@@ -69,11 +65,18 @@ pub const SIGN_IN_PATH: &str = "/mfe/concierge/sign-in.html";
 /// How long a confirmation trip may take. A trip not back by then is forgotten, and the
 /// browser that comes back later starts a new one.
 pub const TRIP_TTL_SECS: u64 = 600;
+/// The public path of this route — what `returnTo` must name for the login to come back.
+const PUBLIC_PATH: &str = "/api/auth/authorize";
+/// OAuth `state` is the client's opaque value; bounded so it stays a value.
+const MAX_STATE_LEN: usize = 512;
 /// How far ahead of this replica's clock a confirmation may be dated: the replica that
 /// moved `auth_time` may run a little ahead of this one.
 const CLOCK_SKEW_SECS: i64 = 30;
 /// Ten digits is over three hundred years; anything longer is not an age.
 const MAX_AGE_DIGITS: usize = 10;
+
+/// Longest client id worth a lookup; registered ids are far shorter.
+const MAX_CLIENT_ID_LEN: usize = 64;
 
 #[derive(Deserialize)]
 pub struct AuthorizeQuery {
@@ -253,9 +256,6 @@ pub async fn authorize(State(st): State<WebState>, jar: CookieJar, headers: Head
 	};
 	(refreshed, answer).into_response()
 }
-
-/// Longest client id worth a lookup; registered ids are far shorter.
-const MAX_CLIENT_ID_LEN: usize = 64;
 
 /// `GET /auth/clients/{client_id}` (publicly `/api/auth/clients/{client_id}`) — the name of
 /// the app a confirmation is for, so the confirmation page can say who asks. Read from the

@@ -4,8 +4,6 @@
 
 use std::{sync::Arc, time::Duration};
 
-use crate::common;
-
 use concierge::{
 	infrastructure::{notifications::PgNotifications, scope_catalogs::PgScopeCatalogs, users::PgUsers},
 	notification::{Notifications, RateLimiter, TOPICS},
@@ -19,74 +17,14 @@ use evconcierge_contracts::concierge::v1::{
 use tonic::{Code, Request};
 use uuid::Uuid;
 
+use crate::common;
+
 struct Fx {
 	db: common::Db,
 	service: Notifications,
 	notifications: Arc<PgNotifications>,
 	users: Arc<PgUsers>,
 }
-
-async fn setup() -> Option<Fx> {
-	let db = common::Db::migrated().await?;
-	let pool = db.pool.clone();
-	let notifications = Arc::new(PgNotifications::new(pool.clone()));
-	let users = Arc::new(PgUsers::new(pool.clone()));
-	let service = Notifications::new(
-		notifications.clone(),
-		users.clone(),
-		Arc::new(RateLimiter::new(Duration::from_secs(60), 1000)),
-		std::sync::Arc::new(concierge::notice_link::NoticeLinkBases::cabinet_only("https://evinvest.ltd/cabinet")),
-	);
-	Some(Fx { db, service, notifications, users })
-}
-
-fn now() -> i64 {
-	std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
-}
-
-fn with_claims<T>(body: T, sub: &str, typ: TokenType) -> Request<T> {
-	let mut request = Request::new(body);
-	request.extensions_mut().insert(Claims {
-		iss: "https://auth.concierge.test".into(),
-		sub: sub.to_owned(),
-		aud: "concierge-services".into(),
-		exp: u64::MAX,
-		iat: 0,
-		typ,
-		jti: None,
-		token_version: 0,
-		auth_time: None,
-	});
-	request
-}
-
-fn as_service<T>(body: T) -> Request<T> {
-	with_claims(body, "edge", TokenType::Service)
-}
-
-fn as_user<T>(body: T, user: Uuid) -> Request<T> {
-	with_claims(body, &user.to_string(), TokenType::Access)
-}
-
-fn emit(user: Uuid, topic: &str) -> EmitRequest {
-	EmitRequest {
-		user_id: user.to_string(),
-		topic: topic.to_owned(),
-		kind: "news".into(),
-		title: "Something happened".into(),
-		dedupe_key: Uuid::new_v4().to_string(),
-		..Default::default()
-	}
-}
-
-fn subscribe(email: &str, topic: &str) -> SubscribeAnonymousRequest {
-	SubscribeAnonymousRequest {
-		email: email.to_owned(),
-		topic: topic.to_owned(),
-		client_ip: String::new(),
-	}
-}
-
 impl Fx {
 	/// A scope publishing one topic; its key.
 	async fn scope(&self) -> String {
@@ -146,6 +84,67 @@ impl Fx {
 		.fetch_all(&self.db.pool)
 		.await
 		.unwrap()
+	}
+}
+
+async fn setup() -> Option<Fx> {
+	let db = common::Db::migrated().await?;
+	let pool = db.pool.clone();
+	let notifications = Arc::new(PgNotifications::new(pool.clone()));
+	let users = Arc::new(PgUsers::new(pool.clone()));
+	let service = Notifications::new(
+		notifications.clone(),
+		users.clone(),
+		Arc::new(RateLimiter::new(Duration::from_secs(60), 1000)),
+		Arc::new(concierge::notice_link::NoticeLinkBases::cabinet_only("https://evinvest.ltd/cabinet")),
+	);
+	Some(Fx { db, service, notifications, users })
+}
+
+fn now() -> i64 {
+	std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
+fn with_claims<T>(body: T, sub: &str, typ: TokenType) -> Request<T> {
+	let mut request = Request::new(body);
+	request.extensions_mut().insert(Claims {
+		iss: "https://auth.concierge.test".into(),
+		sub: sub.to_owned(),
+		aud: "concierge-services".into(),
+		exp: u64::MAX,
+		iat: 0,
+		typ,
+		jti: None,
+		token_version: 0,
+		auth_time: None,
+	});
+	request
+}
+
+fn as_service<T>(body: T) -> Request<T> {
+	with_claims(body, "edge", TokenType::Service)
+}
+
+fn as_user<T>(body: T, user: Uuid) -> Request<T> {
+	with_claims(body, &user.to_string(), TokenType::Access)
+}
+
+fn emit(user: Uuid, topic: &str) -> EmitRequest {
+	EmitRequest {
+		user_id: user.to_string(),
+		topic: topic.to_owned(),
+		kind: "news".into(),
+		title: "Something happened".into(),
+		dedupe_key: Uuid::new_v4().to_string(),
+		..Default::default()
+	}
+}
+
+fn subscribe(email: &str, topic: &str) -> SubscribeAnonymousRequest {
+	SubscribeAnonymousRequest {
+		email: email.to_owned(),
+		topic: topic.to_owned(),
+		client_ip: String::new(),
 	}
 }
 

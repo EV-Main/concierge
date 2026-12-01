@@ -1,12 +1,12 @@
 //! The account MFE's routes on the web surface: `GET /auth/me` and the notification
 //! settings, read and written.
 
-use crate::common;
-
 use axum::http::{Method, StatusCode, header};
 use common::web::{Browser, INVEST, ORIGIN, Surface, address, surface};
 use concierge::notification::TOPICS;
 use serde_json::json;
+
+use crate::common;
 
 macro_rules! fixture {
 	() => {

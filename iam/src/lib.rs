@@ -10,15 +10,24 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use concierge_iam_derive::Permission;
 use serde::{Deserialize, Serialize};
 
-pub trait Permission: Copy {
-	fn as_str(self) -> &'static str;
-}
-
 /// Longest permission, alias or pattern: long enough for any real name, short enough to stay a key.
 pub const MAX_NAME_CHARS: usize = 128;
+
 /// Bounds on one catalog: it is loaded and resolved on every `GetMe`.
 pub const MAX_PERMISSIONS: usize = 1024;
 pub const MAX_ALIASES: usize = 128;
+/// The alias whose holders are a scope's approval roster.
+pub const ADMIN_ALIAS: &str = "admin";
+
+/// The alias every member of the scope holds, without a grant.
+pub const EVERYONE_ALIAS: &str = "everyone";
+#[doc(hidden)]
+#[cfg(feature = "catalog")]
+pub use inventory;
+
+pub trait Permission: Copy {
+	fn as_str(self) -> &'static str;
+}
 
 /// A named set of permissions, `<namespace>:<name>`. Two segments, so an alias can never be
 /// spelled like a permission, which has at least three. `delegates` are the aliases its
@@ -130,12 +139,6 @@ pub struct Catalog {
 	/// Alias → the aliases its holders may grant and revoke. Only aliases that delegate.
 	pub delegations: BTreeMap<String, BTreeSet<String>>,
 }
-
-/// The alias whose holders are a scope's approval roster.
-pub const ADMIN_ALIAS: &str = "admin";
-/// The alias every member of the scope holds, without a grant.
-pub const EVERYONE_ALIAS: &str = "everyone";
-
 impl Catalog {
 	/// Every permission is concrete and in `namespace`, every alias is `<namespace>:<name>`
 	/// and names only permissions of this catalog, everything is within the size bounds,
@@ -269,10 +272,6 @@ fn bound() -> impl Iterator<Item = &'static str> {
 
 #[cfg(feature = "catalog")]
 inventory::collect!(Entry);
-
-#[doc(hidden)]
-#[cfg(feature = "catalog")]
-pub use inventory;
 
 #[doc(hidden)]
 #[cfg(feature = "catalog")]

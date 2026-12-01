@@ -43,47 +43,6 @@ pub const PUBLIC_PATH: &str = "/api/auth/cli";
 /// stays within what `safe_return_to` keeps.
 const MAX_LEN: usize = 256;
 
-/// What a tool asks for.
-#[derive(Deserialize)]
-struct Ask {
-	redirect_uri: String,
-	state: String,
-	code_challenge: String,
-}
-
-impl Ask {
-	fn is_valid(&self) -> bool {
-		self.redirect_uri.len() <= MAX_LEN && is_loopback(&self.redirect_uri) && (1..=MAX_LEN).contains(&self.state.len()) && is_s256_challenge(&self.code_challenge)
-	}
-
-	/// The path back to this request, rebuilt so that nothing else rides along.
-	fn path(&self) -> String {
-		let query = form_urlencoded::Serializer::new(String::new())
-			.append_pair("redirect_uri", &self.redirect_uri)
-			.append_pair("state", &self.state)
-			.append_pair("code_challenge", &self.code_challenge)
-			.append_pair("code_challenge_method", "S256")
-			.finish();
-		format!("{PUBLIC_PATH}?{query}")
-	}
-
-	fn back(&self, name: &str, value: &str) -> String {
-		Back {
-			redirect_uri: &self.redirect_uri,
-			state: Some(&self.state),
-		}
-		.url(&[(name, value)])
-	}
-
-	fn turned_away(&self, st: &super::Inner, not_staff: NotStaff) -> Response {
-		match not_staff {
-			NotStaff::SignedOut(jar) => (jar, sign_in_at(st, &self.path())).into_response(),
-			NotStaff::Investor(jar) => (jar, authorize::page(StatusCode::FORBIDDEN, "A command-line tool signs in for a staff account only.")).into_response(),
-			NotStaff::Unknown(refusal) => refusal.into_response(),
-		}
-	}
-}
-
 #[derive(Deserialize)]
 pub struct PageQuery {
 	#[serde(flatten)]
@@ -212,6 +171,47 @@ pub async fn token(State(st): State<WebState>, ClientIp(ip): ClientIp, headers: 
 	tracing::info!(user_id = %user.user_id, "CLI sign-in: signed in");
 	let no_store = [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))];
 	Ok((no_store, Json(json!({ "session": session }))).into_response())
+}
+
+/// What a tool asks for.
+#[derive(Deserialize)]
+struct Ask {
+	redirect_uri: String,
+	state: String,
+	code_challenge: String,
+}
+
+impl Ask {
+	fn is_valid(&self) -> bool {
+		self.redirect_uri.len() <= MAX_LEN && is_loopback(&self.redirect_uri) && (1..=MAX_LEN).contains(&self.state.len()) && is_s256_challenge(&self.code_challenge)
+	}
+
+	/// The path back to this request, rebuilt so that nothing else rides along.
+	fn path(&self) -> String {
+		let query = form_urlencoded::Serializer::new(String::new())
+			.append_pair("redirect_uri", &self.redirect_uri)
+			.append_pair("state", &self.state)
+			.append_pair("code_challenge", &self.code_challenge)
+			.append_pair("code_challenge_method", "S256")
+			.finish();
+		format!("{PUBLIC_PATH}?{query}")
+	}
+
+	fn back(&self, name: &str, value: &str) -> String {
+		Back {
+			redirect_uri: &self.redirect_uri,
+			state: Some(&self.state),
+		}
+		.url(&[(name, value)])
+	}
+
+	fn turned_away(&self, st: &super::Inner, not_staff: NotStaff) -> Response {
+		match not_staff {
+			NotStaff::SignedOut(jar) => (jar, sign_in_at(st, &self.path())).into_response(),
+			NotStaff::Investor(jar) => (jar, authorize::page(StatusCode::FORBIDDEN, "A command-line tool signs in for a staff account only.")).into_response(),
+			NotStaff::Unknown(refusal) => refusal.into_response(),
+		}
+	}
 }
 
 /// The address literal of this computer, any port (RFC 8252 §7.3); never `localhost`, which a

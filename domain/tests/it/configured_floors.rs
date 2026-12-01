@@ -32,7 +32,7 @@ fn transfer(per_operation: &str) -> ApprovalKind {
 #[test]
 fn should_hold_scope_kinds_to_the_configured_caps() {
 	// Given: the owners raised the caps to 2000 per operation and 8000 a day.
-	configure(MoneyCaps::new("2000", "8000").expect("valid caps")).expect("first install");
+	configure(MoneyCaps::try_new("2000", "8000").expect("valid caps")).expect("first install");
 
 	// Then: a catalog at 1500 — looser than the default 1000 — is now within the floor,
 	assert_eq!(check(&transfer("1500")), Ok(()));
@@ -46,5 +46,5 @@ fn should_hold_scope_kinds_to_the_configured_caps() {
 	assert_eq!(threshold("per_operation").as_deref(), Some("1500"), "a stricter catalog stands");
 
 	// And: a second install is refused rather than silently switching floors mid-process.
-	assert!(configure(MoneyCaps::new("1", "1").expect("valid caps")).is_err());
+	assert!(configure(MoneyCaps::try_new("1", "1").expect("valid caps")).is_err());
 }

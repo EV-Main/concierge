@@ -1,11 +1,11 @@
 //! Re-authentication (#166): the signed-in account proves itself again and the session's
 //! `auth_time` moves without a new session — through the router a browser reaches.
 
-use crate::common;
-
 use axum::http::{Method, StatusCode};
 use common::web::{Answer, Browser, ORIGIN, Surface, address, surface};
 use serde_json::{Value, json};
+
+use crate::common;
 
 macro_rules! fixture {
 	() => {
@@ -106,7 +106,8 @@ async fn the_code_mail_says_what_it_is_for() {
 		.unwrap();
 	assert_eq!(purpose, "reauth");
 	let rendered = concierge::infrastructure::email::templates::reauth_code("123456", 0);
-	assert!(rendered.text.contains("123456") && rendered.text.contains("If this was not you"));
+	assert!(rendered.text.contains("123456"));
+	assert!(rendered.text.contains("If this was not you"));
 }
 
 #[tokio::test]

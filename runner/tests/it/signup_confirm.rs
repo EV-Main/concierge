@@ -2,11 +2,11 @@
 //! the address is verified on the account just made and its password stays — unlike a
 //! code SIGN-IN on that mailbox, which still takes an unverified password account over.
 
-use crate::common;
-
 use axum::http::{StatusCode, header};
 use common::web::{Answer, Browser, INVEST, ORIGIN, Surface, address, surface};
 use serde_json::{Value, json};
+
+use crate::common;
 
 macro_rules! fixture {
 	() => {

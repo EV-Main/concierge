@@ -12,7 +12,6 @@ use sqlx::{
 
 use crate::common;
 
-static MIGRATOR: Migrator = sqlx::migrate!();
 const BEFORE: i64 = 50;
 const LEGACY: [&str; 8] = [
 	"owner_removal",
@@ -24,6 +23,7 @@ const LEGACY: [&str; 8] = [
 	"user_proposal_peer",
 	"governance_event",
 ];
+static MIGRATOR: Migrator = sqlx::migrate!();
 
 /// Each step on a connection of its own, closed after it: a failed migration returns with
 /// sqlx's session advisory lock still held on the connection it ran on.

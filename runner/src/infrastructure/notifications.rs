@@ -28,6 +28,11 @@ use uuid::Uuid;
 
 use crate::ports::{GovernanceMailQueued, InboxTopics, NotificationDispatchRepository, NotificationRepository};
 
+/// The payload fields that arm a decision: the approval link and the code typed into
+/// it. Every kind that ever carried a secret carried it under these two names, so a parked
+/// row is redacted by key rather than by kind.
+pub const SECRET_PAYLOAD_KEYS: &[&str] = &["approval_url", "code"];
+
 pub struct PgNotifications {
 	pool: PgPool,
 }
@@ -36,27 +41,6 @@ impl PgNotifications {
 	pub fn new(pool: PgPool) -> Self {
 		Self { pool }
 	}
-}
-
-/// [`InboxTopics`] as the four binds of `inbox_topics_sql`. `split_part` rather than
-/// `LIKE ns || ':%'`: a namespace may hold `_`, which `LIKE` reads as a wildcard. The
-/// `strpos` guard matches `InboxView::shows`: a key with no `:` has no namespace, where
-/// `split_part` alone would call the whole key one.
-fn inbox_topics(within: &InboxTopics) -> (bool, &[String], &[String], &[String]) {
-	match within {
-		InboxTopics::Every => (true, &[], &[], &[]),
-		InboxTopics::Within { keys, namespaces, except } => (false, keys, namespaces, except),
-	}
-}
-
-/// The predicate over `topic` for binds `$n`…`$n+3` in [`inbox_topics`]'s order.
-fn inbox_topics_sql(n: usize) -> String {
-	format!(
-		"(${n} OR ((topic = ANY(${k}) OR (strpos(topic, ':') > 0 AND split_part(topic, ':', 1) = ANY(${ns}))) AND NOT topic = ANY(${ex})))",
-		k = n + 1,
-		ns = n + 2,
-		ex = n + 3
-	)
 }
 
 /// A subscriber — signed-in (`user_id` set) or account-less (`user_id` NULL).
@@ -128,10 +112,26 @@ pub struct DeliveryJob {
 	pub payload: Option<serde_json::Value>,
 }
 
-/// The payload fields that arm a decision: the approval link and the code typed into
-/// it. Every kind that ever carried a secret carried it under these two names, so a parked
-/// row is redacted by key rather than by kind.
-pub const SECRET_PAYLOAD_KEYS: &[&str] = &["approval_url", "code"];
+/// [`InboxTopics`] as the four binds of `inbox_topics_sql`. `split_part` rather than
+/// `LIKE ns || ':%'`: a namespace may hold `_`, which `LIKE` reads as a wildcard. The
+/// `strpos` guard matches `InboxView::shows`: a key with no `:` has no namespace, where
+/// `split_part` alone would call the whole key one.
+fn inbox_topics(within: &InboxTopics) -> (bool, &[String], &[String], &[String]) {
+	match within {
+		InboxTopics::Every => (true, &[], &[], &[]),
+		InboxTopics::Within { keys, namespaces, except } => (false, keys, namespaces, except),
+	}
+}
+
+/// The predicate over `topic` for binds `$n`…`$n+3` in [`inbox_topics`]'s order.
+fn inbox_topics_sql(n: usize) -> String {
+	format!(
+		"(${n} OR ((topic = ANY(${k}) OR (strpos(topic, ':') > 0 AND split_part(topic, ':', 1) = ANY(${ns}))) AND NOT topic = ANY(${ex})))",
+		k = n + 1,
+		ns = n + 2,
+		ex = n + 3
+	)
+}
 
 fn repo_err(err: sqlx::Error) -> DomainError {
 	DomainError::Repository(err.to_string())

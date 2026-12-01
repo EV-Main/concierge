@@ -23,6 +23,8 @@ use tower::{Layer, Service};
 
 use crate::{AuthError, Claims, clients::BoxFuture};
 
+type RestrictedAuthenticate = Arc<dyn Fn(String) -> BoxFuture<'static, Result<Claims, AuthError>> + Send + Sync>;
+
 /// Something that can authenticate a bearer token into [`Claims`].
 pub trait Authenticate: Clone + Send + Sync + 'static {
 	fn authenticate(&self, token: String) -> impl Future<Output = Result<Claims, AuthError>> + Send;
@@ -69,20 +71,32 @@ impl<A> AuthLayer<A> {
 #[derive(Clone, Copy, Debug)]
 pub struct RestrictedCaller;
 
-type RestrictedAuthenticate = Arc<dyn Fn(String) -> BoxFuture<'static, Result<Claims, AuthError>> + Send + Sync>;
+/// Build the authorization layer for an authenticator (a [`Verifier`] downstream).
+///
+/// [`Verifier`]: crate::verifier::Verifier
+pub fn grpc_auth_layer<A: Authenticate>(authenticator: A) -> AuthLayer<A> {
+	AuthLayer::new(authenticator)
+}
+
+/// The service produced by [`AuthLayer`].
+#[derive(Clone)]
+pub struct GrpcAuth<S, A> {
+	inner: S,
+	authenticator: A,
+	restricted: Option<Restricted>,
+}
+
+/// Read the verified [`Claims`] a mounted [`AuthLayer`] injected, from a tonic
+/// request. Returns `None` on an unauthenticated path (handler shouldn't trust it).
+pub fn claims_of<T>(request: &tonic::Request<T>) -> Option<&Claims> {
+	request.extensions().get::<Claims>()
+}
 
 /// A secondary authenticator and the only method paths it may open.
 #[derive(Clone)]
 struct Restricted {
 	authenticate: RestrictedAuthenticate,
 	paths: Arc<[String]>,
-}
-
-/// Build the authorization layer for an authenticator (a [`Verifier`] downstream).
-///
-/// [`Verifier`]: crate::verifier::Verifier
-pub fn grpc_auth_layer<A: Authenticate>(authenticator: A) -> AuthLayer<A> {
-	AuthLayer::new(authenticator)
 }
 
 impl<S, A: Clone> Layer<S> for AuthLayer<A> {
@@ -95,14 +109,6 @@ impl<S, A: Clone> Layer<S> for AuthLayer<A> {
 			restricted: self.restricted.clone(),
 		}
 	}
-}
-
-/// The service produced by [`AuthLayer`].
-#[derive(Clone)]
-pub struct GrpcAuth<S, A> {
-	inner: S,
-	authenticator: A,
-	restricted: Option<Restricted>,
 }
 
 impl<S, A, B> Service<http::Request<B>> for GrpcAuth<S, A>
@@ -166,12 +172,6 @@ where
 // Preserve the wrapped service's gRPC name so the tonic router can dispatch to it.
 impl<S: tonic::server::NamedService, A> tonic::server::NamedService for GrpcAuth<S, A> {
 	const NAME: &'static str = S::NAME;
-}
-
-/// Read the verified [`Claims`] a mounted [`AuthLayer`] injected, from a tonic
-/// request. Returns `None` on an unauthenticated path (handler shouldn't trust it).
-pub fn claims_of<T>(request: &tonic::Request<T>) -> Option<&Claims> {
-	request.extensions().get::<Claims>()
 }
 
 fn bearer_token(headers: &http::HeaderMap) -> Option<String> {

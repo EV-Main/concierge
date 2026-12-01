@@ -4,11 +4,11 @@
 //! server-side. `/auth/session` is the one read that does not refuse — it is who-am-I for
 //! every zone, so it answers `authenticated: false` and ends the session the same way.
 
-use crate::common;
-
 use axum::http::{StatusCode, header};
 use common::web::{Browser, ORIGIN, Surface, address, surface};
 use serde_json::{Value, json};
+
+use crate::common;
 
 macro_rules! fixture {
 	() => {

@@ -16,6 +16,24 @@ use std::{future::Future, pin::Pin};
 /// A boxed, `Send` future — the return shape of every [`ClientGrants`] method.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// The runner's side of the relying-party flow. Implemented over Postgres by the runner
+/// and handed to [`AuthService::with_client_grants`](crate::AuthService::with_client_grants).
+pub trait ClientGrants: Send + Sync {
+	/// Redeem a one-time code: authenticate the client, burn the code, re-check the
+	/// user against the client's policy and open a refresh family.
+	fn redeem(&self, redemption: CodeRedemption) -> BoxFuture<'_, Result<ClientGrant, ClientGrantError>>;
+
+	/// Rotate a refresh token after re-checking the user against the client's policy.
+	fn refresh(&self, refresh: ClientRefresh) -> BoxFuture<'_, Result<ClientGrant, ClientGrantError>>;
+
+	/// End the client sessions (and outstanding codes) an upstream sign-out took the
+	/// authority of.
+	fn upstream_revoked(&self, revocation: UpstreamRevocation) -> BoxFuture<'_, Result<(), ClientGrantError>>;
+
+	/// Authenticate the client and store its tenant's catalog.
+	fn publish_catalog(&self, publication: CatalogPublication) -> BoxFuture<'_, Result<(), ClientGrantError>>;
+}
+
 /// `ExchangeCode`'s inputs, as the client presented them.
 pub struct CodeRedemption {
 	pub client_id: String,
@@ -111,22 +129,4 @@ pub enum UpstreamRevocation {
 	/// Every family of the user ended (revoke-all, refresh reuse, a suspension, a
 	/// `token_version` bump seen at refresh).
 	User { user_id: String },
-}
-
-/// The runner's side of the relying-party flow. Implemented over Postgres by the runner
-/// and handed to [`AuthService::with_client_grants`](crate::AuthService::with_client_grants).
-pub trait ClientGrants: Send + Sync {
-	/// Redeem a one-time code: authenticate the client, burn the code, re-check the
-	/// user against the client's policy and open a refresh family.
-	fn redeem(&self, redemption: CodeRedemption) -> BoxFuture<'_, Result<ClientGrant, ClientGrantError>>;
-
-	/// Rotate a refresh token after re-checking the user against the client's policy.
-	fn refresh(&self, refresh: ClientRefresh) -> BoxFuture<'_, Result<ClientGrant, ClientGrantError>>;
-
-	/// End the client sessions (and outstanding codes) an upstream sign-out took the
-	/// authority of.
-	fn upstream_revoked(&self, revocation: UpstreamRevocation) -> BoxFuture<'_, Result<(), ClientGrantError>>;
-
-	/// Authenticate the client and store its tenant's catalog.
-	fn publish_catalog(&self, publication: CatalogPublication) -> BoxFuture<'_, Result<(), ClientGrantError>>;
 }

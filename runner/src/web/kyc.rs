@@ -56,6 +56,20 @@ use crate::{
 	},
 };
 
+/// How many cases one user may open inside `START_WINDOW_SECS`.
+///
+/// Five, because honest use is bounded and cheap to picture: a rejected document, a
+/// session left open until it expired, a phone that ran out of battery mid-flow, a
+/// retry. Someone genuinely trying to get verified is not on their sixth attempt in a
+/// day; someone on their fiftieth is spending the platform's Didit balance, and past
+/// zero the route fails closed for EVERY user. A number this side of honest use costs a
+/// rare user one day's wait; a number the other side costs everyone verification.
+///
+/// A constant and not configuration: an env var here is a knob nobody would ever be in a
+/// position to turn correctly at 3am, and one more value to carry through the deploy
+/// chain for no decision it would help anyone make.
+pub const START_MAX_PER_WINDOW: i64 = 5;
+
 /// The topic a verification decision is announced on. Emitting is a no-op for anyone who
 /// has not subscribed, so this never becomes unsolicited mail.
 const TOPIC: &str = "account:verification";
@@ -84,57 +98,6 @@ const EMAIL_UNVERIFIED: &str = "email_unverified";
 /// all, and it costs one header to stop guessing which intermediary is well behaved.
 const NO_STORE: [(HeaderName, &str); 2] = [(header::CACHE_CONTROL, "no-store"), (header::VARY, "Cookie")];
 
-/// What `/kyc/start` can answer with.
-pub(super) enum StartError {
-	/// Verification cannot be run right now — and the caller is told no more than that.
-	///
-	/// BOTH causes collapse here: no vendor configured, and a configured vendor that
-	/// would not open a session (out of balance, over quota, down, timing out, answering
-	/// nonsense). Which of the two it is, is ours to fix and not the user's to read
-	/// about, so on the wire they are indistinguishable and the cabinet needs one screen
-	/// rather than two.
-	///
-	/// Deliberately NOT a taxonomy of vendor status codes. We do not know what Didit
-	/// returns for an exhausted balance and the documentation does not say, so a `match`
-	/// on 402/403/429 would be at its most brittle exactly where being wrong costs the
-	/// most: the arm that decides whether a user sees a support address or a stack of
-	/// technical noise.
-	Unavailable { contact: String },
-	/// A refusal that is about the REQUEST, not about us: an unproven address, too many
-	/// attempts today — plus the one internal failure that is nobody's fault. The code is
-	/// the contract; the status code alone was never enough to tell them apart.
-	Refused(StatusCode, &'static str),
-	/// The session reader refused, in the same `{"error"}` shape, with the cookies it
-	/// rotated or cleared: `unauthenticated`, `csrf`, `disabled` or `internal`.
-	Halted(Halt),
-}
-
-impl StartError {
-	fn unavailable(st: &super::Inner) -> Self {
-		Self::Unavailable { contact: st.support_email.clone() }
-	}
-}
-
-impl From<Halt> for StartError {
-	fn from(halt: Halt) -> Self {
-		Self::Halted(halt)
-	}
-}
-
-impl IntoResponse for StartError {
-	fn into_response(self) -> Response {
-		match self {
-			// 503 because the condition is TEMPORARY, and a stable machine-readable body
-			// so the cabinet never has to parse prose. The vendor's own words never
-			// reach it: "insufficient balance on the Didit account" is a fact about our
-			// business, and it belongs in the log line, not in a browser.
-			Self::Unavailable { contact } => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": KYC_UNAVAILABLE, "contact": contact }))).into_response(),
-			Self::Refused(status, code) => (status, Json(json!({ "error": code }))).into_response(),
-			Self::Halted(halt) => halt.into_response(),
-		}
-	}
-}
-
 /// The tier a case is opened for, and the only one this route can produce.
 ///
 /// The applicant used to name it in the request body. Nothing downstream ever read it —
@@ -149,20 +112,6 @@ const ENTRY_TIER: u32 = 1;
 
 /// How far back [`START_MAX_PER_WINDOW`] counts.
 const START_WINDOW_SECS: i64 = 24 * 60 * 60;
-
-/// How many cases one user may open inside `START_WINDOW_SECS`.
-///
-/// Five, because honest use is bounded and cheap to picture: a rejected document, a
-/// session left open until it expired, a phone that ran out of battery mid-flow, a
-/// retry. Someone genuinely trying to get verified is not on their sixth attempt in a
-/// day; someone on their fiftieth is spending the platform's Didit balance, and past
-/// zero the route fails closed for EVERY user. A number this side of honest use costs a
-/// rare user one day's wait; a number the other side costs everyone verification.
-///
-/// A constant and not configuration: an env var here is a knob nobody would ever be in a
-/// position to turn correctly at 3am, and one more value to carry through the deploy
-/// chain for no decision it would help anyone make.
-pub const START_MAX_PER_WINDOW: i64 = 5;
 
 #[derive(Serialize)]
 pub struct StartResponse {
@@ -365,32 +314,6 @@ pub async fn start(State(st): State<WebState>, jar: CookieJar, headers: HeaderMa
 		})?
 }
 
-/// Whether the vendor's answer is somewhere we may send a signed-in browser.
-///
-/// The cabinet already refuses a non-`https` redirect, and that is the whole of the
-/// check it can make: it is browser code, the allowlist would be shipped to the
-/// attacker, and "any `https:` URL" is not a bound — a compromised or confused provider
-/// does not need a `javascript:` URL to send a user somewhere they were told to trust
-/// (banking#193b). The decision belongs on this side, where the host the vendor is
-/// configured at is known and not guessable.
-///
-/// `allowed` is [`KycProvider::session_origins`] — the origins the MOUNTED adapter says
-/// its own session URLs live on. An empty set refuses everything: an adapter that cannot
-/// name its vendor's origin has lost this control, and the shape that failure must NOT
-/// take is "accept any `https:` URL", which is indistinguishable from working.
-///
-/// Origins and not hosts, so the comparison settles the port
-/// (`https://verification.didit.me:8443/` is not the vendor) and the userinfo trick
-/// (`https://verification.didit.me@evil.example/` has origin `https://evil.example`) at
-/// the same time as the scheme. `Url::origin` lower-cases and punycodes what it parsed,
-/// so a look-alike written in another script cannot slip through as an equal string.
-fn redirect_is_trustworthy(raw: &str, allowed: &[String]) -> bool {
-	let Some(origin) = crate::infrastructure::kyc::origin_of(raw) else {
-		return false;
-	};
-	allowed.contains(&origin)
-}
-
 /// What `GET /kyc/status` publishes.
 ///
 /// PINNED by an integration test, field name for field name. Until this route existed
@@ -440,35 +363,6 @@ pub struct CaseView {
 	/// back. The two causes are one answer on purpose — a cabinet that had to tell them
 	/// apart would be back to inferring, which is what this route removes.
 	resumable: bool,
-}
-
-/// Why `GET /kyc/status` could not answer.
-///
-/// JSON from the outset. `/kyc/start` grew plain-text refusals before there was a
-/// cabinet screen keyed to any of them; a client that has to parse two body shapes
-/// inside one feature is a client that will eventually parse one of them wrong.
-pub(super) enum StatusError {
-	Internal,
-	/// The session reader refused (`unauthenticated`, `disabled`, `internal`), with the
-	/// cookies it rotated or cleared.
-	Halted(Halt),
-}
-
-impl From<Halt> for StatusError {
-	fn from(halt: Halt) -> Self {
-		Self::Halted(halt)
-	}
-}
-
-impl IntoResponse for StatusError {
-	fn into_response(self) -> Response {
-		// A refusal is as personal as a hit: "you are not signed in" cached and replayed
-		// to somebody who is would be the same mistake wearing a different status code.
-		match self {
-			Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, NO_STORE, Json(json!({ "error": INTERNAL }))).into_response(),
-			Self::Halted(halt) => (NO_STORE, halt).into_response(),
-		}
-	}
 }
 
 /// `GET /kyc/status` — the caller's verification level and the attempt they are in, if
@@ -654,6 +548,112 @@ pub async fn callback(State(st): State<WebState>, headers: HeaderMap, body: Byte
 
 	apply(st, &case, provider.name(), duplicate).await?;
 	Ok(Json(json!({ "ok": true, "status": case.status.as_str(), "duplicate": duplicate })))
+}
+
+/// What `/kyc/start` can answer with.
+pub(super) enum StartError {
+	/// Verification cannot be run right now — and the caller is told no more than that.
+	///
+	/// BOTH causes collapse here: no vendor configured, and a configured vendor that
+	/// would not open a session (out of balance, over quota, down, timing out, answering
+	/// nonsense). Which of the two it is, is ours to fix and not the user's to read
+	/// about, so on the wire they are indistinguishable and the cabinet needs one screen
+	/// rather than two.
+	///
+	/// Deliberately NOT a taxonomy of vendor status codes. We do not know what Didit
+	/// returns for an exhausted balance and the documentation does not say, so a `match`
+	/// on 402/403/429 would be at its most brittle exactly where being wrong costs the
+	/// most: the arm that decides whether a user sees a support address or a stack of
+	/// technical noise.
+	Unavailable { contact: String },
+	/// A refusal that is about the REQUEST, not about us: an unproven address, too many
+	/// attempts today — plus the one internal failure that is nobody's fault. The code is
+	/// the contract; the status code alone was never enough to tell them apart.
+	Refused(StatusCode, &'static str),
+	/// The session reader refused, in the same `{"error"}` shape, with the cookies it
+	/// rotated or cleared: `unauthenticated`, `csrf`, `disabled` or `internal`.
+	Halted(Halt),
+}
+
+impl StartError {
+	fn unavailable(st: &super::Inner) -> Self {
+		Self::Unavailable { contact: st.support_email.clone() }
+	}
+}
+
+impl From<Halt> for StartError {
+	fn from(halt: Halt) -> Self {
+		Self::Halted(halt)
+	}
+}
+
+impl IntoResponse for StartError {
+	fn into_response(self) -> Response {
+		match self {
+			// 503 because the condition is TEMPORARY, and a stable machine-readable body
+			// so the cabinet never has to parse prose. The vendor's own words never
+			// reach it: "insufficient balance on the Didit account" is a fact about our
+			// business, and it belongs in the log line, not in a browser.
+			Self::Unavailable { contact } => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": KYC_UNAVAILABLE, "contact": contact }))).into_response(),
+			Self::Refused(status, code) => (status, Json(json!({ "error": code }))).into_response(),
+			Self::Halted(halt) => halt.into_response(),
+		}
+	}
+}
+
+/// Whether the vendor's answer is somewhere we may send a signed-in browser.
+///
+/// The cabinet already refuses a non-`https` redirect, and that is the whole of the
+/// check it can make: it is browser code, the allowlist would be shipped to the
+/// attacker, and "any `https:` URL" is not a bound — a compromised or confused provider
+/// does not need a `javascript:` URL to send a user somewhere they were told to trust
+/// (banking#193b). The decision belongs on this side, where the host the vendor is
+/// configured at is known and not guessable.
+///
+/// `allowed` is [`KycProvider::session_origins`] — the origins the MOUNTED adapter says
+/// its own session URLs live on. An empty set refuses everything: an adapter that cannot
+/// name its vendor's origin has lost this control, and the shape that failure must NOT
+/// take is "accept any `https:` URL", which is indistinguishable from working.
+///
+/// Origins and not hosts, so the comparison settles the port
+/// (`https://verification.didit.me:8443/` is not the vendor) and the userinfo trick
+/// (`https://verification.didit.me@evil.example/` has origin `https://evil.example`) at
+/// the same time as the scheme. `Url::origin` lower-cases and punycodes what it parsed,
+/// so a look-alike written in another script cannot slip through as an equal string.
+fn redirect_is_trustworthy(raw: &str, allowed: &[String]) -> bool {
+	let Some(origin) = crate::infrastructure::kyc::origin_of(raw) else {
+		return false;
+	};
+	allowed.contains(&origin)
+}
+
+/// Why `GET /kyc/status` could not answer.
+///
+/// JSON from the outset. `/kyc/start` grew plain-text refusals before there was a
+/// cabinet screen keyed to any of them; a client that has to parse two body shapes
+/// inside one feature is a client that will eventually parse one of them wrong.
+pub(super) enum StatusError {
+	Internal,
+	/// The session reader refused (`unauthenticated`, `disabled`, `internal`), with the
+	/// cookies it rotated or cleared.
+	Halted(Halt),
+}
+
+impl From<Halt> for StatusError {
+	fn from(halt: Halt) -> Self {
+		Self::Halted(halt)
+	}
+}
+
+impl IntoResponse for StatusError {
+	fn into_response(self) -> Response {
+		// A refusal is as personal as a hit: "you are not signed in" cached and replayed
+		// to somebody who is would be the same mistake wearing a different status code.
+		match self {
+			Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, NO_STORE, Json(json!({ "error": INTERNAL }))).into_response(),
+			Self::Halted(halt) => (NO_STORE, halt).into_response(),
+		}
+	}
 }
 
 /// Turn a recorded verdict into a level, if it is one that moves the level at all.

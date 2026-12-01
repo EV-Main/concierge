@@ -2,14 +2,14 @@
 //! recovered through the router a browser reaches, over a real Postgres and Redis. The
 //! authenticator app is played by RFC 6238 computed here, from the secret the offer shows.
 
-use crate::common;
-
 use axum::http::StatusCode;
 use common::{
 	factor::{app_code, error, refusal, wrong},
 	web::{Browser, ORIGIN, address, surface, surface_with_second_factor},
 };
 use serde_json::{Value, json};
+
+use crate::common;
 
 macro_rules! fixture {
 	() => {
