@@ -32,6 +32,7 @@ says so and why.
 | `ScopeInboxService` | scope_inbox.proto | a relying party's client credential (§2); the bridge token on `EmitScopeNotification` only | outside the layer, `BIND` and the TLS listener | served (`runner/src/scope_inbox.rs`, §6) |
 | `ApprovalService` | approvals.proto | first-party session | inside the user auth layer | served (`runner/src/approvals.rs`) |
 | `ApprovalExecutionService` | approvals.proto | service credential (§2) | outside the layer, `BIND` and the TLS listener | served (`runner/src/approvals.rs`) |
+| `ConnectionService` | connections.proto | a relying party's client credential (§2) whose registry row lists the provider (`rp_clients.staff_connection_providers`); the bridge token is refused | outside the layer, `BIND` and the TLS listener | served (`runner/src/connections.rs`, `docs/CONNECTIONS.md`) |
 | `UserEvents.PullUserLifecycle` | events.proto (unchanged wire) | bridge token, **and** a relying party's client credential | as today | served for both |
 
 A relying party's restricted access token still opens exactly one RPC,
@@ -80,6 +81,11 @@ Both are compared in constant time (a digest for the client secret, as
 `relying_party` already stores it). A disabled client, an unknown client and a wrong
 secret are the same `UNAUTHENTICATED`. Credentials never ride in a request body on
 these services, so a logged request carries none.
+
+The client credential also opens `ConnectionService` (`docs/CONNECTIONS.md`): a staff
+user's GitHub identity and a token to act on GitHub as them, for a client the registry
+lists the provider for. It is a stream and a broker of its own, not a scope seam: a
+connection is about an account and a client, not a scope.
 
 Cost to weigh: the bridge token already opens `UserEvents`; it now also opens approval
 execution for `bank`. One secret, one trust relationship, as
@@ -132,7 +138,7 @@ They widen CORS for a **closed list** of sign-in routes and nothing else:
 
 | Accepts a scope origin | `PUBLIC_ORIGIN` only |
 | ---------------------- | -------------------- |
-| `/auth/code/request`, `/auth/code/verify`, `/auth/password/signin`, `/auth/password/signup`, `/auth/password/signup/confirm`, `/auth/password/signup/resend`, `/auth/passkey/signin/*`, `GET /auth/session` (answers `{authenticated, user, permissions}`, never a token), `POST /auth/notifications/subscribe` (account-less; acts for no account) | everything acting on an open session or reading the account: `/auth/email/verify/*`, `/auth/password/set`, `/auth/passkey/register/*`, `/auth/passkey/remove`, `/auth/second-factor/*`, `/auth/sessions`, `/auth/username`, `/auth/methods`, `/auth/me`, `/auth/notifications/settings*`, `/auth/logout`, `/auth/logout/confirm`, `/auth/cli`, `/kyc/*` |
+| `/auth/code/request`, `/auth/code/verify`, `/auth/password/signin`, `/auth/password/signup`, `/auth/password/signup/confirm`, `/auth/password/signup/resend`, `/auth/passkey/signin/*`, `GET /auth/session` (answers `{authenticated, user, permissions}`, never a token), `POST /auth/notifications/subscribe` (account-less; acts for no account) | everything acting on an open session or reading the account: `/auth/email/verify/*`, `/auth/password/set`, `/auth/passkey/register/*`, `/auth/passkey/remove`, `/auth/second-factor/*`, `/auth/connections/*`, `/auth/sessions`, `/auth/username`, `/auth/methods`, `/auth/me`, `/auth/notifications/settings*`, `/auth/logout`, `/auth/logout/confirm`, `/auth/cli`, `/kyc/*` |
 
 Signing out on a scope host ends the `evinvest.ltd` session too when the host sends the
 browser — a top-level navigation, not a call — to

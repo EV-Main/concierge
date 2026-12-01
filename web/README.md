@@ -21,7 +21,7 @@ The attributes and events of each element are documented at the top of its entry
 The plane answers cross-origin only the sign-in steps and `GET /api/auth/session`, for
 the registered scope origins (ORG-RESTRUCTURE-PLAN §3.9 F). So on a scope host
 (`invest.evinvest.ltd`, `sa.evinvest.ltd`) the elements sign people in and show who is
-signed in, and every action on an open session — password, passkeys, sessions,
+signed in, and every action on an open session — password, passkeys, connections, sessions,
 username, notification settings, platform sign-out — is a link to
 `https://evinvest.ltd/account`. On the platform origin they do it in place.
 That page is concierge's own: `pages/account.html`, served at `/account` (the apex routes
@@ -51,6 +51,10 @@ Passkey add/remove on a session older than five minutes is answered `403 reauth_
 (#168). The Security tab then opens a confirmation step in the same panel
 (`features/sign-in-methods`: email code, password, passkey — `/auth/reauth/*`) and
 retries the act once; a second `reauth_required` is shown as an error, not asked again.
+The GitHub connection row (`ui/github-connection.tsx`, `/auth/connections/*`, concierge
+`docs/CONNECTIONS.md`) goes through the same step for Connect, Reconnect and Remove;
+Connect navigates to GitHub and comes back to `/account?section=security`, with
+`auth_error` on failure, which the row shows.
 
 The second-factor card (`features/second-factor`, `/auth/second-factor/*`) does the same
 for its two guards: `reauth_required` opens the confirmation step above (composed in by

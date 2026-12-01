@@ -298,6 +298,11 @@
               # Never rotated: a new key orphans every sealed factor.
               [ -s "$SECOND_FACTOR_SEAL_KEY_FILE" ] || (umask 077 && head -c32 /dev/urandom | base64 > "$SECOND_FACTOR_SEAL_KEY_FILE")
             fi
+            # Required once GITHUB_CLIENT_ID is set (docs/CONNECTIONS.md); a key of its own, never rotated either.
+            if [ -z "''${CONNECTION_SEAL_KEY_FILE:-}" ]; then
+              export CONNECTION_SEAL_KEY_FILE="$state/concierge-connection-seal.key"
+              [ -s "$CONNECTION_SEAL_KEY_FILE" ] || (umask 077 && head -c32 /dev/urandom | base64 > "$CONNECTION_SEAL_KEY_FILE")
+            fi
             export RUST_LOG="''${RUST_LOG:-info,concierge=debug,evconcierge_auth=debug}"
             exec cargo run -p concierge
           '';
