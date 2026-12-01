@@ -189,6 +189,7 @@ impl Catalog {
 
 	/// A bound permission speaks of its subject's own sign-in, so no role can hold it: it is a
 	/// member of `<namespace>:everyone` and of no other alias.
+	#[cfg(any(test, feature = "catalog"))]
 	fn check_bound(&self, namespace: &str, bound: &BTreeSet<&str>) -> Result<(), String> {
 		let everyone = format!("{namespace}:{EVERYONE_ALIAS}");
 		for p in bound {
