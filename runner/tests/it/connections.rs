@@ -1,0 +1,521 @@
+//! Account connections (`docs/CONNECTIONS.md`) end to end against a stand-in GitHub App: a
+//! GitHub sign-in and the account page's "connect" record a grant on the identity, the
+//! `ConnectionService` brokers it to a staff tool's backend, and the stream says what moved.
+
+use std::sync::Arc;
+
+use axum::http::{Method, StatusCode, header};
+use concierge::{
+	connections::Connections,
+	infrastructure::{connections::PgConnections, relying_parties::PgRelyingParties, users::PgUsers},
+	ports::UserDirectoryRepository,
+	service_caller::ServiceCallers,
+	web::ConnectionDeps,
+};
+use domain::{
+	auth::{ProvenIdentity, Provider},
+	authz::Role,
+	users::{Email, UserId},
+};
+use evconcierge_contracts::concierge::v1::{
+	Connection, ConnectionProvider, ConnectionState, ConnectionToken, GetConnectionTokenRequest, ListConnectionsRequest, PullConnectionEventsRequest, PullConnectionEventsResponse,
+	connection_service_server::ConnectionService,
+};
+use serde_json::{Value, json};
+use tonic::{Code, Request, Status};
+use uuid::Uuid;
+
+use crate::common::{
+	self,
+	github::{Github, Person},
+	web::{Browser, ORIGIN, Surface, address, age_session},
+};
+
+const TEDI_SECRET: &str = "tedi-secret-0123456789-0123456789-0123";
+const SA_SECRET: &str = "sa-secret-0123456789-0123456789-012345";
+const BRIDGE: &str = "connections-bridge-token";
+
+#[derive(Clone, Copy)]
+enum As {
+	Tedi,
+	Sa,
+	Bridge,
+	WrongSecret,
+}
+
+fn request<T>(message: T, caller: As) -> Request<T> {
+	let mut request = Request::new(message);
+	let (client, secret) = match caller {
+		As::Tedi => (Some("tedi"), TEDI_SECRET),
+		As::Sa => (Some("sa"), SA_SECRET),
+		As::Bridge => (None, BRIDGE),
+		As::WrongSecret => (Some("tedi"), "not-the-secret"),
+	};
+	let metadata = request.metadata_mut();
+	if let Some(client) = client {
+		metadata.insert("x-ev-client-id", client.parse().unwrap());
+	}
+	metadata.insert("authorization", format!("Bearer {secret}").parse().unwrap());
+	request
+}
+
+struct Fx {
+	surface: Surface,
+	github: Github,
+	service: Connections,
+	users: Arc<PgUsers>,
+}
+impl Fx {
+	fn pool(&self) -> &sqlx::PgPool {
+		&self.surface.db.pool
+	}
+
+	/// The callback of a trip whose consent page is `authorize`, answered as `person`.
+	/// Returns where the browser lands.
+	async fn come_back(&self, authorize: &str, person: &Person, browser: &mut Browser) -> String {
+		let code = format!("code-{}", Uuid::new_v4().simple());
+		self.github.will_answer(&code, person.clone());
+		let back = self.surface.get(&format!("/callback/auth/github?code={code}&state={}", param(authorize, "state")), browser).await;
+		assert_eq!(back.status, StatusCode::SEE_OTHER);
+		back.headers[header::LOCATION].to_str().unwrap().to_owned()
+	}
+
+	async fn github_sign_in(&self, person: &Person, browser: &mut Browser) -> String {
+		let out = self.surface.get("/auth/login?provider=github&returnTo=%2Fcabinet", browser).await;
+		assert_eq!(out.status, StatusCode::SEE_OTHER);
+		let authorize = out.headers[header::LOCATION].to_str().unwrap().to_owned();
+		assert!(!authorize.contains("scope="), "a GitHub App asks for no scope: {authorize}");
+		self.come_back(&authorize, person, browser).await
+	}
+
+	/// A signed-in staff account whose GitHub grant is recorded.
+	async fn staff_connected(&self, tag: &str) -> (UserId, Person) {
+		let person = person(tag, true);
+		assert_eq!(self.github_sign_in(&person, &mut Browser::default()).await, "/cabinet");
+		let user = self.account_of(&person).await.expect("signed in");
+		self.users.set_role(user, Role::Operator).await.unwrap();
+		(user, person)
+	}
+
+	async fn account_of(&self, person: &Person) -> Option<UserId> {
+		sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM user_identities WHERE provider = 'github' AND subject = $1")
+			.bind(person.id.to_string())
+			.fetch_optional(self.pool())
+			.await
+			.unwrap()
+			.map(UserId::from_raw)
+	}
+
+	async fn token(&self, user: UserId, force_refresh: bool, caller: As) -> Result<ConnectionToken, Status> {
+		let message = GetConnectionTokenRequest {
+			user_id: user.to_string(),
+			provider: ConnectionProvider::Github.into(),
+			force_refresh,
+		};
+		self.service.get_connection_token(request(message, caller)).await.map(tonic::Response::into_inner)
+	}
+
+	async fn list(&self, user: UserId, caller: As) -> Result<Vec<Connection>, Status> {
+		let message = ListConnectionsRequest { user_id: user.to_string() };
+		Ok(self.service.list_connections(request(message, caller)).await?.into_inner().connections)
+	}
+
+	async fn pull(&self, after_position: i64, limit: u32, caller: As) -> Result<PullConnectionEventsResponse, Status> {
+		let message = PullConnectionEventsRequest { after_position, limit };
+		Ok(self.service.pull_connection_events(request(message, caller)).await?.into_inner())
+	}
+
+	/// `(state, login)` of every stream row about `person`, oldest first.
+	async fn events_of(&self, person: &Person) -> Vec<(String, Option<String>)> {
+		sqlx::query_as("SELECT state, login FROM connection_events WHERE provider = 'github' AND subject = $1 ORDER BY position")
+			.bind(person.id.to_string())
+			.fetch_all(self.pool())
+			.await
+			.unwrap()
+	}
+
+	async fn methods(&self, browser: &mut Browser) -> Value {
+		let answer = self.surface.get("/auth/methods", browser).await;
+		assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+		answer.body
+	}
+
+	async fn connect(&self, browser: &mut Browser) -> common::web::Answer {
+		self.surface.post("/auth/connections/connect", ORIGIN, json!({ "provider": "github" }), browser).await
+	}
+}
+
+async fn setup() -> Option<Fx> {
+	let db = Arc::new(common::Db::migrated().await?);
+	let pool = db.pool.clone();
+	let github = Github::start().await;
+	let custody = github.custody(&pool).await;
+	let provider = github.provider();
+	let surface = common::web::surface_with(db.clone(), |sign_in| {
+		sign_in.providers.push(provider);
+		sign_in.connections = Some(ConnectionDeps {
+			custody: custody.clone(),
+			github_app_slug: Some("ev-team".into()),
+		});
+	})
+	.await;
+	for (client, secret) in [("tedi", TEDI_SECRET), ("sa", SA_SECRET)] {
+		sqlx::query("UPDATE rp_clients SET secret_hash = sha256(convert_to($2, 'UTF8')), secret_set_at = 0 WHERE client_id = $1")
+			.bind(client)
+			.bind(secret)
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
+	let callers = ServiceCallers::new(Some(BRIDGE.into()), Arc::new(PgRelyingParties::new(pool.clone())));
+	Some(Fx {
+		surface,
+		github,
+		service: Connections::new(callers, Arc::new(PgConnections::new(pool.clone())), Some(custody)),
+		users: Arc::new(PgUsers::new(pool)),
+	})
+}
+
+macro_rules! fixture {
+	() => {
+		match setup().await {
+			Some(fx) => fx,
+			None => return,
+		}
+	};
+}
+
+fn person(tag: &str, verified: bool) -> Person {
+	let id = u64::from(Uuid::new_v4().as_fields().0);
+	Person {
+		id,
+		login: format!("{tag}-{id}"),
+		name: Some(format!("{tag} person")),
+		emails: json!([{ "email": address(tag), "primary": true, "verified": verified }]),
+	}
+}
+
+fn primary(person: &Person) -> String {
+	person.emails[0]["email"].as_str().unwrap().to_owned()
+}
+
+fn param(url: &str, name: &str) -> String {
+	let query = url.split_once('?').unwrap().1;
+	form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == name).unwrap().1.into_owned()
+}
+
+fn state(connection: &Connection) -> ConnectionState {
+	ConnectionState::try_from(connection.state).unwrap()
+}
+
+#[tokio::test]
+async fn a_github_sign_in_records_the_connection_sealed() {
+	let fx = fixture!();
+	let person = person("record", true);
+	assert_eq!(fx.github_sign_in(&person, &mut Browser::default()).await, "/cabinet");
+
+	let (state, login, name, access, refresh): (String, Option<String>, Option<String>, Vec<u8>, Vec<u8>) =
+		sqlx::query_as("SELECT state, login, display_name, access_sealed, refresh_sealed FROM user_identities WHERE provider = 'github' AND subject = $1")
+			.bind(person.id.to_string())
+			.fetch_one(fx.pool())
+			.await
+			.unwrap();
+	assert_eq!(
+		(state.as_str(), login.as_deref(), name.as_deref()),
+		("active", Some(person.login.as_str()), person.name.as_deref())
+	);
+	for sealed in [&access, &refresh] {
+		assert!(!sealed.windows(4).any(|w| w == b"ghu_" || w == b"ghr_"), "a token is never stored in the clear");
+	}
+	assert_eq!(
+		fx.events_of(&person).await,
+		[("linked".to_owned(), None), ("active".to_owned(), Some(person.login.clone()))],
+		"the link, then the grant on the same row: two snapshots of one connection"
+	);
+}
+
+#[tokio::test]
+async fn an_identity_linked_before_connections_signs_in_and_is_granted_on_its_next_sign_in() {
+	let fx = fixture!();
+	let person = person("before", true);
+	let account = fx
+		.users
+		.resolve(
+			ProvenIdentity {
+				provider: Some((Provider::Github, person.id.to_string())),
+				email: Email::parse(&primary(&person)).unwrap(),
+				email_proven: true,
+			},
+			0,
+		)
+		.await
+		.unwrap()
+		.id();
+	fx.users.set_role(account, Role::Operator).await.unwrap();
+
+	let listed = fx.list(account, As::Tedi).await.unwrap();
+	assert_eq!(listed.len(), 1);
+	assert_eq!((state(&listed[0]), listed[0].verified_at, listed[0].lapses_at), (ConnectionState::Linked, 0, 0));
+	let refused = fx.token(account, false, As::Tedi).await.unwrap_err();
+	assert_eq!((refused.code(), refused.message()), (Code::FailedPrecondition, "not_authorized"));
+
+	fx.github_sign_in(&person, &mut Browser::default()).await;
+	assert_eq!(fx.account_of(&person).await, Some(account), "the same row, no new account");
+	let token = fx.token(account, false, As::Tedi).await.expect("granted now");
+	assert!(fx.github.honours(&token.access_token));
+	let connection = token.connection.unwrap();
+	assert_eq!((state(&connection), connection.login.as_str()), (ConnectionState::Active, person.login.as_str()));
+}
+
+#[tokio::test]
+async fn the_broker_serves_staff_through_a_client_listing_the_provider_only() {
+	let fx = fixture!();
+	let (staff, _) = fx.staff_connected("staff").await;
+	let investor = person("investor", true);
+	fx.github_sign_in(&investor, &mut Browser::default()).await;
+	let investor = fx.account_of(&investor).await.unwrap();
+
+	let token = fx.token(staff, false, As::Tedi).await.expect("a staff account through tedi");
+	assert!(fx.github.honours(&token.access_token));
+
+	assert_eq!(fx.token(investor, false, As::Tedi).await.unwrap_err().code(), Code::NotFound);
+	assert!(fx.list(investor, As::Tedi).await.unwrap().is_empty(), "an investor reads as nobody");
+	for (caller, code) in [(As::Sa, Code::PermissionDenied), (As::Bridge, Code::PermissionDenied), (As::WrongSecret, Code::Unauthenticated)] {
+		assert_eq!(fx.token(staff, false, caller).await.unwrap_err().code(), code);
+		assert_eq!(fx.list(staff, caller).await.unwrap_err().code(), code);
+		assert_eq!(fx.pull(0, 10, caller).await.unwrap_err().code(), code);
+	}
+
+	sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+		.bind(staff.raw())
+		.execute(fx.pool())
+		.await
+		.unwrap();
+	assert_eq!(
+		fx.token(staff, false, As::Tedi).await.unwrap_err().code(),
+		Code::NotFound,
+		"a held account loses brokered access at once"
+	);
+	assert!(fx.list(staff, As::Tedi).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_token_near_its_end_is_refreshed_once_however_many_ask() {
+	let fx = fixture!();
+	fx.github.access_ttl(300);
+	let (staff, _) = fx.staff_connected("refresh").await;
+	fx.github.access_ttl(28_800);
+	let before = fx.github.refreshes();
+
+	let (a, b) = tokio::join!(fx.token(staff, false, As::Tedi), fx.token(staff, false, As::Tedi));
+	let (a, b) = (a.unwrap(), b.unwrap());
+	assert_eq!(fx.github.refreshes(), before + 1, "the second caller waited for the first and took its token");
+	assert_eq!(a.access_token, b.access_token);
+	assert!(fx.github.honours(&a.access_token));
+
+	let again = fx.token(staff, false, As::Tedi).await.unwrap();
+	assert_eq!(
+		(again.access_token.as_str(), fx.github.refreshes()),
+		(a.access_token.as_str(), before + 1),
+		"a long-lived token is handed out as stored"
+	);
+
+	let forced = fx.token(staff, true, As::Tedi).await.unwrap();
+	assert_eq!(fx.github.refreshes(), before + 2, "force_refresh refreshes a valid token");
+	assert_ne!(forced.access_token, a.access_token);
+	assert!(fx.github.honours(&forced.access_token));
+}
+
+#[tokio::test]
+async fn a_revoked_grant_breaks_the_connection_and_says_so() {
+	let fx = fixture!();
+	let (staff, person) = fx.staff_connected("revoked").await;
+	fx.github.revoke(person.id);
+
+	let refused = fx.token(staff, true, As::Tedi).await.unwrap_err();
+	assert_eq!((refused.code(), refused.message()), (Code::FailedPrecondition, "connection_broken: revoked"));
+	let listed = &fx.list(staff, As::Tedi).await.unwrap()[0];
+	assert_eq!((state(listed), listed.broken_reason.as_str()), (ConnectionState::Broken, "revoked"));
+	assert_eq!(fx.events_of(&person).await.last().unwrap().0, "broken");
+}
+
+#[tokio::test]
+async fn a_lapsed_grant_reads_expired_without_asking_github() {
+	let fx = fixture!();
+	let (staff, person) = fx.staff_connected("lapsed").await;
+	sqlx::query("UPDATE user_identities SET refresh_expires_at = 1 WHERE provider = 'github' AND subject = $1")
+		.bind(person.id.to_string())
+		.execute(fx.pool())
+		.await
+		.unwrap();
+	let before = fx.github.refreshes();
+
+	let listed = &fx.list(staff, As::Tedi).await.unwrap()[0];
+	assert_eq!((state(listed), listed.broken_reason.as_str(), listed.lapses_at), (ConnectionState::Broken, "expired", 1));
+	assert_eq!(fx.events_of(&person).await.last().unwrap().0, "active", "a read writes nothing");
+
+	let refused = fx.token(staff, false, As::Tedi).await.unwrap_err();
+	assert_eq!(refused.message(), "connection_broken: expired");
+	assert_eq!(fx.github.refreshes(), before);
+	assert_eq!(fx.events_of(&person).await.last().unwrap().0, "broken", "the broker's call writes it, and the stream hears");
+}
+
+#[tokio::test]
+async fn a_rename_seen_on_refresh_is_an_event_and_a_rotation_alone_is_not() {
+	let fx = fixture!();
+	let (staff, person) = fx.staff_connected("rename").await;
+	let seen = fx.events_of(&person).await.len();
+
+	fx.token(staff, true, As::Tedi).await.unwrap();
+	assert_eq!(fx.events_of(&person).await.len(), seen, "new tokens, nothing a consumer reads");
+
+	fx.github.rename(person.id, "renamed-login");
+	let token = fx.token(staff, true, As::Tedi).await.unwrap();
+	assert_eq!(token.connection.unwrap().login, "renamed-login");
+	assert_eq!(fx.events_of(&person).await.last().unwrap(), &("active".to_owned(), Some("renamed-login".to_owned())));
+}
+
+#[tokio::test]
+async fn the_account_page_connects_github_to_the_signed_in_account() {
+	let fx = fixture!();
+	let mut browser = Browser::default();
+	let email = address("connect");
+	assert_eq!(fx.surface.sign_in_with_code(&email, &mut browser).await.status, StatusCode::OK);
+	let account = UserId::from_raw(sqlx::query_scalar("SELECT id FROM users WHERE email = $1").bind(&email).fetch_one(fx.pool()).await.unwrap());
+
+	let no_csrf = fx
+		.surface
+		.send(Method::POST, "/auth/connections/connect", ORIGIN, Some(json!({ "provider": "github" })), &mut browser, false)
+		.await;
+	assert_eq!((no_csrf.status, no_csrf.body["error"].as_str()), (StatusCode::FORBIDDEN, Some("csrf")));
+	let foreign = fx
+		.surface
+		.post("/auth/connections/connect", common::web::INVEST, json!({ "provider": "github" }), &mut browser)
+		.await;
+	assert_eq!((foreign.status, foreign.body["error"].as_str()), (StatusCode::FORBIDDEN, Some("origin")));
+	sqlx::query("UPDATE users SET email_verified = FALSE WHERE id = $1")
+		.bind(account.raw())
+		.execute(fx.pool())
+		.await
+		.unwrap();
+	let unverified = fx.connect(&mut browser).await;
+	assert_eq!((unverified.status, unverified.body["error"].as_str()), (StatusCode::FORBIDDEN, Some("email_unverified")));
+	sqlx::query("UPDATE users SET email_verified = TRUE WHERE id = $1")
+		.bind(account.raw())
+		.execute(fx.pool())
+		.await
+		.unwrap();
+
+	let mine = person("mine", false);
+	let asked = fx.connect(&mut browser).await;
+	assert_eq!(asked.status, StatusCode::OK, "{}", asked.body);
+	let url = asked.body["url"].as_str().unwrap().to_owned();
+	assert!(url.starts_with("https://github.com/login/oauth/authorize?"), "{url}");
+	assert_eq!(fx.come_back(&url, &mine, &mut browser).await, "/account?section=security");
+	assert_eq!(fx.account_of(&mine).await, Some(account), "on the signed-in account, whatever GitHub's address");
+	let email_now: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+		.bind(account.raw())
+		.fetch_one(fx.pool())
+		.await
+		.unwrap();
+	assert_eq!(email_now, email, "the account's address is never touched by a connect");
+
+	let methods = fx.methods(&mut browser).await;
+	assert_eq!(methods["githubInstallUrl"], "https://github.com/apps/ev-team/installations/new");
+	let listed = &methods["connections"][0];
+	assert_eq!((listed["login"].as_str(), listed["state"].as_str()), (Some(mine.login.as_str()), Some("active")));
+	assert_eq!(listed["usedBy"], json!([]), "no app is brokered an investor's connection");
+	fx.users.set_role(account, Role::Operator).await.unwrap();
+	assert_eq!(fx.methods(&mut browser).await["connections"][0]["usedBy"], json!(["Team tasks"]));
+
+	let another = person("another", true);
+	let url = fx.connect(&mut browser).await.body["url"].as_str().unwrap().to_owned();
+	assert_eq!(fx.come_back(&url, &another, &mut browser).await, "/account?section=security&auth_error=provider_taken");
+	assert_eq!(fx.account_of(&another).await, None);
+
+	let mut stranger = Browser::default();
+	fx.surface.sign_in_with_code(&address("stranger"), &mut stranger).await;
+	let url = fx.connect(&mut stranger).await.body["url"].as_str().unwrap().to_owned();
+	assert_eq!(fx.come_back(&url, &mine, &mut stranger).await, "/account?section=security&auth_error=identity_taken");
+	assert_eq!(fx.account_of(&mine).await, Some(account), "an identity never moves between accounts");
+
+	let switched = person("switched", true);
+	let url = fx.connect(&mut stranger).await.body["url"].as_str().unwrap().to_owned();
+	fx.surface.sign_in_with_code(&address("someone-else"), &mut stranger).await;
+	assert_eq!(fx.come_back(&url, &switched, &mut stranger).await, "/account?section=security&auth_error=session");
+	assert_eq!(fx.account_of(&switched).await, None, "the browser is someone else's now");
+
+	let same_mailbox = Person {
+		emails: json!([{ "email": email, "primary": true, "verified": true }]),
+		..person("same-mailbox", true)
+	};
+	assert_eq!(
+		fx.github_sign_in(&same_mailbox, &mut Browser::default()).await,
+		"/cabinet?auth_error=provider_taken",
+		"the mailbox opens an account connected to another GitHub account"
+	);
+}
+
+#[tokio::test]
+async fn connecting_wants_a_fresh_sign_in() {
+	let fx = fixture!();
+	let mut browser = Browser::default();
+	fx.surface.sign_in_with_code(&address("stale"), &mut browser).await;
+	if !age_session(&browser, 600).await {
+		return;
+	}
+	let stale = fx.connect(&mut browser).await;
+	assert_eq!((stale.status, stale.body["error"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")));
+	let removing = fx.surface.post("/auth/connections/remove", ORIGIN, json!({ "provider": "github" }), &mut browser).await;
+	assert_eq!((removing.status, removing.body["error"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")));
+}
+
+#[tokio::test]
+async fn removing_drops_the_row_and_gives_the_grant_back_unless_it_is_the_only_way_in() {
+	let fx = fixture!();
+	let connected = person("remove", true);
+	let mut browser = Browser::default();
+	fx.github_sign_in(&connected, &mut browser).await;
+
+	let removed = fx.surface.post("/auth/connections/remove", ORIGIN, json!({ "provider": "github" }), &mut browser).await;
+	assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
+	assert_eq!(fx.account_of(&connected).await, None);
+	assert_eq!(fx.events_of(&connected).await.last().unwrap().0, "removed");
+	assert_eq!(fx.github.revoked_grants().len(), 1, "GitHub was asked to take the grant back");
+	let again = fx.surface.post("/auth/connections/remove", ORIGIN, json!({ "provider": "github" }), &mut browser).await;
+	assert_eq!((again.status, again.body["error"].as_str()), (StatusCode::NOT_FOUND, Some("not_connected")));
+
+	let only = person("only-way-in", false);
+	let mut browser = Browser::default();
+	fx.github_sign_in(&only, &mut browser).await;
+	let refused = fx.surface.post("/auth/connections/remove", ORIGIN, json!({ "provider": "github" }), &mut browser).await;
+	assert_eq!((refused.status, refused.body["error"].as_str()), (StatusCode::CONFLICT, Some("last_method")));
+	assert!(fx.account_of(&only).await.is_some());
+}
+
+#[tokio::test]
+async fn the_stream_carries_what_the_client_may_see_at_read_time() {
+	let fx = fixture!();
+	let (staff, _) = fx.staff_connected("stream-staff").await;
+	let investor = person("stream-investor", true);
+	fx.github_sign_in(&investor, &mut Browser::default()).await;
+	let investor_id = fx.account_of(&investor).await.unwrap();
+	let google = fx.users.resolve(common::google("stream-google", true), 0).await.unwrap();
+	fx.users.set_role(google.id(), Role::Operator).await.unwrap();
+	let last: i64 = sqlx::query_scalar("SELECT max(position) FROM connection_events").fetch_one(fx.pool()).await.unwrap();
+
+	let page = fx.pull(0, 0, As::Tedi).await.unwrap();
+	assert!(!page.events.is_empty());
+	assert!(page.events.iter().all(|e| e.user_id == staff.to_string()), "neither an investor's nor a google identity");
+	assert_eq!(page.next_position, last, "the cursor is the maximum position scanned");
+
+	let one = fx.pull(0, 1, As::Tedi).await.unwrap();
+	assert_eq!(one.events.len(), 1);
+	assert_eq!(one.next_position, one.events[0].position);
+	let replay = fx.pull(one.events[0].position - 1, 1, As::Tedi).await.unwrap();
+	assert_eq!(replay.events[0].event_id, one.events[0].event_id);
+
+	fx.users.set_role(investor_id, Role::Operator).await.unwrap();
+	let page = fx.pull(0, 0, As::Tedi).await.unwrap();
+	assert!(page.events.iter().any(|e| e.user_id == investor_id.to_string()), "the seat is read at read time");
+}

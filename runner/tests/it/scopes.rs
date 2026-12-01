@@ -2,8 +2,6 @@
 //! `ScopeRegistry` read service, CORS and the `Origin` check on the closed list of sign-in
 //! routes, and the micro-frontend bundles under `/mfe/concierge/*`.
 
-use crate::common;
-
 use std::sync::Arc;
 
 use axum::{
@@ -30,6 +28,8 @@ use tonic::{Code, Request as RpcRequest};
 use tower::ServiceExt;
 use uuid::Uuid;
 use v_fixtures::{Fixture, TempFixture};
+
+use crate::common;
 
 const PUBLIC: &str = "https://evinvest.test";
 const INVEST: &str = "https://invest.evinvest.ltd";
@@ -231,10 +231,12 @@ async fn scope_registry_lists_main_first_and_reads_one_scope() {
 	let scopes = registry.list_scopes(signed_in(ListScopesRequest {})).await.expect("list").into_inner().scopes;
 	assert_eq!(scopes[0].id, "main");
 	assert_eq!((scopes[0].namespace.as_str(), scopes[0].parent.as_str()), ("", ""));
-	assert!(scopes[0].origins.is_empty() && scopes[0].clients.is_empty());
+	assert!(scopes[0].origins.is_empty());
+	assert!(scopes[0].clients.is_empty());
 	let ids: Vec<&str> = scopes[1..].iter().map(|s| s.id.as_str()).collect();
 	assert!(ids.is_sorted(), "{ids:?}");
-	assert!(ids.contains(&"invest") && ids.contains(&"sa"));
+	assert!(ids.contains(&"invest"));
+	assert!(ids.contains(&"sa"));
 
 	let invest = registry.get_scope(signed_in(GetScopeRequest { scope: "invest".into() })).await.expect("get").into_inner();
 	assert_eq!(invest.parent, "main");
@@ -725,7 +727,7 @@ async fn a_malformed_registry_row_is_left_out_not_fatal() {
 
 	let repo = Arc::new(PgScopes::new(db.pool.clone()));
 	let ids: Vec<String> = repo.scopes().await.expect("the registry reads").into_iter().map(|s| s.id).collect();
-	assert_eq!(ids, vec!["invest", "sa"], "the two bad rows are left out");
+	assert_eq!(ids, vec!["invest", "sa", "team"], "the two bad rows are left out");
 	assert!(repo.scope("nulls").await.unwrap().is_none());
 	assert!(repo.scope("invest").await.unwrap().is_some());
 	let allowlist = SignInAllowlist::live(repo, PUBLIC).await.expect("the allowlist builds over a bad row");

@@ -5,14 +5,17 @@
 //! compiles the other half unused — hence the blanket allowance.
 #![allow(dead_code)]
 
+use std::sync::Arc;
 pub mod factor;
+pub mod github;
 pub mod web;
 
-/// True under CI: `CI` is set, non-empty and not `"0"`/`"false"`. GitHub Actions and every
-/// other runner this repo could land on export `CI=true`.
-fn under_ci() -> bool {
-	std::env::var("CI").is_ok_and(|value| !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false"))
-}
+/// The account-less subscribe budget of every suite's web state, per client address. Tests
+/// driving the router without a socket all share the empty address's bucket.
+pub const SUBSCRIBES_PER_HOUR: u32 = 50;
+
+/// The origin every suite's web state is served from, as WebAuthn sees it.
+pub const WEBAUTHN_ORIGIN: &str = "https://evinvest.test";
 
 /// A database of its own on the server `DATABASE_URL` names, dropped with this value.
 ///
@@ -64,33 +67,6 @@ impl Db {
 		Some(Self { pool, url, server, name })
 	}
 }
-impl Drop for Db {
-	/// On a thread of its own: a runtime cannot be blocked on from inside the test's.
-	fn drop(&mut self) {
-		let (server, name) = (&self.server, &self.name);
-		let dropped = std::thread::scope(|scope| {
-			scope
-				.spawn(|| {
-					tokio::runtime::Builder::new_current_thread()
-						.enable_all()
-						.build()
-						.expect("a runtime for the drop")
-						.block_on(async {
-							let mut admin = <sqlx::PgConnection as sqlx::Connection>::connect(server).await.expect("connect to Postgres");
-							sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)")))
-								.execute(&mut admin)
-								.await
-								.expect("drop the test database");
-						})
-				})
-				.join()
-		});
-		// A second panic while unwinding aborts, hiding the failure that started it.
-		if dropped.is_err() && !std::thread::panicking() {
-			panic!("test database {name} was not dropped");
-		}
-	}
-}
 
 /// A Google sign-in as `UserDirectoryRepository::resolve` receives it, with a fresh
 /// subject and a fresh address: one verified mailbox opens one account, so two fixtures
@@ -112,10 +88,6 @@ pub fn google_as(subject: &str, email: &str, verified: bool) -> domain::auth::Pr
 	}
 }
 
-/// The account-less subscribe budget of every suite's web state, per client address. Tests
-/// driving the router without a socket all share the empty address's bucket.
-pub const SUBSCRIBES_PER_HOUR: u32 = 50;
-
 /// The sign-in half of a web state that answers no credential request: the Turnstile it
 /// names refuses every connection.
 pub fn inert_sign_in(pool: &sqlx::PgPool) -> concierge::web::SignInDeps {
@@ -126,26 +98,21 @@ pub fn sign_in_with_turnstile(pool: &sqlx::PgPool, turnstile: &str) -> concierge
 	concierge::web::SignInDeps {
 		providers: Vec::new(),
 		turnstile: concierge::web::Turnstile::new("test-secret".into(), turnstile.into()),
-		credentials: std::sync::Arc::new(concierge::infrastructure::credentials::PgCredentials::new(pool.clone())),
-		mail_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
-		allowlist: std::sync::Arc::new(
-			concierge::web::allowlist::SignInAllowlist::fixed(WEBAUTHN_ORIGIN, concierge::web::origins::ScopeOrigins::none()).expect("a test origin is a relying party"),
-		),
-		subscribe_limiter: std::sync::Arc::new(concierge::notification::RateLimiter::new(std::time::Duration::from_secs(3600), SUBSCRIBES_PER_HOUR)),
+		credentials: Arc::new(concierge::infrastructure::credentials::PgCredentials::new(pool.clone())),
+		mail_wake: Arc::new(tokio::sync::Notify::new()),
+		allowlist: Arc::new(concierge::web::allowlist::SignInAllowlist::fixed(WEBAUTHN_ORIGIN, concierge::web::origins::ScopeOrigins::none()).expect("a test origin is a relying party")),
+		subscribe_limiter: Arc::new(concierge::notification::RateLimiter::new(std::time::Duration::from_secs(3600), SUBSCRIBES_PER_HOUR)),
 		stepup: None,
 		second_factor: None,
+		connections: None,
 	}
 }
 
 /// A configured issuer with a throwaway Ed25519 key, reading accounts from `users` over
 /// the same provisioner channel the runner wires.
-pub async fn signing_auth(users: std::sync::Arc<dyn concierge::ports::UserDirectoryRepository>) -> evconcierge_auth::AuthService {
+pub async fn signing_auth(users: Arc<dyn concierge::ports::UserDirectoryRepository>) -> evconcierge_auth::AuthService {
 	let (provisioner, rx) = evconcierge_auth::provisioner_channel();
-	tokio::spawn(concierge::directory::run_provisioner(
-		rx,
-		users,
-		std::sync::Arc::new(concierge::authz::BreakGlass::new(Vec::new())),
-	));
+	tokio::spawn(concierge::directory::run_provisioner(rx, users, Arc::new(concierge::authz::BreakGlass::new(Vec::new()))));
 	issuer(provisioner).await
 }
 
@@ -190,5 +157,35 @@ pub async fn stub_turnstile() -> String {
 	format!("http://{addr}/siteverify")
 }
 
-/// The origin every suite's web state is served from, as WebAuthn sees it.
-pub const WEBAUTHN_ORIGIN: &str = "https://evinvest.test";
+/// True under CI: `CI` is set, non-empty and not `"0"`/`"false"`. GitHub Actions and every
+/// other runner this repo could land on export `CI=true`.
+fn under_ci() -> bool {
+	std::env::var("CI").is_ok_and(|value| !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false"))
+}
+impl Drop for Db {
+	/// On a thread of its own: a runtime cannot be blocked on from inside the test's.
+	fn drop(&mut self) {
+		let (server, name) = (&self.server, &self.name);
+		let dropped = std::thread::scope(|scope| {
+			scope
+				.spawn(|| {
+					tokio::runtime::Builder::new_current_thread()
+						.enable_all()
+						.build()
+						.expect("a runtime for the drop")
+						.block_on(async {
+							let mut admin = <sqlx::PgConnection as sqlx::Connection>::connect(server).await.expect("connect to Postgres");
+							sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)")))
+								.execute(&mut admin)
+								.await
+								.expect("drop the test database");
+						})
+				})
+				.join()
+		});
+		// A second panic while unwinding aborts, hiding the failure that started it.
+		if dropped.is_err() && !std::thread::panicking() {
+			panic!("test database {name} was not dropped");
+		}
+	}
+}
