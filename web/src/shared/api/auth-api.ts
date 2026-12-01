@@ -56,6 +56,9 @@ export const AUTH_ERRORS = [
   "invalid_intent",
   "fetch_site",
   "unavailable",
+  "provider_unavailable",
+  "last_method",
+  "not_connected",
   "internal",
 ] as const;
 

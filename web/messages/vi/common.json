@@ -163,6 +163,14 @@
     "en": "3–32 characters: letters, digits, '_', '.' or '-'.",
     "t": "3–32 ký tự: chữ cái, chữ số, '_', '.' hoặc '-'."
   },
+  "auth.err.lastMethod": {
+    "en": "GitHub is your only way to sign in. Add a password, a passkey or verify your email first.",
+    "t": "GitHub là cách đăng nhập duy nhất của bạn. Hãy thêm mật khẩu hoặc khóa truy cập, hoặc xác minh email trước."
+  },
+  "auth.err.notConnected": {
+    "en": "GitHub is not connected to this account.",
+    "t": "GitHub chưa được kết nối với tài khoản này."
+  },
   "auth.err.passkeyCancelled": {
     "en": "Passkey sign in was cancelled.",
     "t": "Đăng nhập bằng khóa truy cập đã bị hủy."
@@ -182,6 +190,10 @@
   "auth.err.passwordLocked": {
     "en": "Too many wrong passwords. Sign in with a code instead.",
     "t": "Sai mật khẩu quá nhiều lần. Hãy đăng nhập bằng mã."
+  },
+  "auth.err.providerUnavailable": {
+    "en": "GitHub is not available right now. Try again later.",
+    "t": "GitHub hiện không khả dụng. Hãy thử lại sau."
   },
   "auth.err.reauthStill": {
     "en": "We could not confirm it is you. Try again.",
@@ -222,6 +234,74 @@
   "auth.field.password": {
     "en": "Password",
     "t": "Mật khẩu"
+  },
+  "auth.github.active": {
+    "en": "Connected",
+    "t": "Đã kết nối"
+  },
+  "auth.github.broken": {
+    "en": "Broken: reconnect",
+    "t": "Bị hỏng: kết nối lại"
+  },
+  "auth.github.connect": {
+    "en": "Connect",
+    "t": "Kết nối"
+  },
+  "auth.github.err.failed": {
+    "en": "Connecting GitHub failed. Try again.",
+    "t": "Kết nối GitHub không thành công. Hãy thử lại."
+  },
+  "auth.github.err.identityTaken": {
+    "en": "That GitHub account belongs to another account here.",
+    "t": "Tài khoản GitHub này thuộc về một tài khoản khác ở đây."
+  },
+  "auth.github.err.providerTaken": {
+    "en": "This account already has a different GitHub account connected. Remove it first.",
+    "t": "Tài khoản này đã kết nối với một tài khoản GitHub khác. Hãy gỡ nó trước."
+  },
+  "auth.github.expired": {
+    "en": "access expired",
+    "t": "quyền truy cập đã hết hạn"
+  },
+  "auth.github.linked": {
+    "en": "Sign-in only",
+    "t": "Chỉ đăng nhập"
+  },
+  "auth.github.none": {
+    "en": "Let platform apps use your GitHub account",
+    "t": "Cho phép các ứng dụng của nền tảng dùng tài khoản GitHub của bạn"
+  },
+  "auth.github.reconnect": {
+    "en": "Reconnect",
+    "t": "Kết nối lại"
+  },
+  "auth.github.remove": {
+    "en": "Remove",
+    "t": "Gỡ"
+  },
+  "auth.github.removeConfirm": {
+    "en": "Remove GitHub",
+    "t": "Gỡ GitHub"
+  },
+  "auth.github.removeSub": {
+    "en": "Remove GitHub from this account? Apps using it lose access.",
+    "t": "Gỡ GitHub khỏi tài khoản này? Các ứng dụng đang dùng nó sẽ mất quyền truy cập."
+  },
+  "auth.github.repos": {
+    "en": "Choose repositories on GitHub",
+    "t": "Chọn kho lưu trữ trên GitHub"
+  },
+  "auth.github.revoked": {
+    "en": "access revoked",
+    "t": "quyền truy cập đã bị thu hồi"
+  },
+  "auth.github.settings": {
+    "en": "GitHub settings",
+    "t": "Cài đặt GitHub"
+  },
+  "auth.github.usedBy": {
+    "en": "Used by: {apps}",
+    "t": "Được dùng bởi: {apps}"
   },
   "auth.method.code": {
     "en": "Email code",
@@ -346,6 +426,10 @@
   "auth.reauth.sub": {
     "en": "You signed in a while ago. Confirm again to change your passkeys.",
     "t": "Bạn đã đăng nhập từ lâu. Hãy xác nhận lại để thay đổi khóa truy cập."
+  },
+  "auth.reauth.subConnection": {
+    "en": "You signed in a while ago. Confirm again to change your connections.",
+    "t": "Bạn đã đăng nhập từ lâu. Hãy xác nhận lại để thay đổi các kết nối."
   },
   "auth.reauth.title": {
     "en": "Confirm it is you",
