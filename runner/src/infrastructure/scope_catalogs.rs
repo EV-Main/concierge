@@ -10,6 +10,15 @@ use sqlx::{PgExecutor, PgPool};
 
 use crate::ports::{PublishOutcome, ScopeCatalogRepository};
 
+pub struct PgScopeCatalogs {
+	pool: PgPool,
+}
+impl PgScopeCatalogs {
+	pub fn new(pool: PgPool) -> Self {
+		Self { pool }
+	}
+}
+
 fn repo_err(err: sqlx::Error) -> DomainError {
 	DomainError::Repository(err.to_string())
 }
@@ -44,16 +53,6 @@ pub(crate) async fn current_kinds<'e>(executor: impl PgExecutor<'e>) -> Result<V
 		kinds.extend(parse(catalog)?.approval_kinds);
 	}
 	Ok(kinds)
-}
-
-pub struct PgScopeCatalogs {
-	pool: PgPool,
-}
-
-impl PgScopeCatalogs {
-	pub fn new(pool: PgPool) -> Self {
-		Self { pool }
-	}
 }
 
 #[async_trait]

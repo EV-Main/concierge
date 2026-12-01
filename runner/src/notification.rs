@@ -61,18 +61,6 @@ use crate::{
 	support::domain_to_status,
 };
 
-/// One of this plane's own topics. Server-owned so every client renders identical wording,
-/// and closed so an emitter cannot invent topics nobody can find or unsubscribe from.
-pub struct Topic {
-	pub key: &'static str,
-	pub label: &'static str,
-	pub description: &'static str,
-	/// False for a trace topic: written by this plane whatever anyone follows
-	/// (`NotificationRepository::record`), shown and filtered on in the platform inbox, but
-	/// neither offered to follow nor emitted on.
-	pub followable: bool,
-}
-
 pub const TOPICS: &[Topic] = &[
 	Topic {
 		key: "account:verification",
@@ -96,6 +84,35 @@ pub const TOPICS: &[Topic] = &[
 	},
 ];
 
+/// The gRPC metadata that asks for the summary inbox (value `all`). Metadata and not a
+/// request field: banking builds these request messages with struct literals, so a new
+/// field would break its build at the next pin bump (`docs/SCOPES-AND-APPROVALS.md` §1).
+pub const INBOX_VIEW_HEADER: &str = "x-ev-inbox-view";
+
+/// The refusal text of [`TopicChangeRefusal::Required`] on gRPC (`FAILED_PRECONDITION`).
+/// The prefix is the stable part a client matches on, as `reauth_required: …` is.
+pub const REQUIRED_TOPIC: &str = "required_topic: this topic is a notice its scope must give its members; it cannot be switched off";
+
+/// How long an address waits before another confirmation mail can be generated.
+pub const CONFIRM_THROTTLE_SECS: i64 = 24 * 60 * 60;
+
+/// The most ids one mark-read names: bounds the `ANY($ids)` a caller can hand Postgres.
+pub const MAX_MARK_IDS: usize = 500;
+const DEFAULT_PAGE: u32 = 20;
+const MAX_PAGE: u32 = 100;
+
+/// One of this plane's own topics. Server-owned so every client renders identical wording,
+/// and closed so an emitter cannot invent topics nobody can find or unsubscribe from.
+pub struct Topic {
+	pub key: &'static str,
+	pub label: &'static str,
+	pub description: &'static str,
+	/// False for a trace topic: written by this plane whatever anyone follows
+	/// (`NotificationRepository::record`), shown and filtered on in the platform inbox, but
+	/// neither offered to follow nor emitted on.
+	pub followable: bool,
+}
+
 pub fn topic(key: &str) -> Option<&'static Topic> {
 	TOPICS.iter().find(|t| t.key == key)
 }
@@ -117,11 +134,6 @@ pub async fn topic_followable(notifications: &dyn NotificationRepository, key: &
 		None => topic_known(notifications, key).await,
 	}
 }
-
-/// The gRPC metadata that asks for the summary inbox (value `all`). Metadata and not a
-/// request field: banking builds these request messages with struct literals, so a new
-/// field would break its build at the next pin bump (`docs/SCOPES-AND-APPROVALS.md` §1).
-pub const INBOX_VIEW_HEADER: &str = "x-ev-inbox-view";
 
 /// Which inbox a read or a write goes through (D21). The server decides it — from the
 /// `Origin` on the web surface, from the credential on gRPC — never from what a request
@@ -211,10 +223,6 @@ pub enum TopicChangeRefusal {
 	Required,
 }
 
-/// The refusal text of [`TopicChangeRefusal::Required`] on gRPC (`FAILED_PRECONDITION`).
-/// The prefix is the stable part a client matches on, as `reauth_required: …` is.
-pub const REQUIRED_TOPIC: &str = "required_topic: this topic is a notice its scope must give its members; it cannot be switched off";
-
 /// Whether a member may set `key` to (`subscribed`, `email_enabled`) in `view`: what that
 /// inbox offers to follow ([`topic_followable`] within it), and never a required topic
 /// switched off. Following a required topic is accepted: a settings screen that writes
@@ -254,68 +262,6 @@ pub async fn scope_topic(notifications: &dyn NotificationRepository, key: &str) 
 	Ok(notifications.scope_topics().await?.into_iter().find(|t| t.topic == key))
 }
 
-/// Where an emit lands once the caller has been settled: the key it is stored under and
-/// the scope whose ACTIVE members alone it reaches (`None`: every account — this plane's
-/// own topics and `bank:`, which the platform inbox shows to everyone).
-pub(crate) struct EmitTarget {
-	pub topic: String,
-	pub scope: Option<String>,
-	/// The catalog's word on who receives it beside its followers.
-	pub delivery: TopicDelivery,
-}
-
-/// The checks every emit makes on the message itself, whoever sends it. Checked here as
-/// well as by the CHECK constraints, so an over-long title is a clear invalid_argument
-/// rather than a constraint violation surfacing as the opaque `unavailable` that
-/// `DomainError::Repository` maps to.
-pub(crate) fn emit_fields(req: &EmitRequest) -> Result<Uuid, Status> {
-	let user_id = Uuid::parse_str(&req.user_id).map_err(|_| Status::invalid_argument("user_id must be a UUID"))?;
-	if req.title.is_empty() || req.title.chars().count() > 200 {
-		return Err(Status::invalid_argument("title must be 1-200 characters"));
-	}
-	if req.body.chars().count() > 2000 {
-		return Err(Status::invalid_argument("body must be at most 2000 characters"));
-	}
-	cabinet_path(&req.link)?;
-	if req.dedupe_key.is_empty() || req.dedupe_key.chars().count() > 128 {
-		return Err(Status::invalid_argument("dedupe_key must be 1-128 characters"));
-	}
-	if req.kind.is_empty() || req.kind.chars().count() > 64 {
-		return Err(Status::invalid_argument("kind must be 1-64 characters"));
-	}
-	Ok(user_id)
-}
-
-/// The write behind both emit RPCs. A scope's topic for someone who is not an active member
-/// of the scope writes nothing: its inbox is shown to members only, and the mail copy must
-/// not reach further than the inbox does.
-pub(crate) async fn emit_to(notifications: &dyn NotificationRepository, links: &NoticeLinkBases, target: &EmitTarget, req: &EmitRequest) -> Result<EmitResponse, Status> {
-	let user_id = emit_fields(req)?;
-	let link = links.stored_link(&req.link_scope, &req.link)?;
-	if let Some(scope) = &target.scope
-		&& !notifications.is_active_scope_member(scope, user_id).await.map_err(domain_to_status)?
-	{
-		return Ok(EmitResponse::default());
-	}
-	let occurred_at = if req.occurred_at > 0 { req.occurred_at } else { now_secs() };
-	let outcome = notifications
-		.emit(user_id, &target.topic, &req.kind, &req.title, &req.body, &link, &req.dedupe_key, occurred_at, target.delivery)
-		.await
-		.map_err(domain_to_status)?;
-	let mut channels = Vec::new();
-	if outcome.in_app {
-		channels.push(Channel::InApp as i32);
-	}
-	if outcome.email {
-		channels.push(Channel::Email as i32);
-	}
-	Ok(EmitResponse {
-		notification_id: outcome.notification_id.map(|id| id.to_string()).unwrap_or_default(),
-		delivered: !channels.is_empty(),
-		channels,
-	})
-}
-
 /// Fixed-window request counter keyed by caller-supplied identity (an IP).
 ///
 /// Deliberately per-process and in-memory: this is the cheap first line, not the layer
@@ -327,7 +273,6 @@ pub struct RateLimiter {
 	max: u32,
 	hits: Mutex<HashMap<String, (u64, u32)>>,
 }
-
 impl RateLimiter {
 	pub fn new(window: Duration, max: u32) -> Self {
 		Self {
@@ -441,7 +386,6 @@ pub async fn subscribe_accountless(
 pub struct AccountlessSubscribe {
 	queued: bool,
 }
-
 impl AccountlessSubscribe {
 	pub fn queued(&self) -> bool {
 		self.queued
@@ -464,26 +408,6 @@ pub async fn unsubscribe_by_token(notifications: &dyn NotificationRepository, to
 	Ok(Ok(notifications.unsubscribe(token, topic_filter).await?))
 }
 
-fn subscribe_status(refusal: SubscribeRefusal) -> Status {
-	match refusal {
-		SubscribeRefusal::UnknownTopic => Status::invalid_argument("unknown topic"),
-		SubscribeRefusal::InvalidEmail => Status::invalid_argument("email is not a valid address"),
-		SubscribeRefusal::TooMany => Status::resource_exhausted("too many subscription attempts"),
-	}
-}
-
-fn unsubscribe_status(refusal: UnsubscribeRefusal) -> Status {
-	match refusal {
-		UnsubscribeRefusal::MissingToken => Status::invalid_argument("token is required"),
-		UnsubscribeRefusal::UnknownTopic => Status::invalid_argument("unknown topic"),
-	}
-}
-
-/// How long an address waits before another confirmation mail can be generated.
-pub const CONFIRM_THROTTLE_SECS: i64 = 24 * 60 * 60;
-const DEFAULT_PAGE: u32 = 20;
-const MAX_PAGE: u32 = 100;
-
 /// The notification service. Cheaply cloneable (everything behind `Arc`s).
 #[derive(Clone)]
 pub struct Notifications {
@@ -492,7 +416,6 @@ pub struct Notifications {
 	limiter: Arc<RateLimiter>,
 	links: Arc<NoticeLinkBases>,
 }
-
 impl Notifications {
 	pub fn new(notifications: Arc<dyn NotificationRepository>, users: Arc<dyn UserDirectoryRepository>, limiter: Arc<RateLimiter>, links: Arc<NoticeLinkBases>) -> Self {
 		Self {
@@ -639,6 +562,83 @@ pub fn settings_json(settings: &NotificationSettings) -> serde_json::Value {
 	})
 }
 
+/// Where an emit lands once the caller has been settled: the key it is stored under and
+/// the scope whose ACTIVE members alone it reaches (`None`: every account — this plane's
+/// own topics and `bank:`, which the platform inbox shows to everyone).
+pub(crate) struct EmitTarget {
+	pub topic: String,
+	pub scope: Option<String>,
+	/// The catalog's word on who receives it beside its followers.
+	pub delivery: TopicDelivery,
+}
+
+/// The checks every emit makes on the message itself, whoever sends it. Checked here as
+/// well as by the CHECK constraints, so an over-long title is a clear invalid_argument
+/// rather than a constraint violation surfacing as the opaque `unavailable` that
+/// `DomainError::Repository` maps to.
+pub(crate) fn emit_fields(req: &EmitRequest) -> Result<Uuid, Status> {
+	let user_id = Uuid::parse_str(&req.user_id).map_err(|_| Status::invalid_argument("user_id must be a UUID"))?;
+	if req.title.is_empty() || req.title.chars().count() > 200 {
+		return Err(Status::invalid_argument("title must be 1-200 characters"));
+	}
+	if req.body.chars().count() > 2000 {
+		return Err(Status::invalid_argument("body must be at most 2000 characters"));
+	}
+	cabinet_path(&req.link)?;
+	if req.dedupe_key.is_empty() || req.dedupe_key.chars().count() > 128 {
+		return Err(Status::invalid_argument("dedupe_key must be 1-128 characters"));
+	}
+	if req.kind.is_empty() || req.kind.chars().count() > 64 {
+		return Err(Status::invalid_argument("kind must be 1-64 characters"));
+	}
+	Ok(user_id)
+}
+
+/// The write behind both emit RPCs. A scope's topic for someone who is not an active member
+/// of the scope writes nothing: its inbox is shown to members only, and the mail copy must
+/// not reach further than the inbox does.
+pub(crate) async fn emit_to(notifications: &dyn NotificationRepository, links: &NoticeLinkBases, target: &EmitTarget, req: &EmitRequest) -> Result<EmitResponse, Status> {
+	let user_id = emit_fields(req)?;
+	let link = links.stored_link(&req.link_scope, &req.link)?;
+	if let Some(scope) = &target.scope
+		&& !notifications.is_active_scope_member(scope, user_id).await.map_err(domain_to_status)?
+	{
+		return Ok(EmitResponse::default());
+	}
+	let occurred_at = if req.occurred_at > 0 { req.occurred_at } else { now_secs() };
+	let outcome = notifications
+		.emit(user_id, &target.topic, &req.kind, &req.title, &req.body, &link, &req.dedupe_key, occurred_at, target.delivery)
+		.await
+		.map_err(domain_to_status)?;
+	let mut channels = Vec::new();
+	if outcome.in_app {
+		channels.push(Channel::InApp as i32);
+	}
+	if outcome.email {
+		channels.push(Channel::Email as i32);
+	}
+	Ok(EmitResponse {
+		notification_id: outcome.notification_id.map(|id| id.to_string()).unwrap_or_default(),
+		delivered: !channels.is_empty(),
+		channels,
+	})
+}
+
+fn subscribe_status(refusal: SubscribeRefusal) -> Status {
+	match refusal {
+		SubscribeRefusal::UnknownTopic => Status::invalid_argument("unknown topic"),
+		SubscribeRefusal::InvalidEmail => Status::invalid_argument("email is not a valid address"),
+		SubscribeRefusal::TooMany => Status::resource_exhausted("too many subscription attempts"),
+	}
+}
+
+fn unsubscribe_status(refusal: UnsubscribeRefusal) -> Status {
+	match refusal {
+		UnsubscribeRefusal::MissingToken => Status::invalid_argument("token is required"),
+		UnsubscribeRefusal::UnknownTopic => Status::invalid_argument("unknown topic"),
+	}
+}
+
 /// One page of `sub`'s inbox within `view`. Shared by the user's RPC and a scope's
 /// ([`crate::scope_inbox`]), so the two can never page or filter differently.
 pub(crate) async fn inbox_page(
@@ -730,9 +730,6 @@ async fn readable(notifications: &dyn NotificationRepository, sub: &SubscriberRo
 		except: Vec::new(),
 	}))
 }
-
-/// The most ids one mark-read names: bounds the `ANY($ids)` a caller can hand Postgres.
-pub const MAX_MARK_IDS: usize = 500;
 
 /// Marks `ids` (or everything unread with `all`) within `view` only.
 pub(crate) async fn inbox_mark_read(notifications: &dyn NotificationRepository, subscriber_id: Uuid, view: &InboxView, ids: &[String], all: bool) -> Result<MarkReadResponse, Status> {
@@ -907,7 +904,8 @@ mod tests {
 		] {
 			assert_eq!(InboxView::Platform.shows(key), platform, "{key}");
 			assert_eq!(scope.shows(key), invest, "{key}");
-			assert!(InboxView::All.shows(key) && !InboxView::Outsider.shows(key), "{key}");
+			assert!(InboxView::All.shows(key), "{key}");
+			assert!(!InboxView::Outsider.shows(key), "{key}");
 		}
 		let account = InboxView::Scope { namespace: "account".into() };
 		assert!(!account.shows("account:verification"), "a built-in never lands in a scope sharing its prefix");

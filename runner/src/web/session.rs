@@ -31,6 +31,24 @@ const ACCESS_SKEW_SECS: i64 = 30;
 
 const FIELDS: [&str; 6] = ["access_token", "access_expires_at", "refresh_token", "refresh_expires_at", "csrf", "user"];
 const NEXT_REFRESH: &str = "next_refresh";
+/// How long a session's re-authentication count lives at least: longer than any trip.
+const REAUTH_COUNT_MIN_TTL_SECS: i64 = 3600;
+
+/// One `HMGET` reply over [`FIELDS`] and [`NEXT_REFRESH`], in that order. Redis answers a
+/// miss with a NIL per field rather than an error, so every element is optional and "all
+/// NIL" is the only legitimate absence — anything between that and all of [`FIELDS`]
+/// present is a torn hash.
+type SessionFields = (Option<String>, Option<i64>, Option<String>, Option<i64>, Option<String>, Option<Vec<u8>>, Option<String>);
+
+/// The issuance calls behind the locker. A seam (rather than [`AuthService`] itself) so
+/// the locker's tests can answer it without a directory.
+pub trait Issuer {
+	/// The user's CURRENT directory summary, as opposed to the copy the session stored at login.
+	fn principal(&self, user_id: &str) -> impl Future<Output = Result<UserSummary, AuthError>> + Send;
+	/// [`AuthService::refresh_to`].
+	fn refresh_to(&self, refresh_token: &str, next_secret: &str) -> impl Future<Output = Result<TokenResponse, Status>> + Send;
+}
+
 #[derive(Clone)]
 pub struct WebSession {
 	pub access_token: String,
@@ -43,15 +61,6 @@ pub struct WebSession {
 	next_refresh: Option<String>,
 }
 
-/// The issuance calls behind the locker. A seam (rather than [`AuthService`] itself) so
-/// the locker's tests can answer it without a directory.
-pub trait Issuer {
-	/// The user's CURRENT directory summary, as opposed to the copy the session stored at login.
-	fn principal(&self, user_id: &str) -> impl Future<Output = Result<UserSummary, AuthError>> + Send;
-	/// [`AuthService::refresh_to`].
-	fn refresh_to(&self, refresh_token: &str, next_secret: &str) -> impl Future<Output = Result<TokenResponse, Status>> + Send;
-}
-
 impl Issuer for AuthService {
 	async fn principal(&self, user_id: &str) -> Result<UserSummary, AuthError> {
 		AuthService::principal(self, user_id).await
@@ -60,16 +69,6 @@ impl Issuer for AuthService {
 	async fn refresh_to(&self, refresh_token: &str, next_secret: &str) -> Result<TokenResponse, Status> {
 		AuthService::refresh_to(self, refresh_token, next_secret).await
 	}
-}
-
-enum Rotation {
-	Stored {
-		user_is_live: bool,
-	},
-	/// Upstream ended the session; it is removed.
-	Ended,
-	/// No verdict came back; the next rotation replays this one.
-	Unsettled,
 }
 
 /// A fresh view of a live session, for the session route and the access cookie.
@@ -88,15 +87,11 @@ pub struct Trip {
 	pub began_at: u64,
 	pub now: u64,
 }
-
 impl Trip {
 	pub fn confirmed(self) -> bool {
 		self.now > self.began_at
 	}
 }
-
-/// How long a session's re-authentication count lives at least: longer than any trip.
-const REAUTH_COUNT_MIN_TTL_SECS: i64 = 3600;
 
 /// A session whose `auth_time` just moved: what the route sets in the browser.
 pub struct Reauthed {
@@ -118,7 +113,6 @@ pub struct WebSessions {
 	/// refresh token read as theft upstream and revoke the family.
 	locks: KeyedLocks<String>,
 }
-
 impl WebSessions {
 	/// Back the store with Redis when `REDIS_URL` is set; otherwise keep the
 	/// in-process map (matches `RefreshStore::from_env` one module over).
@@ -454,17 +448,20 @@ impl WebSessions {
 	}
 }
 
+enum Rotation {
+	Stored {
+		user_is_live: bool,
+	},
+	/// Upstream ended the session; it is removed.
+	Ended,
+	/// No verdict came back; the next rotation replays this one.
+	Unsettled,
+}
+
 enum Store {
 	InProcess(Mutex<HashMap<String, WebSession>>),
 	Redis(redis::aio::ConnectionManager),
 }
-
-/// One `HMGET` reply over [`FIELDS`] and [`NEXT_REFRESH`], in that order. Redis answers a
-/// miss with a NIL per field rather than an error, so every element is optional and "all
-/// NIL" is the only legitimate absence — anything between that and all of [`FIELDS`]
-/// present is a torn hash.
-type SessionFields = (Option<String>, Option<i64>, Option<String>, Option<i64>, Option<String>, Option<Vec<u8>>, Option<String>);
-
 impl Store {
 	fn key(id: &str) -> String {
 		format!("websess:{id}")

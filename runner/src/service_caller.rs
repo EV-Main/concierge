@@ -37,19 +37,6 @@ pub enum ServiceCaller {
 	Bridge,
 	Client(ClientCaller),
 }
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClientCaller {
-	pub client_id: String,
-	/// The `aud` of the access tokens it is issued for its users.
-	pub audience: String,
-	pub scope: String,
-	pub namespace: String,
-	/// Its scope is CLOSED: the history stays readable on every stream, nothing new is
-	/// accepted from it.
-	pub scope_closed: bool,
-}
-
 impl ServiceCaller {
 	pub fn namespace(&self) -> &str {
 		match self {
@@ -64,6 +51,18 @@ impl ServiceCaller {
 			Self::Client(client) => &client.client_id,
 		}
 	}
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClientCaller {
+	pub client_id: String,
+	/// The `aud` of the access tokens it is issued for its users.
+	pub audience: String,
+	pub scope: String,
+	pub namespace: String,
+	/// Its scope is CLOSED: the history stays readable on every stream, nothing new is
+	/// accepted from it.
+	pub scope_closed: bool,
 }
 
 #[derive(Clone)]

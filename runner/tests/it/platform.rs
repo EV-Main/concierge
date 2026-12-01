@@ -7,8 +7,6 @@
 //! the shared RBAC gate, and a claims-less request never reaches the repository.
 //! Past the gate, the write path validates its input before it reaches the adapter.
 
-use crate::common;
-
 use std::sync::Arc;
 
 use concierge::{
@@ -22,6 +20,8 @@ use evconcierge_auth::{Claims, TokenType};
 use evconcierge_contracts::concierge::v1::{GetPlatformConfigRequest, SetAnnouncementRequest, SetFeatureFlagRequest, SetMaintenanceModeRequest, platform_service_server::PlatformService};
 use tonic::{Code, Request};
 use uuid::Uuid;
+
+use crate::common;
 
 fn setup(db: &common::Db) -> (Arc<dyn UserDirectoryRepository>, Arc<dyn PlatformConfigRepository>) {
 	(Arc::new(PgUsers::new(db.pool.clone())), Arc::new(PgPlatform::new(db.pool.clone())))

@@ -10,6 +10,24 @@ use uuid::Uuid;
 
 use crate::ports::{CaseDecision, KycCase, KycCaseRepository, KycDecision, KycStatus, LiveCase, NewCase, StartGate};
 
+/// The `payload` key that marks a case THIS plane retired on the TTL.
+///
+/// `abandoned` is not our word alone — Didit sends it for an applicant who walked away
+/// mid-session — so the column cannot tell the two apart, and the difference decides
+/// whether a late verdict may still be applied. A vendor `abandoned` is an ordinary
+/// decided status the user can still come back from by the same session link; a retired
+/// one names an attempt superseded by a case the user is now in.
+///
+/// In `payload` and not a new status because the `kyc_cases_status` CHECK fixes that
+/// vocabulary (0010/0021): a tenth word would need a migration to record a fact that is
+/// ours, not the vendor's. Bound as a parameter at both ends rather than spelled twice,
+/// so the write and the read cannot drift apart.
+///
+/// Written only by [`KycCaseRepository::open_case`]'s retirement, and never erased:
+/// `record_decision` returns before the UPDATE that would overwrite `payload` whenever it
+/// finds the mark.
+const RETIRED_BY_TTL: &str = "retired_by_ttl";
+
 pub struct PgKycCases {
 	pool: PgPool,
 }
@@ -49,24 +67,6 @@ fn abandonable_statuses() -> Vec<&'static str> {
 fn held_statuses() -> Vec<&'static str> {
 	KycStatus::ALL.into_iter().filter(|s| !s.is_decided() && !s.is_abandonable()).map(KycStatus::as_str).collect()
 }
-
-/// The `payload` key that marks a case THIS plane retired on the TTL.
-///
-/// `abandoned` is not our word alone — Didit sends it for an applicant who walked away
-/// mid-session — so the column cannot tell the two apart, and the difference decides
-/// whether a late verdict may still be applied. A vendor `abandoned` is an ordinary
-/// decided status the user can still come back from by the same session link; a retired
-/// one names an attempt superseded by a case the user is now in.
-///
-/// In `payload` and not a new status because the `kyc_cases_status` CHECK fixes that
-/// vocabulary (0010/0021): a tenth word would need a migration to record a fact that is
-/// ours, not the vendor's. Bound as a parameter at both ends rather than spelled twice,
-/// so the write and the read cannot drift apart.
-///
-/// Written only by [`KycCaseRepository::open_case`]'s retirement, and never erased:
-/// `record_decision` returns before the UPDATE that would overwrite `payload` whenever it
-/// finds the mark.
-const RETIRED_BY_TTL: &str = "retired_by_ttl";
 
 #[async_trait]
 impl KycCaseRepository for PgKycCases {

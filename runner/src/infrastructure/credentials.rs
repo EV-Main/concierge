@@ -535,7 +535,8 @@ mod tests {
 	fn codes_are_six_digits_and_digests_are_bound_to_their_row() {
 		for _ in 0..1000 {
 			let code = six_digits();
-			assert!(code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()), "{code}");
+			assert!(code.len() == 6, "{code}");
+			assert!(code.bytes().all(|b| b.is_ascii_digit()), "{code}");
 		}
 		let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
 		assert_ne!(digest(a, "123456"), digest(b, "123456"));

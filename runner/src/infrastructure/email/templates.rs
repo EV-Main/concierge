@@ -25,6 +25,26 @@ const MUTED: &str = "#8f908e";
 const SERIF: &str = "'Playfair Display',Georgia,'Times New Roman',serif";
 const SANS: &str = "Inter,-apple-system,'Segoe UI',Arial,Helvetica,sans-serif";
 
+const FOOTER_CODE: &str = "You received this because this address was entered on evinvest.ltd. EV Investment never asks for this code by phone, chat or email.";
+
+const FOOTER_ACCOUNT: &str =
+	"You are receiving this because it concerns how your own account is protected. Security mail cannot be switched off — if it could, muting it would be the first thing an attacker did.";
+
+const FOOTER_SECURITY: &str =
+	"You are receiving this because you hold an owner seat. Security mail cannot be switched off — if it could, muting it would be the first thing an attacker did.";
+
+/// Says whose words follow. Carried by BOTH parts of the mail, so the HTML label and the
+/// text label cannot drift apart.
+const INITIATOR_NOTE_LABEL: &str = "Text entered by the requester (not written by EV Investment)";
+
+const NOTE_BY_VETOER: &str = "Reason given for the veto (not written by EV Investment)";
+
+const NOTE_BY_PROPOSER: &str = "Report from the proposing service (not written by EV Investment)";
+const NOTE_BY_PLATFORM: &str = "Why it no longer applies";
+const FOOTER_APPROVAL_ROSTER: &str = "You are receiving this because you hold a seat that decides this proposal. Approval mail cannot be switched off — if it could, muting it would be the first thing an attacker did. Voting happens only over a signed-in session: this mail carries no code, and nobody from EV Investment will ask you for one.";
+
+const FOOTER_APPROVAL_REQUESTER: &str = "You are receiving this because the proposal names you as the person who asked for it. Approval mail cannot be switched off.";
+
 pub struct RenderedEmail {
 	pub subject: String,
 	pub html: String,
@@ -249,17 +269,153 @@ pub fn security_notice(event: &str, label: Option<&str>, at: i64) -> Option<Rend
 	})
 }
 
-const FOOTER_CODE: &str = "You received this because this address was entered on evinvest.ltd. EV Investment never asks for this code by phone, chat or email.";
+/// One approval mail as it sits in the queue (`approval_request`, `approval_outcome`;
+/// `docs/SCOPES-AND-APPROVALS.md` §5.5).
+///
+/// TYPED, never markup: a proposer's catalog names the kind and labels its fields, and the
+/// proposal carries typed values, so everything a mail says is either this plane's own
+/// words or a value set apart as somebody else's. A `USER` value is already the account's
+/// address, resolved when the row was queued; a link is never stored — it is built at send
+/// time from `APPROVALS_URL` and the id, so no row can point anywhere else.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct ApprovalMail {
+	pub approval_id: String,
+	pub kind: String,
+	pub kind_label: String,
+	/// The namespace that opened it: whose words the field values are.
+	pub proposer: String,
+	pub scope: String,
+	pub level: domain::scope_catalog::ApprovalLevel,
+	/// The address of `requested_by`; empty when the proposal names nobody.
+	pub requested_by: String,
+	pub reason: String,
+	pub fields: Vec<ApprovalMailField>,
+	pub threshold: u32,
+	pub roster_size: u32,
+	pub expires_at: i64,
+	/// Outcome mails only: the state being told, as `ApprovalState::as_str` spells it.
+	#[serde(default)]
+	pub outcome: Option<String>,
+	/// Outcome mails only: words this plane did not write, and whose they are.
+	#[serde(default)]
+	pub note: Option<ApprovalNote>,
+}
 
-const FOOTER_ACCOUNT: &str =
-	"You are receiving this because it concerns how your own account is protected. Security mail cannot be switched off — if it could, muting it would be the first thing an attacker did.";
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct ApprovalMailField {
+	pub label: String,
+	pub value: ApprovalMailValue,
+}
 
-const FOOTER_SECURITY: &str =
-	"You are receiving this because you hold an owner seat. Security mail cannot be switched off — if it could, muting it would be the first thing an attacker did.";
+/// `domain::approvals::FieldValue` with a `USER` resolved to an address: the mail never
+/// shows an `auth_subject`, which means nothing to a person.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum ApprovalMailValue {
+	Text(String),
+	Amount { value: String, currency: String },
+	Bps(i64),
+	Flag(bool),
+	User(String),
+	Timestamp(i64),
+	Count(u64),
+}
 
-/// Says whose words follow. Carried by BOTH parts of the mail, so the HTML label and the
-/// text label cannot drift apart.
-const INITIATOR_NOTE_LABEL: &str = "Text entered by the requester (not written by EV Investment)";
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct ApprovalNote {
+	pub by: NoteAuthor,
+	pub text: String,
+}
+
+/// Whose words a note is. Closed, so the label above a note is always this plane's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteAuthor {
+	/// The roster member or owner who vetoed it.
+	Vetoer,
+	/// The proposing service, reporting how execution went.
+	Proposer,
+	/// This plane, saying why a decision no longer applies (a lapse, a change of owners).
+	Platform,
+}
+
+/// The mail to each roster member when a proposal opens. No code and no vote by link:
+/// the button opens the approvals page, where the vote is cast over a session.
+pub fn approval_request(mail: &ApprovalMail, approvals_url: &str) -> RenderedEmail {
+	let kind_label = one_line(&mail.kind_label);
+	let link = approval_link(approvals_url, &mail.approval_id);
+	let title = "A proposal needs your decision";
+	let lead = format!(
+		"A proposal of the kind \u{201c}{kind_label}\u{201d} is waiting for your vote. It passes once {} of {} deciders approve it.",
+		mail.threshold, mail.roster_size
+	);
+	let (body, text_body) = approval_body(mail, &lead, true);
+
+	let mut inner = String::new();
+	inner.push_str(&eyebrow("Approvals"));
+	inner.push_str(&heading(title));
+	inner.push_str(&body);
+	inner.push_str(&button("Review and decide", &link));
+	inner.push_str(&paragraph("Opening the link decides nothing. Check every value above against what you expect before you vote."));
+
+	RenderedEmail {
+		// The requester's reason never reaches the subject line: it is their words.
+		subject: format!("Decision needed: {kind_label} in {}", one_line(&mail.scope)),
+		html: shell(title, &card(&inner), FOOTER_APPROVAL_ROSTER, "", "Approvals"),
+		text: format!(
+			"{title}\n\n{text_body}\nReview and decide: {link}\n\nOpening the link decides nothing. Check every value above against what you expect before you vote.\n\n—\n{FOOTER_APPROVAL_ROSTER}\n"
+		),
+	}
+}
+
+/// The mail to `requested_by` when the proposal is approved or ends. `None` when the row
+/// names no outcome this plane can phrase — the caller parks it rather than guess.
+pub fn approval_outcome(mail: &ApprovalMail, approvals_url: &str) -> Option<RenderedEmail> {
+	let state = domain::approvals::ApprovalState::parse(mail.outcome.as_deref()?).ok()?;
+	let (word, sentence) = approval_outcome_words(state)?;
+	let kind_label = one_line(&mail.kind_label);
+	let link = approval_link(approvals_url, &mail.approval_id);
+	// "was expired" reads as if somebody expired it; a lapse just happens.
+	let verb = if state == domain::approvals::ApprovalState::Expired { "has" } else { "was" };
+	let title = format!("Your proposal {verb} {word}");
+	let lead = format!("The proposal of the kind \u{201c}{kind_label}\u{201d} you asked for {verb} {word}. {sentence}");
+	// A veto only lands on a proposal that already passed, so it too is past its deadline.
+	let show_expiry = !matches!(
+		state,
+		domain::approvals::ApprovalState::Passed | domain::approvals::ApprovalState::Executed | domain::approvals::ApprovalState::ExecutionFailed | domain::approvals::ApprovalState::Vetoed
+	);
+	let (body, text_body) = approval_body(mail, &lead, show_expiry);
+	let note = mail.note.as_ref().map(|note| {
+		let label = match note.by {
+			NoteAuthor::Vetoer => NOTE_BY_VETOER,
+			NoteAuthor::Proposer => NOTE_BY_PROPOSER,
+			NoteAuthor::Platform => NOTE_BY_PLATFORM,
+		};
+		(note.by, label, one_line(&note.text))
+	});
+
+	let mut inner = String::new();
+	inner.push_str(&eyebrow("Approvals"));
+	inner.push_str(&heading(&title));
+	inner.push_str(&body);
+	match note.as_ref().filter(|(_, _, text)| !text.is_empty()) {
+		// Our own words go in our own voice; only somebody else's are set apart as theirs.
+		Some((NoteAuthor::Platform, label, text)) => inner.push_str(&detail_box(&[(label, text.clone())])),
+		Some((NoteAuthor::Vetoer | NoteAuthor::Proposer, label, text)) => inner.push_str(&attributed(label, text)),
+		None => {}
+	}
+	inner.push_str(&button("Open the proposal", &link));
+	let note_text = match note.as_ref().filter(|(_, _, text)| !text.is_empty()) {
+		Some((_, label, text)) => format!("\n{label}\n  {text}\n"),
+		None => String::new(),
+	};
+
+	Some(RenderedEmail {
+		subject: format!("{kind_label} in {}: {word}", one_line(&mail.scope)),
+		html: shell(&title, &card(&inner), FOOTER_APPROVAL_REQUESTER, "", "Approvals"),
+		text: format!("{title}\n\n{text_body}{note_text}\nOpen the proposal: {link}\n\n—\n{FOOTER_APPROVAL_REQUESTER}\n"),
+	})
+}
 
 /// Collapse anything that could break a line into a space.
 ///
@@ -407,76 +563,6 @@ fn shell(preheader: &str, body: &str, footer_context: &str, unsubscribe_url: &st
 	)
 }
 
-/// One approval mail as it sits in the queue (`approval_request`, `approval_outcome`;
-/// `docs/SCOPES-AND-APPROVALS.md` §5.5).
-///
-/// TYPED, never markup: a proposer's catalog names the kind and labels its fields, and the
-/// proposal carries typed values, so everything a mail says is either this plane's own
-/// words or a value set apart as somebody else's. A `USER` value is already the account's
-/// address, resolved when the row was queued; a link is never stored — it is built at send
-/// time from `APPROVALS_URL` and the id, so no row can point anywhere else.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-pub struct ApprovalMail {
-	pub approval_id: String,
-	pub kind: String,
-	pub kind_label: String,
-	/// The namespace that opened it: whose words the field values are.
-	pub proposer: String,
-	pub scope: String,
-	pub level: domain::scope_catalog::ApprovalLevel,
-	/// The address of `requested_by`; empty when the proposal names nobody.
-	pub requested_by: String,
-	pub reason: String,
-	pub fields: Vec<ApprovalMailField>,
-	pub threshold: u32,
-	pub roster_size: u32,
-	pub expires_at: i64,
-	/// Outcome mails only: the state being told, as `ApprovalState::as_str` spells it.
-	#[serde(default)]
-	pub outcome: Option<String>,
-	/// Outcome mails only: words this plane did not write, and whose they are.
-	#[serde(default)]
-	pub note: Option<ApprovalNote>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-pub struct ApprovalMailField {
-	pub label: String,
-	pub value: ApprovalMailValue,
-}
-
-/// `domain::approvals::FieldValue` with a `USER` resolved to an address: the mail never
-/// shows an `auth_subject`, which means nothing to a person.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
-pub enum ApprovalMailValue {
-	Text(String),
-	Amount { value: String, currency: String },
-	Bps(i64),
-	Flag(bool),
-	User(String),
-	Timestamp(i64),
-	Count(u64),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-pub struct ApprovalNote {
-	pub by: NoteAuthor,
-	pub text: String,
-}
-
-/// Whose words a note is. Closed, so the label above a note is always this plane's.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NoteAuthor {
-	/// The roster member or owner who vetoed it.
-	Vetoer,
-	/// The proposing service, reporting how execution went.
-	Proposer,
-	/// This plane, saying why a decision no longer applies (a lapse, a change of owners).
-	Platform,
-}
-
 /// A canonical decimal grouped by thousands — `12500.5` → `12,500.5`. Grouping only: the
 /// digits are the ones the proposer stored, so nothing is rounded on the way to a person
 /// deciding about it.
@@ -557,10 +643,6 @@ fn approval_outcome_words(state: domain::approvals::ApprovalState) -> Option<(&'
 	})
 }
 
-const NOTE_BY_VETOER: &str = "Reason given for the veto (not written by EV Investment)";
-const NOTE_BY_PROPOSER: &str = "Report from the proposing service (not written by EV Investment)";
-const NOTE_BY_PLATFORM: &str = "Why it no longer applies";
-
 /// Words somebody else wrote, under a label of ours that says whose they are.
 fn attributed(label: &str, text: &str) -> String {
 	format!(
@@ -569,10 +651,6 @@ fn attributed(label: &str, text: &str) -> String {
 		esc(text)
 	)
 }
-
-const FOOTER_APPROVAL_ROSTER: &str = "You are receiving this because you hold a seat that decides this proposal. Approval mail cannot be switched off — if it could, muting it would be the first thing an attacker did. Voting happens only over a signed-in session: this mail carries no code, and nobody from EV Investment will ask you for one.";
-
-const FOOTER_APPROVAL_REQUESTER: &str = "You are receiving this because the proposal names you as the person who asked for it. Approval mail cannot be switched off.";
 
 /// The rows both approval mails show: what is being decided, in the proposer's words.
 fn approval_rows(mail: &ApprovalMail) -> Vec<(String, String)> {
@@ -645,84 +723,6 @@ fn approval_body(mail: &ApprovalMail, lead: &str, show_expiry: bool) -> (String,
 
 fn approval_link(approvals_url: &str, id: &str) -> String {
 	format!("{}/{}", approvals_url.trim_end_matches('/'), one_line(id))
-}
-
-/// The mail to each roster member when a proposal opens. No code and no vote by link:
-/// the button opens the approvals page, where the vote is cast over a session.
-pub fn approval_request(mail: &ApprovalMail, approvals_url: &str) -> RenderedEmail {
-	let kind_label = one_line(&mail.kind_label);
-	let link = approval_link(approvals_url, &mail.approval_id);
-	let title = "A proposal needs your decision";
-	let lead = format!(
-		"A proposal of the kind \u{201c}{kind_label}\u{201d} is waiting for your vote. It passes once {} of {} deciders approve it.",
-		mail.threshold, mail.roster_size
-	);
-	let (body, text_body) = approval_body(mail, &lead, true);
-
-	let mut inner = String::new();
-	inner.push_str(&eyebrow("Approvals"));
-	inner.push_str(&heading(title));
-	inner.push_str(&body);
-	inner.push_str(&button("Review and decide", &link));
-	inner.push_str(&paragraph("Opening the link decides nothing. Check every value above against what you expect before you vote."));
-
-	RenderedEmail {
-		// The requester's reason never reaches the subject line: it is their words.
-		subject: format!("Decision needed: {kind_label} in {}", one_line(&mail.scope)),
-		html: shell(title, &card(&inner), FOOTER_APPROVAL_ROSTER, "", "Approvals"),
-		text: format!(
-			"{title}\n\n{text_body}\nReview and decide: {link}\n\nOpening the link decides nothing. Check every value above against what you expect before you vote.\n\n—\n{FOOTER_APPROVAL_ROSTER}\n"
-		),
-	}
-}
-
-/// The mail to `requested_by` when the proposal is approved or ends. `None` when the row
-/// names no outcome this plane can phrase — the caller parks it rather than guess.
-pub fn approval_outcome(mail: &ApprovalMail, approvals_url: &str) -> Option<RenderedEmail> {
-	let state = domain::approvals::ApprovalState::parse(mail.outcome.as_deref()?).ok()?;
-	let (word, sentence) = approval_outcome_words(state)?;
-	let kind_label = one_line(&mail.kind_label);
-	let link = approval_link(approvals_url, &mail.approval_id);
-	// "was expired" reads as if somebody expired it; a lapse just happens.
-	let verb = if state == domain::approvals::ApprovalState::Expired { "has" } else { "was" };
-	let title = format!("Your proposal {verb} {word}");
-	let lead = format!("The proposal of the kind \u{201c}{kind_label}\u{201d} you asked for {verb} {word}. {sentence}");
-	// A veto only lands on a proposal that already passed, so it too is past its deadline.
-	let show_expiry = !matches!(
-		state,
-		domain::approvals::ApprovalState::Passed | domain::approvals::ApprovalState::Executed | domain::approvals::ApprovalState::ExecutionFailed | domain::approvals::ApprovalState::Vetoed
-	);
-	let (body, text_body) = approval_body(mail, &lead, show_expiry);
-	let note = mail.note.as_ref().map(|note| {
-		let label = match note.by {
-			NoteAuthor::Vetoer => NOTE_BY_VETOER,
-			NoteAuthor::Proposer => NOTE_BY_PROPOSER,
-			NoteAuthor::Platform => NOTE_BY_PLATFORM,
-		};
-		(note.by, label, one_line(&note.text))
-	});
-
-	let mut inner = String::new();
-	inner.push_str(&eyebrow("Approvals"));
-	inner.push_str(&heading(&title));
-	inner.push_str(&body);
-	match note.as_ref().filter(|(_, _, text)| !text.is_empty()) {
-		// Our own words go in our own voice; only somebody else's are set apart as theirs.
-		Some((NoteAuthor::Platform, label, text)) => inner.push_str(&detail_box(&[(label, text.clone())])),
-		Some((NoteAuthor::Vetoer | NoteAuthor::Proposer, label, text)) => inner.push_str(&attributed(label, text)),
-		None => {}
-	}
-	inner.push_str(&button("Open the proposal", &link));
-	let note_text = match note.as_ref().filter(|(_, _, text)| !text.is_empty()) {
-		Some((_, label, text)) => format!("\n{label}\n  {text}\n"),
-		None => String::new(),
-	};
-
-	Some(RenderedEmail {
-		subject: format!("{kind_label} in {}: {word}", one_line(&mail.scope)),
-		html: shell(&title, &card(&inner), FOOTER_APPROVAL_REQUESTER, "", "Approvals"),
-		text: format!("{title}\n\n{text_body}{note_text}\nOpen the proposal: {link}\n\n—\n{FOOTER_APPROVAL_REQUESTER}\n"),
-	})
 }
 
 /// Unix seconds → "27 July 2026". Hand-rolled rather than pulling in `time`'s
@@ -799,7 +799,11 @@ mod tests {
 		assert!(mail.html.contains("&lt;this&gt;"), "body copy is HTML-escaped — emitters pass through arbitrary text");
 		assert!(!mail.text.is_empty(), "a text/plain alternative is always present; html-only mail scores as spam");
 		assert!(
-			mail.html.contains("https://evinvest.ltd/cabinet/funds/quy-nhon") && mail.text.contains("Open your cabinet: https://evinvest.ltd/cabinet/funds/quy-nhon\n"),
+			mail.html.contains("https://evinvest.ltd/cabinet/funds/quy-nhon"),
+			"the target is rendered as given, in both parts"
+		);
+		assert!(
+			mail.text.contains("Open your cabinet: https://evinvest.ltd/cabinet/funds/quy-nhon\n"),
 			"the target is rendered as given, in both parts"
 		);
 		assert!(
@@ -825,7 +829,8 @@ mod tests {
 			"{}",
 			mail.text
 		);
-		assert!(!mail.text.contains("Unsubscribe") && !mail.html.contains("Unsubscribe"), "no unsubscribe line in either part");
+		assert!(!mail.text.contains("Unsubscribe"), "no unsubscribe line in either part");
+		assert!(!mail.html.contains("Unsubscribe"), "no unsubscribe line in either part");
 		assert!(!mail.text.contains("you follow"), "the member did not choose it");
 	}
 
@@ -833,10 +838,8 @@ mod tests {
 	fn confirmation_mail_carries_no_fund_content() {
 		let mail = confirm_subscription("Quy Nhon Fund", "https://evinvest.ltd/c/tok", "https://evinvest.ltd/u/tok");
 		assert!(mail.html.contains("https://evinvest.ltd/c/tok"), "the confirm link must be present or the opt-in cannot complete");
-		assert!(
-			!mail.html.contains("NAV") && !mail.html.contains("distribution"),
-			"nothing substantive may reach an address before it has confirmed"
-		);
+		assert!(!mail.html.contains("NAV"), "nothing substantive may reach an address before it has confirmed");
+		assert!(!mail.html.contains("distribution"), "nothing substantive may reach an address before it has confirmed");
 	}
 
 	/// The text part escapes nothing, so a line break in any field — an ASCII one or a
@@ -916,7 +919,8 @@ mod tests {
 		for expected in [
 			"1,234,567.5 USDT", "-2.5%", "bob@example.com", "ada@example.com", "2 of 3", "27 July 2026", "Platform owners", "invest",
 		] {
-			assert!(mail.html.contains(expected) && mail.text.contains(expected), "both parts must show {expected}");
+			assert!(mail.html.contains(expected), "both parts must show {expected}");
+			assert!(mail.text.contains(expected), "both parts must show {expected}");
 		}
 		assert!(
 			mail.html.contains("https://evinvest.ltd/admin/approvals/0b6f3c2e-1111-4222-8333-444455556666"),
@@ -945,7 +949,8 @@ mod tests {
 		mail.kind_label = "Payout\nApproved by EV".into();
 		mail.fields[4].value = ApprovalMailValue::Text("ops\u{202E}lanigiro".into());
 		let rendered = approval_request(&mail, "https://evinvest.ltd/admin/approvals");
-		assert!(!rendered.subject.contains('\n') && rendered.subject.contains("Payout Approved by EV"));
+		assert!(!rendered.subject.contains('\n'));
+		assert!(rendered.subject.contains("Payout Approved by EV"));
 		assert!(!rendered.text.contains('\u{202E}'), "a bidi override is folded");
 	}
 
@@ -966,7 +971,8 @@ mod tests {
 
 		mail.outcome = Some("expired".into());
 		let expired = approval_outcome(&mail, url).expect("renderable");
-		assert!(expired.text.contains("Your proposal has expired") && !expired.text.contains("was expired"));
+		assert!(expired.text.contains("Your proposal has expired"));
+		assert!(!expired.text.contains("was expired"));
 		assert!(expired.html.contains("Your proposal has expired"));
 		assert!(expired.text.contains("Expires: 27 July 2026"), "the lapsed deadline is still meaningful");
 
@@ -997,7 +1003,8 @@ mod tests {
 		});
 		let vetoed = approval_outcome(&mail, "https://evinvest.ltd/admin/approvals").expect("renderable");
 		assert!(vetoed.subject.ends_with("vetoed"));
-		assert!(vetoed.html.contains(NOTE_BY_VETOER) && vetoed.html.contains("wrong &lt;address&gt;"));
+		assert!(vetoed.html.contains(NOTE_BY_VETOER));
+		assert!(vetoed.html.contains("wrong &lt;address&gt;"));
 
 		mail.outcome = Some("void".into());
 		mail.note = Some(ApprovalNote {
@@ -1005,7 +1012,8 @@ mod tests {
 			text: "the platform owners changed while it was live".into(),
 		});
 		let void = approval_outcome(&mail, "https://evinvest.ltd/admin/approvals").expect("renderable");
-		assert!(void.html.contains(NOTE_BY_PLATFORM) && void.html.contains("the platform owners changed while it was live"));
+		assert!(void.html.contains(NOTE_BY_PLATFORM));
+		assert!(void.html.contains("the platform owners changed while it was live"));
 		assert_eq!(
 			void.html.matches("not written by EV Investment").count(),
 			vetoed.html.matches("not written by EV Investment").count() - 1,

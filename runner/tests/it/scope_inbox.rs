@@ -6,9 +6,11 @@
 //! access token for the calling client, minted here through the real code exchange and
 //! verified by the real relying-party verifier against this suite's JWKS server.
 
-use std::{net::TcpListener, sync::Arc, time::Duration};
-
-use crate::common;
+use std::{
+	net::TcpListener,
+	sync::{Arc, Mutex},
+	time::Duration,
+};
 
 use concierge::{
 	dispatch::{DispatcherConfig, drain_once},
@@ -48,12 +50,16 @@ use tonic::{
 };
 use uuid::Uuid;
 
+use crate::common;
+
 const BRIDGE_TOKEN: &str = "test-bridge-token";
 // The same throwaway Ed25519 keypair `relying_party.rs` and the auth crate's tests sign with.
 const TEST_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIKolOSMXwE+tafZkX+jkKYJbmJ066f4E12wAwTIkKps6\n-----END PRIVATE KEY-----\n";
 const TEST_JWK_X: &str = "Z6BCmq9-_wo9d7co5CDW84Wn0sAC3BA0XWK2AOstpV4";
 const ISSUER: &str = "https://auth.concierge.test";
 const CABINET: &str = "https://evinvest.ltd/cabinet";
+
+const REASON: &str = "Holders are told before new fee terms bind";
 
 struct Fx {
 	db: common::Db,
@@ -65,78 +71,6 @@ struct Fx {
 	/// Where this suite's `AuthService` serves the JWKS the verifier reads.
 	jwks: String,
 }
-
-struct Scope {
-	id: String,
-	client: String,
-	secret: String,
-	topic: String,
-	redirect: String,
-}
-
-fn auth_config() -> AuthConfig {
-	AuthConfig {
-		issuer: ISSUER.into(),
-		client_audience: "concierge".into(),
-		service_audience: "concierge-services".into(),
-		access_ttl_secs: 3600,
-		refresh_ttl_secs: 3600,
-		max_session_secs: 7_776_000,
-		idle_timeout_secs: 0,
-		service_ttl_secs: 300,
-		signing: Some(SigningConfig {
-			signing_key_pem: TEST_PEM.into(),
-			kid: "test-kid".into(),
-			jwks_json: format!(r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","x":"{TEST_JWK_X}","kid":"test-kid","alg":"EdDSA","use":"sig"}}]}}"#),
-		}),
-		google: None,
-		github: None,
-	}
-}
-
-async fn setup() -> Option<Fx> {
-	let db = common::Db::migrated().await?;
-	let pool = db.pool.clone();
-	let callers = ServiceCallers::new(Some(BRIDGE_TOKEN.into()), Arc::new(PgRelyingParties::new(pool.clone())));
-	let notifications = Arc::new(PgNotifications::new(pool.clone()));
-	let users = Arc::new(PgUsers::new(pool.clone()));
-	let rp = Arc::new(RelyingParties::new(
-		Arc::new(PgRelyingParties::new(pool.clone())),
-		users.clone(),
-		Arc::new(PgGrants::new(pool.clone())),
-		Default::default(),
-	));
-	let (provisioner, _rx) = provisioner_channel();
-	let auth = AuthService::try_new(auth_config(), provisioner).await.expect("auth service").with_client_grants(rp.clone());
-
-	let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-	let jwks = format!("http://{addr}");
-	let serving = auth.clone();
-	// Detached on purpose: it serves the JWKS for the life of the test's runtime and is
-	// dropped with it.
-	drop(tokio::spawn(async move { Server::builder().add_service(AuthServiceServer::new(serving)).serve(addr).await }));
-	for attempt in 0.. {
-		if Channel::from_shared(jwks.clone()).unwrap().connect().await.is_ok() {
-			break;
-		}
-		assert!(attempt < 50, "the JWKS server never became reachable");
-		tokio::time::sleep(Duration::from_millis(20)).await;
-	}
-	Some(Fx {
-		db,
-		callers,
-		notifications,
-		users,
-		rp,
-		auth,
-		jwks,
-	})
-}
-
-fn now() -> i64 {
-	std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
-}
-
 impl Fx {
 	/// The service as `main` mounts it, verifying the user tokens of `clients`.
 	fn inbox(&self, clients: &[&Scope]) -> ScopeInbox {
@@ -299,9 +233,106 @@ impl Fx {
 			.await
 			.unwrap()
 	}
+
+	async fn follow(&self, user: Uuid, email: &str, topic: &str) {
+		let sub = self.notifications.subscriber_for_user(user, email, true).await.unwrap();
+		self.notifications.set_topic_subscription(sub.id, topic, true, true).await.unwrap();
+	}
+
+	async fn rows_on(&self, user: Uuid, topic: &str) -> i64 {
+		sqlx::query_scalar("SELECT count(*) FROM notifications n JOIN notification_subscribers s ON s.id = n.subscriber_id WHERE s.user_id = $1 AND n.topic = $2")
+			.bind(user)
+			.bind(topic)
+			.fetch_one(&self.db.pool)
+			.await
+			.unwrap()
+	}
+
+	/// `topics` added to the bank's catalog in force, keeping what it already publishes.
+	async fn publish_bank(&self, topics: &[NotificationTopic]) {
+		let catalogs = PgScopeCatalogs::new(self.db.pool.clone());
+		let mut catalog = catalogs.current("bank").await.unwrap().unwrap_or(ScopeCatalog {
+			version: 0,
+			approval_kinds: Vec::new(),
+			notification_topics: Vec::new(),
+		});
+		catalog.notification_topics.retain(|t| topics.iter().all(|mine| mine.topic != t.topic));
+		catalog.notification_topics.extend(topics.iter().cloned());
+		catalog.version = catalog.version.max(now() as u64) + 1;
+		catalogs.publish("bank", "bridge", &catalog, now()).await.unwrap();
+	}
 }
 
-const REASON: &str = "Holders are told before new fee terms bind";
+struct Scope {
+	id: String,
+	client: String,
+	secret: String,
+	topic: String,
+	redirect: String,
+}
+
+fn auth_config() -> AuthConfig {
+	AuthConfig {
+		issuer: ISSUER.into(),
+		client_audience: "concierge".into(),
+		service_audience: "concierge-services".into(),
+		access_ttl_secs: 3600,
+		refresh_ttl_secs: 3600,
+		max_session_secs: 7_776_000,
+		idle_timeout_secs: 0,
+		service_ttl_secs: 300,
+		signing: Some(SigningConfig {
+			signing_key_pem: TEST_PEM.into(),
+			kid: "test-kid".into(),
+			jwks_json: format!(r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","x":"{TEST_JWK_X}","kid":"test-kid","alg":"EdDSA","use":"sig"}}]}}"#),
+		}),
+		google: None,
+		github: None,
+	}
+}
+
+async fn setup() -> Option<Fx> {
+	let db = common::Db::migrated().await?;
+	let pool = db.pool.clone();
+	let callers = ServiceCallers::new(Some(BRIDGE_TOKEN.into()), Arc::new(PgRelyingParties::new(pool.clone())));
+	let notifications = Arc::new(PgNotifications::new(pool.clone()));
+	let users = Arc::new(PgUsers::new(pool.clone()));
+	let rp = Arc::new(RelyingParties::new(
+		Arc::new(PgRelyingParties::new(pool.clone())),
+		users.clone(),
+		Arc::new(PgGrants::new(pool.clone())),
+		Default::default(),
+	));
+	let (provisioner, _rx) = provisioner_channel();
+	let auth = AuthService::try_new(auth_config(), provisioner).await.expect("auth service").with_client_grants(rp.clone());
+
+	let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+	let jwks = format!("http://{addr}");
+	let serving = auth.clone();
+	// Detached on purpose: it serves the JWKS for the life of the test's runtime and is
+	// dropped with it.
+	drop(tokio::spawn(async move { Server::builder().add_service(AuthServiceServer::new(serving)).serve(addr).await }));
+	for attempt in 0.. {
+		if Channel::from_shared(jwks.clone()).unwrap().connect().await.is_ok() {
+			break;
+		}
+		assert!(attempt < 50, "the JWKS server never became reachable");
+		tokio::time::sleep(Duration::from_millis(20)).await;
+	}
+	Some(Fx {
+		db,
+		callers,
+		notifications,
+		users,
+		rp,
+		auth,
+		jwks,
+	})
+}
+
+fn now() -> i64 {
+	std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+}
 
 /// The one topic every test scope publishes.
 fn news(topic: &str, default_subscribed: bool, required: bool) -> NotificationTopic {
@@ -439,7 +470,8 @@ async fn a_non_member_reads_nothing() {
 
 	for id in [user, disabled, Uuid::new_v4()] {
 		let page = inbox.list_scope_notifications(as_client(list(id), &scope)).await.unwrap().into_inner();
-		assert!(page.notifications.is_empty() && page.unread_count == 0, "{id}");
+		assert!(page.notifications.is_empty(), "{id}");
+		assert!(page.unread_count == 0, "{id}");
 		let unread = inbox
 			.get_scope_unread_count(as_client(GetScopeUnreadCountRequest { user_id: id.to_string() }, &scope))
 			.await
@@ -627,36 +659,6 @@ fn as_bridge<T>(body: T) -> Request<T> {
 	request
 }
 
-impl Fx {
-	async fn follow(&self, user: Uuid, email: &str, topic: &str) {
-		let sub = self.notifications.subscriber_for_user(user, email, true).await.unwrap();
-		self.notifications.set_topic_subscription(sub.id, topic, true, true).await.unwrap();
-	}
-
-	async fn rows_on(&self, user: Uuid, topic: &str) -> i64 {
-		sqlx::query_scalar("SELECT count(*) FROM notifications n JOIN notification_subscribers s ON s.id = n.subscriber_id WHERE s.user_id = $1 AND n.topic = $2")
-			.bind(user)
-			.bind(topic)
-			.fetch_one(&self.db.pool)
-			.await
-			.unwrap()
-	}
-
-	/// `topics` added to the bank's catalog in force, keeping what it already publishes.
-	async fn publish_bank(&self, topics: &[NotificationTopic]) {
-		let catalogs = PgScopeCatalogs::new(self.db.pool.clone());
-		let mut catalog = catalogs.current("bank").await.unwrap().unwrap_or(ScopeCatalog {
-			version: 0,
-			approval_kinds: Vec::new(),
-			notification_topics: Vec::new(),
-		});
-		catalog.notification_topics.retain(|t| topics.iter().all(|mine| mine.topic != t.topic));
-		catalog.notification_topics.extend(topics.iter().cloned());
-		catalog.version = catalog.version.max(now() as u64) + 1;
-		catalogs.publish("bank", "bridge", &catalog, now()).await.unwrap();
-	}
-}
-
 /// A service emits on its own namespace's published topics only, and only to the scope's
 /// members: the client credential is what binds it to a namespace.
 #[tokio::test]
@@ -672,15 +674,14 @@ async fn a_service_emits_only_its_own_namespace_s_published_topics_to_members() 
 	fx.follow(outsider, &outsider_email, &mine.topic).await;
 
 	let sent = inbox.emit_scope_notification(as_client(emit(member, &mine.topic), &mine)).await.unwrap().into_inner();
-	assert!(sent.delivered && !sent.notification_id.is_empty(), "{sent:?}");
+	assert!(sent.delivered, "{sent:?}");
+	assert!(!sent.notification_id.is_empty(), "{sent:?}");
 	assert_eq!(sent.channels, vec![1, 2], "in-app and the mail copy of a verified address");
 	assert_eq!(fx.rows_on(member, &mine.topic).await, 1);
 
 	let stranger = inbox.emit_scope_notification(as_client(emit(outsider, &mine.topic), &mine)).await.unwrap().into_inner();
-	assert!(
-		!stranger.delivered && stranger.notification_id.is_empty(),
-		"a follower outside the scope gets nothing: {stranger:?}"
-	);
+	assert!(!stranger.delivered, "a follower outside the scope gets nothing: {stranger:?}");
+	assert!(stranger.notification_id.is_empty(), "a follower outside the scope gets nothing: {stranger:?}");
 	assert_eq!(fx.rows_on(outsider, &mine.topic).await, 0, "and nothing is written for them");
 
 	for (topic, code) in [
@@ -774,7 +775,7 @@ async fn the_bridge_emits_the_bank_s_published_topics_to_anyone_following_them()
 }
 
 #[derive(Default)]
-struct Outbox(std::sync::Mutex<Vec<OutgoingEmail>>);
+struct Outbox(Mutex<Vec<OutgoingEmail>>);
 
 #[async_trait::async_trait]
 impl EmailTransport for Outbox {
@@ -957,7 +958,8 @@ async fn a_default_topic_reaches_members_who_never_touched_it_until_they_switch_
 	let after = inbox.get_scope_notification_settings(settings(&scope)).await.unwrap().into_inner();
 	assert_eq!(stance(&after, &scope.topic).map(|s| s.0), Some(false), "and reads as switched off");
 	let muted = inbox.emit_scope_notification(as_client(emit(user, &scope.topic), &scope)).await.unwrap().into_inner();
-	assert!(!muted.delivered && muted.notification_id.is_empty(), "{muted:?}");
+	assert!(!muted.delivered, "{muted:?}");
+	assert!(muted.notification_id.is_empty(), "{muted:?}");
 
 	inbox.set_scope_topic_subscription(on_behalf(follow("", &scope.topic), &scope, &token)).await.unwrap();
 	let back = inbox.emit_scope_notification(as_client(emit(user, &scope.topic), &scope)).await.unwrap().into_inner();
@@ -1044,7 +1046,8 @@ async fn a_required_topic_reaches_every_member_whatever_they_chose() {
 	// Nobody outside the scope.
 	let (outsider, _) = fx.user("required-outsider").await;
 	let stranger = inbox.emit_scope_notification(as_client(emit(outsider, &scope.topic), &scope)).await.unwrap().into_inner();
-	assert!(!stranger.delivered && stranger.notification_id.is_empty(), "{stranger:?}");
+	assert!(!stranger.delivered, "{stranger:?}");
+	assert!(stranger.notification_id.is_empty(), "{stranger:?}");
 	assert_eq!(fx.rows_on(outsider, &scope.topic).await, 0);
 
 	// Ordinary again: the opt-out the member left stands, and the in-app switch hides the inbox.
@@ -1086,7 +1089,8 @@ async fn an_ordinary_topic_beside_a_required_one_keeps_the_member_s_choice() {
 	let sub = fx.notifications.subscriber_of_user(member).await.unwrap().unwrap();
 	fx.notifications.set_channel_enabled(sub.id, Some(false), Some(false)).await.unwrap();
 	let muted = inbox.emit_scope_notification(as_client(emit(member, &scope.topic), &scope)).await.unwrap().into_inner();
-	assert!(!muted.delivered && !muted.notification_id.is_empty(), "written, delivered on no channel: {muted:?}");
+	assert!(!muted.delivered, "written, delivered on no channel: {muted:?}");
+	assert!(!muted.notification_id.is_empty(), "written, delivered on no channel: {muted:?}");
 	let page = inbox.list_scope_notifications(as_client(list(member), &scope)).await.unwrap().into_inner();
 	assert_eq!(
 		page.notifications.iter().map(|n| n.topic.as_str()).collect::<Vec<_>>(),

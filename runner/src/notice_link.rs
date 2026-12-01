@@ -178,17 +178,6 @@ impl NoticeLinkBases {
 	}
 }
 
-/// What a stored link is, judged against the configuration in force.
-enum Stored {
-	Empty,
-	/// A cabinet path: relative to `CABINET_URL`.
-	Path,
-	/// Absolute, under `CABINET_URL` or a configured base.
-	Trusted,
-	/// Anything else: a row from before the emit rule, or a base removed since.
-	Untrusted,
-}
-
 /// A CABINET-RELATIVE path, the only link an emitter may send: the host is this plane's
 /// to choose (`CABINET_URL`, or a base by `link_scope`). One leading `/` and printable
 /// ASCII only — `//host` is protocol-relative and `/\host` is what browsers make of it,
@@ -212,6 +201,17 @@ pub fn cabinet_path(raw: &str) -> Result<String, Status> {
 		return Err(Status::invalid_argument("link must be a cabinet-relative path starting with a single '/'"));
 	}
 	Ok(raw.to_owned())
+}
+
+/// What a stored link is, judged against the configuration in force.
+enum Stored {
+	Empty,
+	/// A cabinet path: relative to `CABINET_URL`.
+	Path,
+	/// Absolute, under `CABINET_URL` or a configured base.
+	Trusted,
+	/// Anything else: a row from before the emit rule, or a base removed since.
+	Untrusted,
 }
 
 /// `link` is `base` or below it. The boundary is checked explicitly: a bare `starts_with`

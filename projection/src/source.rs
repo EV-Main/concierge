@@ -17,6 +17,14 @@ use tonic::{
 
 use super::event::{Member, Scope, ScopeClient, ScopeEvent, ScopeEventBody, ScopeState, UserEvent, UserEventKind, scope_key, scope_user_key, user_key};
 
+/// The two pull streams. `after` is exclusive; the server caps `limit` at its own ceiling.
+/// A fake of this trait is how the engine is tested without concierge.
+#[async_trait]
+pub trait EventSource: Send + Sync {
+	async fn pull_user_events(&self, after: i64, limit: u32) -> Result<Page<Pulled<UserEvent>>, SourceError>;
+	async fn pull_scope_events(&self, after: i64, limit: u32) -> Result<Page<Pulled<ScopeEvent>>, SourceError>;
+}
+
 /// One pull's answer.
 #[derive(Clone, Debug)]
 pub struct Page<T> {
@@ -89,14 +97,6 @@ impl From<Status> for SourceError {
 	}
 }
 
-/// The two pull streams. `after` is exclusive; the server caps `limit` at its own ceiling.
-/// A fake of this trait is how the engine is tested without concierge.
-#[async_trait]
-pub trait EventSource: Send + Sync {
-	async fn pull_user_events(&self, after: i64, limit: u32) -> Result<Page<Pulled<UserEvent>>, SourceError>;
-	async fn pull_scope_events(&self, after: i64, limit: u32) -> Result<Page<Pulled<ScopeEvent>>, SourceError>;
-}
-
 /// [`EventSource`] over concierge's gRPC, authenticated with the relying party's client
 /// credential (`x-ev-client-id` + `authorization: Bearer <secret>`). concierge filters both
 /// streams by what that client may see and redacts each lifecycle row for it.
@@ -107,13 +107,6 @@ pub struct GrpcSource {
 	client_id: AsciiMetadataValue,
 	bearer: AsciiMetadataValue,
 }
-
-impl std::fmt::Debug for GrpcSource {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("GrpcSource").field("client_id", &self.client_id).finish_non_exhaustive()
-	}
-}
-
 impl GrpcSource {
 	/// Connects on first pull, so the service boots while concierge is down.
 	pub fn connect_lazy(endpoint: &str, client_id: &str, client_secret: &str, timeout: Duration) -> Result<Self, SourceError> {
@@ -140,6 +133,12 @@ impl GrpcSource {
 		metadata.insert("x-ev-client-id", self.client_id.clone());
 		metadata.insert("authorization", self.bearer.clone());
 		request
+	}
+}
+
+impl std::fmt::Debug for GrpcSource {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("GrpcSource").field("client_id", &self.client_id).finish_non_exhaustive()
 	}
 }
 

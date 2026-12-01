@@ -14,8 +14,6 @@
 
 use std::sync::Arc;
 
-use crate::common;
-
 use concierge::{
 	authz::BreakGlass,
 	directory::Directory,
@@ -35,6 +33,8 @@ use sqlx::Row;
 use tonic::{Code, Request};
 use uuid::Uuid;
 
+use crate::common;
+
 /// A clock far past the real one: a hold placed here is due in 2096.
 const T_FAR: i64 = 4_000_000_000;
 
@@ -42,15 +42,6 @@ struct Fixture {
 	users: Arc<PgUsers>,
 	db: common::Db,
 }
-
-async fn setup() -> Option<Fixture> {
-	let db = common::Db::migrated().await?;
-	Some(Fixture {
-		users: Arc::new(PgUsers::new(db.pool.clone())),
-		db,
-	})
-}
-
 impl Fixture {
 	async fn user(&self) -> UserId {
 		self.users.resolve(common::google("ug", true), 0).await.expect("provision").id()
@@ -151,6 +142,14 @@ impl Fixture {
 			.await
 			.expect("impose the verdict");
 	}
+}
+
+async fn setup() -> Option<Fixture> {
+	let db = common::Db::migrated().await?;
+	Some(Fixture {
+		users: Arc::new(PgUsers::new(db.pool.clone())),
+		db,
+	})
 }
 
 fn as_user<T>(id: UserId, inner: T) -> Request<T> {

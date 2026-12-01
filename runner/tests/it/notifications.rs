@@ -6,8 +6,6 @@
 //! with a float bind, a `FOR UPDATE SKIP LOCKED` CTE feeding an `UPDATE … RETURNING`,
 //! and the `(created_at, id) < (SELECT …)` keyset cursor.
 
-use crate::common;
-
 use std::sync::Arc;
 
 use concierge::{
@@ -17,11 +15,13 @@ use concierge::{
 use domain::scope_catalog::TopicDelivery;
 use uuid::Uuid;
 
+use crate::common;
+
+const TOPIC: &str = "platform:announcements";
+
 fn setup(db: &common::Db) -> Arc<PgNotifications> {
 	Arc::new(PgNotifications::new(db.pool.clone()))
 }
-
-const TOPIC: &str = "platform:announcements";
 
 #[tokio::test]
 async fn subscriber_is_idempotent_and_tracks_the_address() {
@@ -39,7 +39,8 @@ async fn subscriber_is_idempotent_and_tracks_the_address() {
 	assert!(!second.email_verified, "verification follows the directory too, including downgrades");
 	assert!(second.confirmed, "a signed-in subscriber is confirmed on sight — Google already verified the address");
 	assert!(!first.unsubscribe_token.is_empty(), "every subscriber gets an unsubscribe token at creation");
-	assert!(second.in_app_enabled && second.email_enabled, "both channels start on");
+	assert!(second.in_app_enabled, "both channels start on");
+	assert!(second.email_enabled, "both channels start on");
 }
 
 #[tokio::test]
@@ -55,7 +56,8 @@ async fn emit_requires_a_subscription_and_dedupes() {
 		.await
 		.expect("emit without subscription");
 	assert!(none.notification_id.is_none(), "an unfollowed topic stores nothing");
-	assert!(!none.in_app && !none.email, "and delivers on no channel");
+	assert!(!none.in_app, "and delivers on no channel");
+	assert!(!none.email, "and delivers on no channel");
 
 	repo.set_topic_subscription(sub.id, TOPIC, true, true).await.expect("follow");
 
@@ -90,12 +92,14 @@ async fn channels_gate_delivery_independently_and_may_both_be_off() {
 	// Email off, in-app on.
 	repo.set_channel_enabled(sub.id, None, Some(false)).await.expect("email off");
 	let a = repo.emit(user, TOPIC, "k", "t", "", "", "c1", 1, TopicDelivery::OptIn).await.expect("emit");
-	assert!(a.in_app && !a.email, "the master email switch alone suppresses the copy");
+	assert!(a.in_app, "the master email switch alone suppresses the copy");
+	assert!(!a.email, "the master email switch alone suppresses the copy");
 
 	// Both off — a supported state, not a broken record.
 	repo.set_channel_enabled(sub.id, Some(false), None).await.expect("in-app off");
 	let b = repo.emit(user, TOPIC, "k", "t", "", "", "c2", 1, TopicDelivery::OptIn).await.expect("emit");
-	assert!(!b.in_app && !b.email, "with both channels off nothing is delivered");
+	assert!(!b.in_app, "with both channels off nothing is delivered");
+	assert!(!b.email, "with both channels off nothing is delivered");
 	assert!(b.notification_id.is_some(), "the durable record is still written — it anchors the dedupe key");
 
 	// Suppression is a read-path concern, so the inbox reads empty while in-app is off,
@@ -261,7 +265,8 @@ async fn switching_a_topic_off_is_remembered_and_following_it_again_clears_that(
 	repo.set_topic_subscription(sub.id, TOPIC, true, false).await.expect("follow again");
 	assert_eq!(stance(repo.subscriptions(sub.id).await.unwrap()), vec![(TOPIC.to_owned(), true)]);
 	let heard = repo.emit(user, TOPIC, "k", "t", "", "", "o2", 1, TopicDelivery::OptIn).await.expect("emit");
-	assert!(heard.in_app && !heard.email, "the per-topic mail copy the follow chose");
+	assert!(heard.in_app, "the per-topic mail copy the follow chose");
+	assert!(!heard.email, "the per-topic mail copy the follow chose");
 
 	// An account-less address that left a topic and asks for it again is following it.
 	let email = format!("anon-optout-{}@example.com", Uuid::new_v4());

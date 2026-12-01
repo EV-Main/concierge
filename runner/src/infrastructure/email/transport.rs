@@ -17,6 +17,47 @@ use lettre::{
 	transport::smtp::authentication::Credentials,
 };
 
+#[async_trait]
+pub trait EmailTransport: Send + Sync {
+	async fn send(&self, from: &str, email: OutgoingEmail) -> Result<(), DomainError>;
+}
+
+/// A single rendered message ready to hand to a transport.
+#[derive(Clone, Debug)]
+pub struct OutgoingEmail {
+	pub to: String,
+	pub subject: String,
+	pub html: String,
+	pub text: String,
+	/// One-click unsubscribe target. Gmail requires `List-Unsubscribe` (plus the
+	/// POST variant) from bulk senders, and without it our mail is far likelier to
+	/// be filed as spam — so it is a required field here, not an optional extra.
+	pub unsubscribe_url: String,
+}
+
+/// Drops mail on the floor (logs it). Used whenever SMTP is unconfigured, so local
+/// and CI runs exercise the whole emit → queue → render → "send" path without
+/// delivering anything.
+pub struct NoopTransport;
+
+/// Async SMTP over STARTTLS (587) or implicit TLS (465). Built once and reused;
+/// `lettre` keeps an internal connection pool.
+pub struct SmtpTransport {
+	mailer: AsyncSmtpTransport<Tokio1Executor>,
+}
+impl SmtpTransport {
+	pub fn try_new(host: &str, port: u16, username: String, password: String) -> Result<Self, DomainError> {
+		let builder = if port == 465 {
+			AsyncSmtpTransport::<Tokio1Executor>::relay(host)
+		} else {
+			AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host)
+		}
+		.map_err(|e| DomainError::Repository(format!("smtp setup: {e}")))?;
+		let mailer = builder.port(port).credentials(Credentials::new(username, password)).build();
+		Ok(Self { mailer })
+	}
+}
+
 /// `List-Unsubscribe` (RFC 2369) — lettre 0.11 ships no typed header for it, so
 /// declare one rather than reach for a raw-header escape hatch.
 #[derive(Clone)]
@@ -57,52 +98,10 @@ impl Header for ListUnsubscribePost {
 }
 
 #[async_trait]
-pub trait EmailTransport: Send + Sync {
-	async fn send(&self, from: &str, email: OutgoingEmail) -> Result<(), DomainError>;
-}
-
-/// A single rendered message ready to hand to a transport.
-#[derive(Clone, Debug)]
-pub struct OutgoingEmail {
-	pub to: String,
-	pub subject: String,
-	pub html: String,
-	pub text: String,
-	/// One-click unsubscribe target. Gmail requires `List-Unsubscribe` (plus the
-	/// POST variant) from bulk senders, and without it our mail is far likelier to
-	/// be filed as spam — so it is a required field here, not an optional extra.
-	pub unsubscribe_url: String,
-}
-
-/// Drops mail on the floor (logs it). Used whenever SMTP is unconfigured, so local
-/// and CI runs exercise the whole emit → queue → render → "send" path without
-/// delivering anything.
-pub struct NoopTransport;
-
-#[async_trait]
 impl EmailTransport for NoopTransport {
 	async fn send(&self, from: &str, email: OutgoingEmail) -> Result<(), DomainError> {
 		tracing::info!(%from, to = %email.to, subject = %email.subject, "email suppressed (SMTP unconfigured)");
 		Ok(())
-	}
-}
-
-/// Async SMTP over STARTTLS (587) or implicit TLS (465). Built once and reused;
-/// `lettre` keeps an internal connection pool.
-pub struct SmtpTransport {
-	mailer: AsyncSmtpTransport<Tokio1Executor>,
-}
-
-impl SmtpTransport {
-	pub fn try_new(host: &str, port: u16, username: String, password: String) -> Result<Self, DomainError> {
-		let builder = if port == 465 {
-			AsyncSmtpTransport::<Tokio1Executor>::relay(host)
-		} else {
-			AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host)
-		}
-		.map_err(|e| DomainError::Repository(format!("smtp setup: {e}")))?;
-		let mailer = builder.port(port).credentials(Credentials::new(username, password)).build();
-		Ok(Self { mailer })
 	}
 }
 

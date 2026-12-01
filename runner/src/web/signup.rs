@@ -27,24 +27,6 @@ use crate::{
 	},
 };
 
-fn digest(ticket: &str) -> [u8; 32] {
-	Sha256::digest(ticket.as_bytes()).into()
-}
-
-/// A fresh ticket for `user`'s sign-up, or `None` — logged — when it could not be stored.
-/// Its absence costs the caller the scope-host path only: the address can still be
-/// confirmed on evinvest.ltd.
-pub(super) async fn ticket_for(st: &super::Inner, user: UserId) -> Option<String> {
-	let ticket = random_token(32);
-	match st.credentials.issue_signup_ticket(user, &digest(&ticket), now_secs()).await {
-		Ok(()) => Some(ticket),
-		Err(e) => {
-			tracing::error!(error = %e, %user, "sign-up: ticket not issued");
-			None
-		}
-	}
-}
-
 #[derive(Deserialize)]
 pub struct SignUpConfirm {
 	ticket: String,
@@ -89,5 +71,23 @@ pub async fn resend(State(st): State<WebState>, headers: HeaderMap, ip: ClientIp
 		Ok(Some(issue)) => sent(st, issue).await,
 		Ok(None) => Ok(Json(json!({ "ok": true }))),
 		Err(e) => Err(internal("sign-up: code not resent", e)),
+	}
+}
+
+fn digest(ticket: &str) -> [u8; 32] {
+	Sha256::digest(ticket.as_bytes()).into()
+}
+
+/// A fresh ticket for `user`'s sign-up, or `None` — logged — when it could not be stored.
+/// Its absence costs the caller the scope-host path only: the address can still be
+/// confirmed on evinvest.ltd.
+pub(super) async fn ticket_for(st: &super::Inner, user: UserId) -> Option<String> {
+	let ticket = random_token(32);
+	match st.credentials.issue_signup_ticket(user, &digest(&ticket), now_secs()).await {
+		Ok(()) => Some(ticket),
+		Err(e) => {
+			tracing::error!(error = %e, %user, "sign-up: ticket not issued");
+			None
+		}
 	}
 }

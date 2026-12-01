@@ -103,69 +103,6 @@ struct Fx {
 	auth: AuthService,
 	client: TestClient,
 }
-
-async fn setup() -> Option<Fx> {
-	Some(setup_on(Arc::new(common::Db::migrated().await?)).await)
-}
-
-/// A client of its own over `db`, which another fixture may share.
-async fn setup_on(db: Arc<common::Db>) -> Fx {
-	let pool = db.pool.clone();
-
-	let users = Arc::new(PgUsers::new(pool.clone()));
-	let repo = Arc::new(PgRelyingParties::new(pool.clone()));
-	let rp = Arc::new(RelyingParties::new(repo.clone(), users.clone(), Arc::new(PgGrants::new(pool.clone())), Default::default()));
-
-	let tag = Uuid::new_v4().simple().to_string()[..12].to_string();
-	let client = TestClient {
-		id: format!("t_{tag}"),
-		audience: format!("aud_{tag}"),
-		namespace: format!("n_{tag}"),
-		redirect_uri: format!("https://rp-{tag}.test/auth/callback"),
-		secret: random(32),
-	};
-	sqlx::query("INSERT INTO tenants (id, namespace, granting_seats_hold_all, created_at) VALUES ($1, $1, TRUE, 0)")
-		.bind(&client.namespace)
-		.execute(&pool)
-		.await
-		.expect("register the client's tenant");
-	sqlx::query("INSERT INTO rp_clients (client_id, audience, redirect_uris, created_at, tenant_id) VALUES ($1, $2, $3, 0, $4)")
-		.bind(&client.id)
-		.bind(&client.audience)
-		.bind(vec![client.redirect_uri.clone()])
-		.bind(&client.namespace)
-		.execute(&pool)
-		.await
-		.expect("register the test client");
-	sqlx::query("INSERT INTO catalogs (tenant_id, version, catalog, published_at) VALUES ($1, 1, $2, 0)")
-		.bind(&client.namespace)
-		.bind(serde_json::json!({
-			"version": 1,
-			"permissions": [format!("{}:work:leads:read", client.namespace)],
-			"aliases": { format!("{}:operator", client.namespace): [format!("{}:work:leads:read", client.namespace)] },
-			"delegations": {},
-		}))
-		.execute(&pool)
-		.await
-		.expect("publish the tenant's catalog");
-	repo.set_secret_hash(&client.id, Some(sha256(&client.secret).as_slice()), 1).await.expect("set the client secret");
-
-	// Answered, so a re-authentication (`AuthService::reauthenticate`) can read the account.
-	let (provisioner, rx) = provisioner_channel();
-	tokio::spawn(concierge::directory::run_provisioner(rx, users.clone(), Arc::new(BreakGlass::new(Vec::new()))));
-	let auth = AuthService::try_new(auth_config(), provisioner).await.expect("auth service").with_client_grants(rp.clone());
-	Fx { db, users, repo, rp, auth, client }
-}
-
-macro_rules! fixture {
-	() => {
-		match setup().await {
-			Some(fx) => fx,
-			None => return,
-		}
-	};
-}
-
 impl Fx {
 	async fn user(&self) -> UserId {
 		self.users.resolve(common::google("rp", true), 0).await.expect("provision").id()
@@ -290,6 +227,77 @@ impl Fx {
 	async fn session_live(&self, tokens: &ClientTokenResponse) -> bool {
 		self.rp.session_live(self.session_of(tokens).await, &self.client.audience).await.unwrap()
 	}
+
+	async fn set_scope_state(&self, state: &str) {
+		sqlx::query("UPDATE tenants SET state = $2 WHERE id = $1")
+			.bind(&self.client.namespace)
+			.bind(state)
+			.execute(&self.db.pool)
+			.await
+			.expect("set the scope state");
+	}
+}
+
+async fn setup() -> Option<Fx> {
+	Some(setup_on(Arc::new(common::Db::migrated().await?)).await)
+}
+
+/// A client of its own over `db`, which another fixture may share.
+async fn setup_on(db: Arc<common::Db>) -> Fx {
+	let pool = db.pool.clone();
+
+	let users = Arc::new(PgUsers::new(pool.clone()));
+	let repo = Arc::new(PgRelyingParties::new(pool.clone()));
+	let rp = Arc::new(RelyingParties::new(repo.clone(), users.clone(), Arc::new(PgGrants::new(pool.clone())), Default::default()));
+
+	let tag = Uuid::new_v4().simple().to_string()[..12].to_string();
+	let client = TestClient {
+		id: format!("t_{tag}"),
+		audience: format!("aud_{tag}"),
+		namespace: format!("n_{tag}"),
+		redirect_uri: format!("https://rp-{tag}.test/auth/callback"),
+		secret: random(32),
+	};
+	sqlx::query("INSERT INTO tenants (id, namespace, granting_seats_hold_all, created_at) VALUES ($1, $1, TRUE, 0)")
+		.bind(&client.namespace)
+		.execute(&pool)
+		.await
+		.expect("register the client's tenant");
+	sqlx::query("INSERT INTO rp_clients (client_id, audience, redirect_uris, created_at, tenant_id) VALUES ($1, $2, $3, 0, $4)")
+		.bind(&client.id)
+		.bind(&client.audience)
+		.bind(vec![client.redirect_uri.clone()])
+		.bind(&client.namespace)
+		.execute(&pool)
+		.await
+		.expect("register the test client");
+	sqlx::query("INSERT INTO catalogs (tenant_id, version, catalog, published_at) VALUES ($1, 1, $2, 0)")
+		.bind(&client.namespace)
+		.bind(serde_json::json!({
+			"version": 1,
+			"permissions": [format!("{}:work:leads:read", client.namespace)],
+			"aliases": { format!("{}:operator", client.namespace): [format!("{}:work:leads:read", client.namespace)] },
+			"delegations": {},
+		}))
+		.execute(&pool)
+		.await
+		.expect("publish the tenant's catalog");
+	repo.set_secret_hash(&client.id, Some(sha256(&client.secret).as_slice()), 1).await.expect("set the client secret");
+
+	// Answered, so a re-authentication (`AuthService::reauthenticate`) can read the account.
+	let (provisioner, rx) = provisioner_channel();
+	tokio::spawn(concierge::directory::run_provisioner(rx, users.clone(), Arc::new(BreakGlass::new(Vec::new()))));
+	let auth = AuthService::try_new(auth_config(), provisioner).await.expect("auth service").with_client_grants(rp.clone());
+	Fx { db, users, repo, rp, auth, client }
+}
+
+macro_rules! fixture {
+	() => {
+		match setup().await {
+			Some(fx) => fx,
+			None => return,
+		}
+	};
 }
 
 /// The JWT's claims, read without verifying — the verifying half is the gRPC test below.
@@ -443,17 +451,6 @@ async fn refresh_after_a_suspension_is_denied_and_ends_the_session() {
 	// Reinstating the account does not resurrect a session that was ended.
 	fx.set_status(user, "active").await;
 	fx.refresh(&tokens.refresh_token).await.expect_err("revoked for good");
-}
-
-impl Fx {
-	async fn set_scope_state(&self, state: &str) {
-		sqlx::query("UPDATE tenants SET state = $2 WHERE id = $1")
-			.bind(&self.client.namespace)
-			.bind(state)
-			.execute(&self.db.pool)
-			.await
-			.expect("set the scope state");
-	}
 }
 
 /// A FROZEN scope's client keeps working (a direction has to learn it was frozen); a
@@ -1298,7 +1295,8 @@ fn page_return(location: &str, page: &str) -> String {
 	let return_to = outer["return_to"].clone();
 	assert!(return_to.starts_with("/api/auth/authorize?"), "the page only ever comes back here: {return_to}");
 	let back = params(&return_to);
-	assert!(!back.contains_key("prompt") && !back.contains_key("auth_error"), "rebuilt from the parsed request: {return_to}");
+	assert!(!back.contains_key("prompt"), "rebuilt from the parsed request: {return_to}");
+	assert!(!back.contains_key("auth_error"), "rebuilt from the parsed request: {return_to}");
 	return_to
 }
 

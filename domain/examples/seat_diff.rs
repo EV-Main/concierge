@@ -6,36 +6,6 @@
 
 use domain::authz::{Iam, Kyc, Platform, Role, Roles, Users, bank};
 
-#[derive(Clone, Copy, Debug)]
-enum Old {
-	UserRead,
-	UserSuspend,
-	UserRevoke,
-	KycManage,
-	RoleGrant,
-	PlatformRead,
-	PlatformManage,
-	ScopeManage,
-}
-
-fn old_concierge(role: Role, permission: Old) -> bool {
-	use Old::*;
-	match role {
-		Role::Investor => false,
-		Role::Operator => matches!(permission, UserRead | PlatformRead),
-		Role::Admin => !matches!(permission, RoleGrant),
-		Role::Owner => true,
-	}
-}
-
-fn old_bank(role: Role, permission: &str) -> bool {
-	match role {
-		Role::Investor => false,
-		Role::Operator => matches!(permission, "TreasuryRead" | "UserBalanceRead"),
-		Role::Admin | Role::Owner => true,
-	}
-}
-
 fn main() {
 	let concierge: [(Old, &str); 8] = [
 		(Old::UserRead, Users::Read.as_str()),
@@ -98,4 +68,34 @@ fn main() {
 	}
 	println!("{checked} (seat, permission) pairs, {differences} differences");
 	std::process::exit(i32::from(differences > 0));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Old {
+	UserRead,
+	UserSuspend,
+	UserRevoke,
+	KycManage,
+	RoleGrant,
+	PlatformRead,
+	PlatformManage,
+	ScopeManage,
+}
+
+fn old_concierge(role: Role, permission: Old) -> bool {
+	use Old::*;
+	match role {
+		Role::Investor => false,
+		Role::Operator => matches!(permission, UserRead | PlatformRead),
+		Role::Admin => !matches!(permission, RoleGrant),
+		Role::Owner => true,
+	}
+}
+
+fn old_bank(role: Role, permission: &str) -> bool {
+	match role {
+		Role::Investor => false,
+		Role::Operator => matches!(permission, "TreasuryRead" | "UserBalanceRead"),
+		Role::Admin | Role::Owner => true,
+	}
 }

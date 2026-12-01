@@ -11,8 +11,6 @@
 //! hit a real Postgres like `bridge.rs` does and skip without `DATABASE_URL`; the
 //! refusal tests never reach a handler, so they run everywhere.
 
-use crate::common;
-
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use concierge::{
@@ -26,6 +24,8 @@ use tonic::{
 	metadata::MetadataValue,
 	transport::{Certificate, Channel, ClientTlsConfig, Identity, Server, server::TcpIncoming},
 };
+
+use crate::common;
 
 const TOKEN: &str = "test-bridge-token";
 

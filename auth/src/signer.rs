@@ -173,26 +173,6 @@ impl Signer {
 	}
 }
 
-/// What a minted token says beyond its issuer and lifetime.
-struct Grant<'a> {
-	sub: &'a str,
-	aud: &'a str,
-	typ: TokenType,
-	token_version: u64,
-	jti: String,
-	auth_time: Option<u64>,
-}
-
-impl fmt::Debug for Signer {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("Signer")
-			.field("kid", &self.kid)
-			.field("issuer", &self.issuer)
-			.field("encoding", &"<redacted>")
-			.finish_non_exhaustive()
-	}
-}
-
 /// Parse the configured public JWKS into (a) a verification [`JwksCache`] and (b)
 /// the wire JWK list served by the `Jwks` RPC. Only Ed25519 (OKP) keys are used.
 pub fn load_jwks(signing: &SigningConfig) -> Result<(JwksCache, Vec<Jwk>), AuthError> {
@@ -222,6 +202,26 @@ pub fn load_jwks(signing: &SigningConfig) -> Result<(JwksCache, Vec<Jwk>), AuthE
 	let mut cache = JwksCache::new();
 	cache.replace(keys);
 	Ok((cache, wire))
+}
+
+/// What a minted token says beyond its issuer and lifetime.
+struct Grant<'a> {
+	sub: &'a str,
+	aud: &'a str,
+	typ: TokenType,
+	token_version: u64,
+	jti: String,
+	auth_time: Option<u64>,
+}
+
+impl fmt::Debug for Signer {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("Signer")
+			.field("kid", &self.kid)
+			.field("issuer", &self.issuer)
+			.field("encoding", &"<redacted>")
+			.finish_non_exhaustive()
+	}
 }
 
 #[cfg(test)]

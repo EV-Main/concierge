@@ -38,6 +38,10 @@ use crate::{
 
 /// Attempts before a delivery is parked as `failed`.
 pub const MAX_ATTEMPTS: i32 = 6;
+/// One pass of the hold sweep, bounded so a backlog cannot hold one transaction open for
+/// an unbounded time. Returns how many accounts it released.
+pub const HOLD_SWEEP_BATCH: i64 = 100;
+
 /// How long a claimed row is invisible to other dispatchers.
 const LEASE_SECS: i64 = 300;
 /// Rows claimed per tick. Small enough that a crash re-does little work.
@@ -56,6 +60,123 @@ pub struct DispatcherConfig {
 	/// Trailing-24h send ceiling. Reaching it pauses sending, not queueing.
 	pub daily_budget: i64,
 	pub interval: Duration,
+}
+
+/// Drain whatever is due once. Returns how many rows were claimed, so the caller can
+/// keep draining while the queue is deep instead of sleeping between full batches.
+pub async fn drain_once(repo: &dyn NotificationDispatchRepository, transport: &dyn EmailTransport, cfg: &DispatcherConfig) -> usize {
+	match repo.sent_last_24h().await {
+		Ok(sent) if sent >= cfg.daily_budget => {
+			tracing::warn!(sent, budget = cfg.daily_budget, "daily email budget reached — queueing without sending until the window rolls");
+			return 0;
+		}
+		Ok(_) => {}
+		// The budget is a safety rail; failing to read it must not silently disable
+		// sending, but it is worth shouting about.
+		Err(err) => tracing::error!(%err, "could not read the daily send budget — proceeding"),
+	}
+
+	let jobs = match repo.claim_due(BATCH, LEASE_SECS).await {
+		Ok(jobs) => jobs,
+		Err(err) => {
+			tracing::error!(%err, "could not claim email deliveries");
+			return 0;
+		}
+	};
+	let claimed = jobs.len();
+
+	// Read once per batch, and only when some job names a topic this plane does not own.
+	// Labels are cosmetic, so a failed read degrades to the key rather than holding mail back.
+	let scoped = if jobs.iter().any(|j| j.topic.as_deref().is_some_and(|key| topic(key).is_none())) {
+		repo.scope_topics().await.unwrap_or_else(|err| {
+			tracing::warn!(%err, "could not read scope topic labels — mailing with topic keys");
+			Vec::new()
+		})
+	} else {
+		Vec::new()
+	};
+
+	for job in jobs {
+		let Some(mail) = render(&job, cfg, &scoped) else {
+			// Unrenderable rows never become renderable, so park immediately rather
+			// than burning six attempts on them.
+			tracing::error!(delivery_id = job.id, kind = %job.kind, "delivery could not be rendered — parking");
+			let _ = repo.mark_failed(job.id, "unrenderable delivery", backoff_secs(job.attempts), 0).await;
+			continue;
+		};
+
+		match transport.send(&cfg.mail_from, mail).await {
+			Ok(()) => {
+				if let Err(err) = repo.mark_sent(job.id).await {
+					// Sent but not recorded: the lease will lapse and it will send
+					// again. At-least-once is the deliberate trade — a duplicate email
+					// is recoverable, a silently dropped one is not.
+					tracing::error!(delivery_id = job.id, %err, "email sent but could not be marked sent");
+				}
+			}
+			Err(err) => {
+				let backoff = backoff_secs(job.attempts);
+				tracing::warn!(delivery_id = job.id, attempts = job.attempts, backoff, %err, "email delivery failed");
+				if let Err(err) = repo.mark_failed(job.id, &err.to_string(), backoff, MAX_ATTEMPTS).await {
+					tracing::error!(delivery_id = job.id, %err, "could not record a failed delivery");
+				}
+			}
+		}
+	}
+
+	claimed
+}
+
+/// The dispatcher loop. Spawned by the composition root; runs until the process ends.
+/// `wake` cuts a sleep short: a sign-in code is waited on by somebody at a keyboard.
+pub async fn run_dispatcher(repo: Arc<dyn NotificationDispatchRepository>, transport: Arc<dyn EmailTransport>, cfg: DispatcherConfig, wake: Arc<tokio::sync::Notify>) {
+	tracing::info!(interval_secs = cfg.interval.as_secs(), daily_budget = cfg.daily_budget, "notification dispatcher started");
+	loop {
+		// A full batch means there is probably more behind it — keep going rather than
+		// sleeping a whole interval per 25 messages when a backlog is draining.
+		let claimed = drain_once(repo.as_ref(), transport.as_ref(), &cfg).await;
+		if claimed < BATCH as usize {
+			tokio::select! {
+				_ = tokio::time::sleep(cfg.interval) => {}
+				_ = wake.notified() => {}
+			}
+		}
+	}
+}
+
+/// The hold sweep. Spawned by the composition root; runs until the process ends.
+///
+/// THE ONE THING IN THIS PLANE THAT SWEEPS. Governance expiry is deliberately lazy —
+/// nothing has to be running for a stale proposal to be unusable, because a write path
+/// expires it before acting and read paths project it as expired. A hold cannot work that
+/// way. Its entire purpose is the frozen flag the MONEY PLANE mirrors, and the money plane
+/// learns of a change only from a `user_outbox` row; a lapse that were merely projected at
+/// read time would release the account here and leave it frozen there, permanently. The
+/// release has to be a write, so something has to run.
+///
+/// That makes this loop load-bearing in a way the dispatcher is not: if it stops, holds
+/// stop lapsing and one operator's 24h brake quietly becomes indefinite. It is the exact
+/// property the split verb exists to prevent, so a failing pass is logged at `error!`
+/// rather than swallowed.
+pub async fn run_hold_sweep(users: Arc<dyn crate::ports::UserDirectoryRepository>, interval: Duration) {
+	tracing::info!(interval_secs = interval.as_secs(), "hold sweep started");
+	loop {
+		let now = crate::notification::now_secs();
+		match users.lapse_due_holds(now, HOLD_SWEEP_BATCH).await {
+			Ok(lapsed) if lapsed.is_empty() => {}
+			Ok(lapsed) => {
+				for id in &lapsed {
+					tracing::info!(user_id = %id, "a hold lapsed unratified; the account is active again");
+				}
+				// A full batch means there is probably more behind it.
+				if lapsed.len() as i64 >= HOLD_SWEEP_BATCH {
+					continue;
+				}
+			}
+			Err(err) => tracing::error!(%err, "the hold sweep failed; holds are not lapsing"),
+		}
+		tokio::time::sleep(interval).await;
+	}
 }
 
 /// `60s · 2^(attempt-1)`, capped at six hours.
@@ -212,127 +333,6 @@ fn render(job: &crate::infrastructure::notifications::DeliveryJob, cfg: &Dispatc
 	})
 }
 
-/// Drain whatever is due once. Returns how many rows were claimed, so the caller can
-/// keep draining while the queue is deep instead of sleeping between full batches.
-pub async fn drain_once(repo: &dyn NotificationDispatchRepository, transport: &dyn EmailTransport, cfg: &DispatcherConfig) -> usize {
-	match repo.sent_last_24h().await {
-		Ok(sent) if sent >= cfg.daily_budget => {
-			tracing::warn!(sent, budget = cfg.daily_budget, "daily email budget reached — queueing without sending until the window rolls");
-			return 0;
-		}
-		Ok(_) => {}
-		// The budget is a safety rail; failing to read it must not silently disable
-		// sending, but it is worth shouting about.
-		Err(err) => tracing::error!(%err, "could not read the daily send budget — proceeding"),
-	}
-
-	let jobs = match repo.claim_due(BATCH, LEASE_SECS).await {
-		Ok(jobs) => jobs,
-		Err(err) => {
-			tracing::error!(%err, "could not claim email deliveries");
-			return 0;
-		}
-	};
-	let claimed = jobs.len();
-
-	// Read once per batch, and only when some job names a topic this plane does not own.
-	// Labels are cosmetic, so a failed read degrades to the key rather than holding mail back.
-	let scoped = if jobs.iter().any(|j| j.topic.as_deref().is_some_and(|key| topic(key).is_none())) {
-		repo.scope_topics().await.unwrap_or_else(|err| {
-			tracing::warn!(%err, "could not read scope topic labels — mailing with topic keys");
-			Vec::new()
-		})
-	} else {
-		Vec::new()
-	};
-
-	for job in jobs {
-		let Some(mail) = render(&job, cfg, &scoped) else {
-			// Unrenderable rows never become renderable, so park immediately rather
-			// than burning six attempts on them.
-			tracing::error!(delivery_id = job.id, kind = %job.kind, "delivery could not be rendered — parking");
-			let _ = repo.mark_failed(job.id, "unrenderable delivery", backoff_secs(job.attempts), 0).await;
-			continue;
-		};
-
-		match transport.send(&cfg.mail_from, mail).await {
-			Ok(()) => {
-				if let Err(err) = repo.mark_sent(job.id).await {
-					// Sent but not recorded: the lease will lapse and it will send
-					// again. At-least-once is the deliberate trade — a duplicate email
-					// is recoverable, a silently dropped one is not.
-					tracing::error!(delivery_id = job.id, %err, "email sent but could not be marked sent");
-				}
-			}
-			Err(err) => {
-				let backoff = backoff_secs(job.attempts);
-				tracing::warn!(delivery_id = job.id, attempts = job.attempts, backoff, %err, "email delivery failed");
-				if let Err(err) = repo.mark_failed(job.id, &err.to_string(), backoff, MAX_ATTEMPTS).await {
-					tracing::error!(delivery_id = job.id, %err, "could not record a failed delivery");
-				}
-			}
-		}
-	}
-
-	claimed
-}
-
-/// The dispatcher loop. Spawned by the composition root; runs until the process ends.
-/// `wake` cuts a sleep short: a sign-in code is waited on by somebody at a keyboard.
-pub async fn run_dispatcher(repo: Arc<dyn NotificationDispatchRepository>, transport: Arc<dyn EmailTransport>, cfg: DispatcherConfig, wake: Arc<tokio::sync::Notify>) {
-	tracing::info!(interval_secs = cfg.interval.as_secs(), daily_budget = cfg.daily_budget, "notification dispatcher started");
-	loop {
-		// A full batch means there is probably more behind it — keep going rather than
-		// sleeping a whole interval per 25 messages when a backlog is draining.
-		let claimed = drain_once(repo.as_ref(), transport.as_ref(), &cfg).await;
-		if claimed < BATCH as usize {
-			tokio::select! {
-				_ = tokio::time::sleep(cfg.interval) => {}
-				_ = wake.notified() => {}
-			}
-		}
-	}
-}
-
-/// One pass of the hold sweep, bounded so a backlog cannot hold one transaction open for
-/// an unbounded time. Returns how many accounts it released.
-pub const HOLD_SWEEP_BATCH: i64 = 100;
-
-/// The hold sweep. Spawned by the composition root; runs until the process ends.
-///
-/// THE ONE THING IN THIS PLANE THAT SWEEPS. Governance expiry is deliberately lazy —
-/// nothing has to be running for a stale proposal to be unusable, because a write path
-/// expires it before acting and read paths project it as expired. A hold cannot work that
-/// way. Its entire purpose is the frozen flag the MONEY PLANE mirrors, and the money plane
-/// learns of a change only from a `user_outbox` row; a lapse that were merely projected at
-/// read time would release the account here and leave it frozen there, permanently. The
-/// release has to be a write, so something has to run.
-///
-/// That makes this loop load-bearing in a way the dispatcher is not: if it stops, holds
-/// stop lapsing and one operator's 24h brake quietly becomes indefinite. It is the exact
-/// property the split verb exists to prevent, so a failing pass is logged at `error!`
-/// rather than swallowed.
-pub async fn run_hold_sweep(users: Arc<dyn crate::ports::UserDirectoryRepository>, interval: Duration) {
-	tracing::info!(interval_secs = interval.as_secs(), "hold sweep started");
-	loop {
-		let now = crate::notification::now_secs();
-		match users.lapse_due_holds(now, HOLD_SWEEP_BATCH).await {
-			Ok(lapsed) if lapsed.is_empty() => {}
-			Ok(lapsed) => {
-				for id in &lapsed {
-					tracing::info!(user_id = %id, "a hold lapsed unratified; the account is active again");
-				}
-				// A full batch means there is probably more behind it.
-				if lapsed.len() as i64 >= HOLD_SWEEP_BATCH {
-					continue;
-				}
-			}
-			Err(err) => tracing::error!(%err, "the hold sweep failed; holds are not lapsing"),
-		}
-		tokio::time::sleep(interval).await;
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -356,7 +356,8 @@ mod tests {
 			"fields": [{"label": "Amount", "value": {"type": "amount", "value": {"value": "5000", "currency": "USDT"}}}],
 		});
 		let mail = approval_mail("approval_request", &row, "https://admin.example/approvals").expect("renderable");
-		assert!(mail.html.contains("https://admin.example/approvals/0b6f3c2e-1111-4222-8333-444455556666") && mail.text.contains("5,000 USDT"));
+		assert!(mail.html.contains("https://admin.example/approvals/0b6f3c2e-1111-4222-8333-444455556666"));
+		assert!(mail.text.contains("5,000 USDT"));
 		assert!(
 			approval_mail("approval_outcome", &row, "https://admin.example/approvals").is_none(),
 			"an outcome row naming no outcome parks"
@@ -431,7 +432,8 @@ mod tests {
 		];
 		let notice = render(&job("invest:fee-terms"), &cfg, &scoped).expect("renderable");
 		assert!(notice.unsubscribe_url.is_empty(), "no List-Unsubscribe header");
-		assert!(!notice.html.contains("unsubscribe?token=") && !notice.text.contains("Unsubscribe"));
+		assert!(!notice.html.contains("unsubscribe?token="));
+		assert!(!notice.text.contains("Unsubscribe"));
 		assert!(
 			notice
 				.text

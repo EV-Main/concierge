@@ -58,57 +58,6 @@ struct Fx {
 	catalogs: ScopeCatalogs,
 	directory: Directory,
 }
-
-#[derive(Clone)]
-struct Scope {
-	id: String,
-	client: String,
-	secret: String,
-}
-
-impl Scope {
-	fn p(&self, rest: &str) -> String {
-		format!("{}:{rest}", self.id)
-	}
-}
-
-async fn setup() -> Option<Fx> {
-	let db = common::Db::migrated().await?;
-	let pool = db.pool.clone();
-	let callers = ServiceCallers::new(Some(BRIDGE_TOKEN.into()), Arc::new(PgRelyingParties::new(pool.clone())));
-	Some(Fx {
-		users: Arc::new(PgUsers::new(pool.clone())),
-		grants: PgGrants::new(pool.clone()),
-		rp: PgRelyingParties::new(pool.clone()),
-		events: ScopeEvents::new(callers.clone(), Arc::new(PgScopeEvents::new(pool.clone()))),
-		bridge: Bridge::new(pool.clone(), Some(BRIDGE_TOKEN.into())),
-		catalogs: ScopeCatalogs::new(callers, Arc::new(PgScopeCatalogs::new(pool.clone()))),
-		directory: Directory::new(Arc::new(PgUsers::new(pool.clone())), Arc::new(PgGrants::new(pool.clone())), Arc::new(BreakGlass::new(Vec::new()))),
-		db,
-	})
-}
-
-fn now() -> i64 {
-	std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
-}
-
-fn as_client<T>(body: T, scope: &Scope) -> Request<T> {
-	with_client(body, &scope.client, &scope.secret)
-}
-
-fn with_client<T>(body: T, client: &str, secret: &str) -> Request<T> {
-	let mut request = Request::new(body);
-	request.metadata_mut().insert("x-ev-client-id", MetadataValue::try_from(client).unwrap());
-	request.metadata_mut().insert("authorization", MetadataValue::try_from(format!("Bearer {secret}")).unwrap());
-	request
-}
-
-fn as_bridge<T>(body: T) -> Request<T> {
-	let mut request = Request::new(body);
-	request.metadata_mut().insert("authorization", MetadataValue::try_from(format!("Bearer {BRIDGE_TOKEN}")).unwrap());
-	request
-}
-
 impl Fx {
 	/// A scope with one client, its secret set, and a catalog where `admin` holds all three
 	/// permissions and `operator` the two lead ones.
@@ -288,6 +237,56 @@ impl Fx {
 	}
 }
 
+#[derive(Clone)]
+struct Scope {
+	id: String,
+	client: String,
+	secret: String,
+}
+
+impl Scope {
+	fn p(&self, rest: &str) -> String {
+		format!("{}:{rest}", self.id)
+	}
+}
+
+async fn setup() -> Option<Fx> {
+	let db = common::Db::migrated().await?;
+	let pool = db.pool.clone();
+	let callers = ServiceCallers::new(Some(BRIDGE_TOKEN.into()), Arc::new(PgRelyingParties::new(pool.clone())));
+	Some(Fx {
+		users: Arc::new(PgUsers::new(pool.clone())),
+		grants: PgGrants::new(pool.clone()),
+		rp: PgRelyingParties::new(pool.clone()),
+		events: ScopeEvents::new(callers.clone(), Arc::new(PgScopeEvents::new(pool.clone()))),
+		bridge: Bridge::new(pool.clone(), Some(BRIDGE_TOKEN.into())),
+		catalogs: ScopeCatalogs::new(callers, Arc::new(PgScopeCatalogs::new(pool.clone()))),
+		directory: Directory::new(Arc::new(PgUsers::new(pool.clone())), Arc::new(PgGrants::new(pool.clone())), Arc::new(BreakGlass::new(Vec::new()))),
+		db,
+	})
+}
+
+fn now() -> i64 {
+	std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
+fn as_client<T>(body: T, scope: &Scope) -> Request<T> {
+	with_client(body, &scope.client, &scope.secret)
+}
+
+fn with_client<T>(body: T, client: &str, secret: &str) -> Request<T> {
+	let mut request = Request::new(body);
+	request.metadata_mut().insert("x-ev-client-id", MetadataValue::try_from(client).unwrap());
+	request.metadata_mut().insert("authorization", MetadataValue::try_from(format!("Bearer {secret}")).unwrap());
+	request
+}
+
+fn as_bridge<T>(body: T) -> Request<T> {
+	let mut request = Request::new(body);
+	request.metadata_mut().insert("authorization", MetadataValue::try_from(format!("Bearer {BRIDGE_TOKEN}")).unwrap());
+	request
+}
+
 fn refused<T>(result: Result<T, tonic::Status>) -> Code {
 	result.map(drop).expect_err("refused").code()
 }
@@ -356,7 +355,8 @@ async fn a_client_sees_its_scope_and_the_scopes_that_name_it_an_observer_and_not
 		.unwrap()
 		.into_inner();
 	let seen: BTreeSet<String> = page.events.iter().map(|e| e.user_id.clone()).collect();
-	assert!(seen.contains(&in_a.to_string()) && seen.contains(&in_b.to_string()));
+	assert!(seen.contains(&in_a.to_string()));
+	assert!(seen.contains(&in_b.to_string()));
 	assert!(!seen.contains(&in_c.to_string()), "a user of a scope it does not observe is invisible");
 }
 
@@ -424,7 +424,8 @@ async fn member_joined_then_grants_changed_carry_snapshots_and_per_user_sequence
 		.await
 		.unwrap();
 	let member = mine[0].member.as_ref().unwrap();
-	assert!(member.email.ends_with("@scope.example.com") && member.email_verified);
+	assert!(member.email.ends_with("@scope.example.com"));
+	assert!(member.email_verified);
 	assert_eq!(member.lifecycle_sequence, row_version as u64);
 	assert!(!mine[0].auth_subject.is_empty());
 

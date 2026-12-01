@@ -6,6 +6,36 @@ use async_trait::async_trait;
 
 use super::event::Stream;
 
+/// Bookkeeping for the pull engine. Each method is its own unit of work; the engine orders
+/// them so that a crash between two of them re-applies an event rather than losing one.
+#[async_trait]
+pub trait ProjectionStore: Send + Sync {
+	/// The stream's cursor; 0 before the first advance.
+	async fn cursor(&self, stream: Stream) -> Result<i64, StoreError>;
+	/// Move the cursor forward to `to`. Never backwards: a lower `to` is a no-op.
+	async fn advance_cursor(&self, stream: Stream, to: i64) -> Result<(), StoreError>;
+
+	async fn is_applied(&self, event_id: &str) -> Result<bool, StoreError>;
+	/// The highest sequence applied for `key`, if any.
+	async fn sequence(&self, key: &str) -> Result<Option<u64>, StoreError>;
+	/// Record `event_id` as done and raise `key`'s sequence to at least `sequence`,
+	/// atomically. Idempotent.
+	async fn record_applied(&self, stream: Stream, event_id: &str, key: &str, sequence: u64) -> Result<(), StoreError>;
+	/// Raise `key`'s sequence to at least `sequence` without an event of its own — how a
+	/// MEMBER_JOINED marks the lifecycle it already reflects.
+	async fn raise_sequence(&self, key: &str, sequence: u64) -> Result<(), StoreError>;
+
+	/// Idempotent on `(stream, position)`.
+	async fn park(&self, parked: &Parked) -> Result<(), StoreError>;
+	async fn has_parked(&self, key: &str) -> Result<bool, StoreError>;
+	/// `key`'s parked events, oldest position first.
+	async fn parked(&self, key: &str) -> Result<Vec<Parked>, StoreError>;
+	/// Every key with a parked event.
+	async fn parked_keys(&self) -> Result<Vec<String>, StoreError>;
+	async fn parked_count(&self) -> Result<u64, StoreError>;
+	async fn unpark(&self, stream: Stream, position: i64) -> Result<(), StoreError>;
+}
+
 /// Why an event is parked rather than applied. Persisted by [`as_str`](Self::as_str).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ParkReason {
@@ -64,36 +94,6 @@ pub enum StoreError {
 	/// A row this build cannot read back (a stream or reason name it does not know).
 	#[error("projection store: unreadable row: {0}")]
 	Corrupt(String),
-}
-
-/// Bookkeeping for the pull engine. Each method is its own unit of work; the engine orders
-/// them so that a crash between two of them re-applies an event rather than losing one.
-#[async_trait]
-pub trait ProjectionStore: Send + Sync {
-	/// The stream's cursor; 0 before the first advance.
-	async fn cursor(&self, stream: Stream) -> Result<i64, StoreError>;
-	/// Move the cursor forward to `to`. Never backwards: a lower `to` is a no-op.
-	async fn advance_cursor(&self, stream: Stream, to: i64) -> Result<(), StoreError>;
-
-	async fn is_applied(&self, event_id: &str) -> Result<bool, StoreError>;
-	/// The highest sequence applied for `key`, if any.
-	async fn sequence(&self, key: &str) -> Result<Option<u64>, StoreError>;
-	/// Record `event_id` as done and raise `key`'s sequence to at least `sequence`,
-	/// atomically. Idempotent.
-	async fn record_applied(&self, stream: Stream, event_id: &str, key: &str, sequence: u64) -> Result<(), StoreError>;
-	/// Raise `key`'s sequence to at least `sequence` without an event of its own — how a
-	/// MEMBER_JOINED marks the lifecycle it already reflects.
-	async fn raise_sequence(&self, key: &str, sequence: u64) -> Result<(), StoreError>;
-
-	/// Idempotent on `(stream, position)`.
-	async fn park(&self, parked: &Parked) -> Result<(), StoreError>;
-	async fn has_parked(&self, key: &str) -> Result<bool, StoreError>;
-	/// `key`'s parked events, oldest position first.
-	async fn parked(&self, key: &str) -> Result<Vec<Parked>, StoreError>;
-	/// Every key with a parked event.
-	async fn parked_keys(&self) -> Result<Vec<String>, StoreError>;
-	async fn parked_count(&self) -> Result<u64, StoreError>;
-	async fn unpark(&self, stream: Stream, position: i64) -> Result<(), StoreError>;
 }
 
 #[cfg(any(feature = "pg", feature = "sqlite"))]

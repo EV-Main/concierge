@@ -28,6 +28,64 @@ use crate::web::{
 /// Where the form posts: the public path, through the conductor's `/api/auth/*` rewrite.
 const PUBLIC_PATH: &str = "/api/auth/logout/confirm";
 
+/// English first: it is the fallback for any language not listed.
+const WORDS: [Words; 5] = [
+	Words {
+		lang: "en",
+		title: "Sign out of EV Investment",
+		note: "You will be signed out on every EV Investment site in this browser.",
+		button: "Sign out",
+		cancel: "Cancel",
+	},
+	Words {
+		lang: "ru",
+		title: "Выход из EV Investment",
+		note: "Вы выйдете на всех сайтах EV Investment в этом браузере.",
+		button: "Выйти",
+		cancel: "Отмена",
+	},
+	Words {
+		lang: "de",
+		title: "Von EV Investment abmelden",
+		note: "Sie werden auf allen EV-Investment-Seiten in diesem Browser abgemeldet.",
+		button: "Abmelden",
+		cancel: "Abbrechen",
+	},
+	Words {
+		lang: "fr",
+		title: "Se déconnecter d'EV Investment",
+		note: "Vous serez déconnecté de tous les sites EV Investment dans ce navigateur.",
+		button: "Se déconnecter",
+		cancel: "Annuler",
+	},
+	Words {
+		lang: "vi",
+		title: "Đăng xuất khỏi EV Investment",
+		note: "Bạn sẽ được đăng xuất khỏi mọi trang EV Investment trong trình duyệt này.",
+		button: "Đăng xuất",
+		cancel: "Hủy",
+	},
+];
+
+/// Palette from `@evinvest/uikit` `styles/ev.css`: background, card, ink, `--primary`
+/// (the CTA fill, white text) and `--primary-ink` (teal that reads on the dark surfaces).
+/// Hex because this is server-rendered HTML with no token sheet; no font is loaded (CSP),
+/// so Inter is used only where installed.
+pub(super) const STYLE: &str = "\
+:root{color-scheme:dark light;--bg:#070d18;--card:#16233c;--ink:#e6e1d3;--dim:#a9b3c6;--line:#26375c;--cta:#128377;--cta-hover:#2a9d8f;--on-cta:#fff;--link:#2a9d8f}\
+@media(prefers-color-scheme:light){:root{--bg:#eef2f7;--card:#fff;--ink:#0d1526;--dim:#4a5873;--line:#d5dce8;--link:#0f6d63}}\
+*{box-sizing:border-box}\
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}\
+main{width:100%;max-width:420px;padding:32px 24px;background:var(--card);border:1px solid var(--line);border-radius:16px;text-align:center}\
+.brand{margin:0 0 20px;font-size:13px;font-weight:600;letter-spacing:.04em;color:var(--link)}\
+h1{margin:0 0 8px;font-size:22px;line-height:1.3;font-weight:600}\
+p{margin:0 0 24px;color:var(--dim)}\
+button{width:100%;height:48px;border:0;border-radius:10px;background:var(--cta);color:var(--on-cta);font:inherit;font-weight:600;cursor:pointer}\
+button:hover{background:var(--cta-hover)}\
+button:focus-visible,a:focus-visible{outline:2px solid var(--link);outline-offset:2px}\
+a{display:inline-block;margin-top:16px;padding:4px 8px;color:var(--link);text-decoration:none}\
+a:hover{text-decoration:underline}";
+
 #[derive(Deserialize)]
 pub struct PageQuery {
 	return_to: Option<String>,
@@ -104,46 +162,6 @@ struct Words {
 	button: &'static str,
 	cancel: &'static str,
 }
-
-/// English first: it is the fallback for any language not listed.
-const WORDS: [Words; 5] = [
-	Words {
-		lang: "en",
-		title: "Sign out of EV Investment",
-		note: "You will be signed out on every EV Investment site in this browser.",
-		button: "Sign out",
-		cancel: "Cancel",
-	},
-	Words {
-		lang: "ru",
-		title: "Выход из EV Investment",
-		note: "Вы выйдете на всех сайтах EV Investment в этом браузере.",
-		button: "Выйти",
-		cancel: "Отмена",
-	},
-	Words {
-		lang: "de",
-		title: "Von EV Investment abmelden",
-		note: "Sie werden auf allen EV-Investment-Seiten in diesem Browser abgemeldet.",
-		button: "Abmelden",
-		cancel: "Abbrechen",
-	},
-	Words {
-		lang: "fr",
-		title: "Se déconnecter d'EV Investment",
-		note: "Vous serez déconnecté de tous les sites EV Investment dans ce navigateur.",
-		button: "Se déconnecter",
-		cancel: "Annuler",
-	},
-	Words {
-		lang: "vi",
-		title: "Đăng xuất khỏi EV Investment",
-		note: "Bạn sẽ được đăng xuất khỏi mọi trang EV Investment trong trình duyệt này.",
-		button: "Đăng xuất",
-		cancel: "Hủy",
-	},
-];
-
 impl Words {
 	/// The first language in `Accept-Language` we have words for (q-values are not
 	/// weighed: browsers list by preference), else English.
@@ -156,25 +174,6 @@ impl Words {
 			.unwrap_or(&WORDS[0])
 	}
 }
-
-/// Palette from `@evinvest/uikit` `styles/ev.css`: background, card, ink, `--primary`
-/// (the CTA fill, white text) and `--primary-ink` (teal that reads on the dark surfaces).
-/// Hex because this is server-rendered HTML with no token sheet; no font is loaded (CSP),
-/// so Inter is used only where installed.
-pub(super) const STYLE: &str = "\
-:root{color-scheme:dark light;--bg:#070d18;--card:#16233c;--ink:#e6e1d3;--dim:#a9b3c6;--line:#26375c;--cta:#128377;--cta-hover:#2a9d8f;--on-cta:#fff;--link:#2a9d8f}\
-@media(prefers-color-scheme:light){:root{--bg:#eef2f7;--card:#fff;--ink:#0d1526;--dim:#4a5873;--line:#d5dce8;--link:#0f6d63}}\
-*{box-sizing:border-box}\
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}\
-main{width:100%;max-width:420px;padding:32px 24px;background:var(--card);border:1px solid var(--line);border-radius:16px;text-align:center}\
-.brand{margin:0 0 20px;font-size:13px;font-weight:600;letter-spacing:.04em;color:var(--link)}\
-h1{margin:0 0 8px;font-size:22px;line-height:1.3;font-weight:600}\
-p{margin:0 0 24px;color:var(--dim)}\
-button{width:100%;height:48px;border:0;border-radius:10px;background:var(--cta);color:var(--on-cta);font:inherit;font-weight:600;cursor:pointer}\
-button:hover{background:var(--cta-hover)}\
-button:focus-visible,a:focus-visible{outline:2px solid var(--link);outline-offset:2px}\
-a{display:inline-block;margin-top:16px;padding:4px 8px;color:var(--link);text-decoration:none}\
-a:hover{text-decoration:underline}";
 
 /// The confirmation page. `csrf` and `target` arrive already escaped; `target` has passed
 /// [`return_target`], so it is as safe a Cancel link as it is a redirect.
@@ -219,7 +218,7 @@ fn origin_of(target: &str) -> &str {
 /// still bars scripts, images and fonts). `form-action` names `target`, a CSP source, beside `'self'` because browsers
 /// enforce it on the redirect that answers the form, not only on the form's own action.
 pub(super) fn guarded(target: &str) -> [(header::HeaderName, HeaderValue); 4] {
-	let csp = format!("default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {}; frame-ancestors 'none'", target);
+	let csp = format!("default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {target}; frame-ancestors 'none'");
 	[
 		(
 			header::CONTENT_SECURITY_POLICY,

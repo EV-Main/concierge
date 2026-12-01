@@ -111,16 +111,6 @@ pub enum StepupError {
 	Mismatch(&'static str),
 }
 
-pub(crate) fn hex32(bytes: &[u8; 32]) -> String {
-	const DIGITS: &[u8; 16] = b"0123456789abcdef";
-	let mut out = String::with_capacity(64);
-	for b in bytes {
-		out.push(DIGITS[(b >> 4) as usize] as char);
-		out.push(DIGITS[(b & 0x0f) as usize] as char);
-	}
-	out
-}
-
 /// Parse the 64-hex-character form of an intent hash (lowercase only, so one operation
 /// has one spelling).
 pub fn parse_intent_hash(raw: &str) -> Option<[u8; 32]> {
@@ -180,6 +170,16 @@ pub fn verify_stepup_proof(token: &str, cache: &JwksCache, issuer: &str, expecte
 		return Err(StepupError::Mismatch("assurance"));
 	}
 	Ok(claims)
+}
+
+pub(crate) fn hex32(bytes: &[u8; 32]) -> String {
+	const DIGITS: &[u8; 16] = b"0123456789abcdef";
+	let mut out = String::with_capacity(64);
+	for b in bytes {
+		out.push(DIGITS[(b >> 4) as usize] as char);
+		out.push(DIGITS[(b & 0x0f) as usize] as char);
+	}
+	out
 }
 
 #[cfg(test)]

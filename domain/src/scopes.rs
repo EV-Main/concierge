@@ -82,11 +82,6 @@ pub fn is_sign_in_origin(raw: &str) -> bool {
 		.is_some_and(|labels| labels.split('.').all(is_dns_label))
 }
 
-fn is_dns_label(label: &str) -> bool {
-	let bytes = label.as_bytes();
-	(1..=63).contains(&bytes.len()) && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-') && bytes.first() != Some(&b'-') && bytes.last() != Some(&b'-')
-}
-
 /// A path an OAuth `returnTo` may name: `/`, or non-empty segments of URL path
 /// characters with no trailing slash. No query and no fragment, because the target is
 /// matched byte for byte and a query would make every registered path a prefix.
@@ -98,6 +93,11 @@ pub fn is_return_path(raw: &str) -> bool {
 		return false;
 	};
 	rest.split('/').all(|segment| !segment.is_empty() && segment.bytes().all(is_path_byte))
+}
+
+fn is_dns_label(label: &str) -> bool {
+	let bytes = label.as_bytes();
+	(1..=63).contains(&bytes.len()) && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-') && bytes.first() != Some(&b'-') && bytes.last() != Some(&b'-')
 }
 
 fn is_path_byte(b: u8) -> bool {

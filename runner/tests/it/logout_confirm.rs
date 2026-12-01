@@ -1,14 +1,14 @@
 //! `/auth/logout/confirm`: the page a scope's host sends the browser to so that signing
 //! out there ends the `evinvest.ltd` session too.
 
-use crate::common;
-
 use axum::{
 	body::Body,
 	http::{HeaderMap, Method, Request, StatusCode, header},
 };
 use common::web::{Browser, INVEST, ORIGIN, Surface, address, surface};
 use tower::ServiceExt;
+
+use crate::common;
 
 macro_rules! fixture {
 	() => {
@@ -151,16 +151,18 @@ async fn the_page_carries_the_sessions_token_and_never_one_from_the_link() {
 	assert_eq!(shown.hidden("return_to"), invest_landing());
 	assert!(!shown.html.contains("attacker-chosen"));
 	let csp = shown.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
-	assert!(
-		csp.starts_with("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'") && csp.contains("frame-ancestors 'none'"),
-		"{csp}"
-	);
+	assert!(csp.starts_with("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"), "{csp}");
+	assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
 	assert_eq!(shown.headers[header::X_FRAME_OPTIONS], "DENY");
 	assert_eq!(shown.headers[header::CACHE_CONTROL], "no-store");
-	assert!(!shown.html.contains("<script") && !shown.html.contains("src="), "the page loads nothing");
-	assert!(!csp.contains("script-src") && !csp.contains("img-src"), "only styles are opened up: {csp}");
-	assert!(shown.html.contains("<form method=\"post\" action=\"/api/auth/logout/confirm\">") && shown.html.contains("<button type=\"submit\">Sign out</button>"));
-	assert!(shown.html.contains("<style>") && shown.html.contains("EV Investment"), "the page is styled and named");
+	assert!(!shown.html.contains("<script"), "the page loads nothing");
+	assert!(!shown.html.contains("src="), "the page loads nothing");
+	assert!(!csp.contains("script-src"), "only styles are opened up: {csp}");
+	assert!(!csp.contains("img-src"), "only styles are opened up: {csp}");
+	assert!(shown.html.contains("<form method=\"post\" action=\"/api/auth/logout/confirm\">"));
+	assert!(shown.html.contains("<button type=\"submit\">Sign out</button>"));
+	assert!(shown.html.contains("<style>"), "the page is styled and named");
+	assert!(shown.html.contains("EV Investment"), "the page is styled and named");
 	assert!(
 		shown.html.contains(&format!("<a href=\"{}\">Cancel</a>", invest_landing())),
 		"Cancel goes back to the checked return_to"
@@ -191,11 +193,8 @@ async fn the_page_follows_accept_language() {
 	for (asked, lang, button) in [("ru-RU,ru;q=0.9,en;q=0.5", "ru", "Выйти"), ("de", "de", "Abmelden"), ("ja", "en", "Sign out")] {
 		let request = Request::builder().method(Method::GET).uri(&uri).header(header::ACCEPT_LANGUAGE, asked);
 		let shown = send(&fx, request, Body::empty(), &mut browser).await;
-		assert!(
-			shown.html.contains(&format!("<html lang=\"{lang}\"")) && shown.html.contains(&format!(">{button}</button>")),
-			"{asked}: {}",
-			shown.html
-		);
+		assert!(shown.html.contains(&format!("<html lang=\"{lang}\"")), "{asked}: {}", shown.html);
+		assert!(shown.html.contains(&format!(">{button}</button>")), "{asked}: {}", shown.html);
 		assert_eq!(shown.headers[header::VARY], "accept-language");
 	}
 }

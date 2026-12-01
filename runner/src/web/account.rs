@@ -45,26 +45,9 @@ const NO_STORE: [(HeaderName, &str); 2] = [(header::CACHE_CONTROL, "no-store"), 
 /// after it, beside the cookies the read rotated or cleared.
 type Read = Result<(CookieJar, [(HeaderName, &'static str); 2], Result<Json<Value>, Refusal>), Refusal>;
 
-/// A read's answer and the cookies that go with it: rotated, or — when the gate found the
-/// session over — the session closed and its cookies cleared.
-async fn read_answer(st: &super::Inner, jar: CookieJar, caller: Caller, answer: Result<Json<Value>, Denied>) -> Read {
-	match answer {
-		Ok(body) => Ok((caller.refreshed(st, jar), NO_STORE, Ok(body))),
-		Err(Denied::Other(refusal)) => Ok((caller.refreshed(st, jar), NO_STORE, Err(refusal))),
-		Err(Denied::SessionOver(refusal)) => Ok((end_session(st, jar).await, NO_STORE, Err(refusal))),
-	}
-}
-
-fn unauthenticated() -> Refusal {
-	Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated")
-}
-
-async fn reader(st: &super::Inner, jar: &CookieJar) -> Result<Caller, Refusal> {
-	session_user(st, jar)
-		.await
-		.map_err(|_| internal("account: session store failed", "unavailable"))?
-		.ok_or_else(unauthenticated)
-}
+/// `?all=1` asks for the summary inbox. Taken as raw pairs rather than a struct so a
+/// repeated `all` is this route's JSON refusal, not the extractor's plain-text 400.
+type ViewQuery = Vec<(String, String)>;
 
 /// `GET /auth/me` — the first-party `GetMe` minus everything an identity document holds:
 /// no legal name, phone, birth date, nationality, tax residence or address. The level is
@@ -85,43 +68,6 @@ pub async fn me(State(st): State<WebState>, jar: CookieJar) -> Read {
 		}))
 	});
 	read_answer(st, jar, caller, answer).await
-}
-
-/// `?all=1` asks for the summary inbox. Taken as raw pairs rather than a struct so a
-/// repeated `all` is this route's JSON refusal, not the extractor's plain-text 400.
-type ViewQuery = Vec<(String, String)>;
-
-/// The inbox a request on the notification routes is answered from. The summary is served
-/// on `PUBLIC_ORIGIN` only, to a PERSISTED seat holding the permission: break-glass
-/// elevation opens the console, not everyone's notifications.
-async fn inbox_view(st: &super::Inner, headers: &HeaderMap, query: &ViewQuery, user: &User) -> Result<InboxView, Refusal> {
-	let forbidden = || Refusal::new(StatusCode::FORBIDDEN, "forbidden");
-	let mut all = query.iter().filter(|(key, _)| key == "all").map(|(_, value)| value.as_str());
-	let summary = match (all.next(), all.next()) {
-		(None | Some("0" | "false"), None) => false,
-		(Some("1" | "true"), None) => true,
-		_ => return Err(Refusal::new(StatusCode::BAD_REQUEST, "invalid_view")),
-	};
-	let not_allowed = || Refusal::new(StatusCode::FORBIDDEN, "origin_not_allowed");
-	let origin = headers.get(header::ORIGIN).map(|v| v.to_str().map_err(|_| not_allowed())).transpose()?;
-	let scope = match origin {
-		None => None,
-		Some(origin) if origin == st.public_origin => None,
-		Some(origin) => {
-			let allowlist = st.allowlist.current();
-			let (id, namespace) = allowlist.origins.scope_of(origin).ok_or_else(not_allowed)?;
-			Some((id.to_owned(), namespace.to_owned()))
-		}
-	};
-	match (scope, summary) {
-		(Some(_), true) => Err(forbidden()),
-		(Some((id, namespace)), false) => InboxView::of_scope(st.notifications.as_ref(), &id, &namespace, user.id().raw())
-			.await
-			.map_err(|e| internal("notification settings: scope membership not read", e)),
-		(None, true) if user.role().may(NotificationPermission::ReadAll) => Ok(InboxView::All),
-		(None, true) => Err(forbidden()),
-		(None, false) => Ok(InboxView::Platform),
-	}
 }
 
 /// `GET /auth/notifications/settings` — written nowhere: an account that never touched
@@ -227,4 +173,58 @@ pub async fn set_topic(State(st): State<WebState>, Query(query): Query<ViewQuery
 	}
 	.await;
 	Ok((caller.refreshed(st, jar), answer))
+}
+
+/// A read's answer and the cookies that go with it: rotated, or — when the gate found the
+/// session over — the session closed and its cookies cleared.
+async fn read_answer(st: &super::Inner, jar: CookieJar, caller: Caller, answer: Result<Json<Value>, Denied>) -> Read {
+	match answer {
+		Ok(body) => Ok((caller.refreshed(st, jar), NO_STORE, Ok(body))),
+		Err(Denied::Other(refusal)) => Ok((caller.refreshed(st, jar), NO_STORE, Err(refusal))),
+		Err(Denied::SessionOver(refusal)) => Ok((end_session(st, jar).await, NO_STORE, Err(refusal))),
+	}
+}
+
+fn unauthenticated() -> Refusal {
+	Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated")
+}
+
+async fn reader(st: &super::Inner, jar: &CookieJar) -> Result<Caller, Refusal> {
+	session_user(st, jar)
+		.await
+		.map_err(|_| internal("account: session store failed", "unavailable"))?
+		.ok_or_else(unauthenticated)
+}
+
+/// The inbox a request on the notification routes is answered from. The summary is served
+/// on `PUBLIC_ORIGIN` only, to a PERSISTED seat holding the permission: break-glass
+/// elevation opens the console, not everyone's notifications.
+async fn inbox_view(st: &super::Inner, headers: &HeaderMap, query: &ViewQuery, user: &User) -> Result<InboxView, Refusal> {
+	let forbidden = || Refusal::new(StatusCode::FORBIDDEN, "forbidden");
+	let mut all = query.iter().filter(|(key, _)| key == "all").map(|(_, value)| value.as_str());
+	let summary = match (all.next(), all.next()) {
+		(None | Some("0" | "false"), None) => false,
+		(Some("1" | "true"), None) => true,
+		_ => return Err(Refusal::new(StatusCode::BAD_REQUEST, "invalid_view")),
+	};
+	let not_allowed = || Refusal::new(StatusCode::FORBIDDEN, "origin_not_allowed");
+	let origin = headers.get(header::ORIGIN).map(|v| v.to_str().map_err(|_| not_allowed())).transpose()?;
+	let scope = match origin {
+		None => None,
+		Some(origin) if origin == st.public_origin => None,
+		Some(origin) => {
+			let allowlist = st.allowlist.current();
+			let (id, namespace) = allowlist.origins.scope_of(origin).ok_or_else(not_allowed)?;
+			Some((id.to_owned(), namespace.to_owned()))
+		}
+	};
+	match (scope, summary) {
+		(Some(_), true) => Err(forbidden()),
+		(Some((id, namespace)), false) => InboxView::of_scope(st.notifications.as_ref(), &id, &namespace, user.id().raw())
+			.await
+			.map_err(|e| internal("notification settings: scope membership not read", e)),
+		(None, true) if user.role().may(NotificationPermission::ReadAll) => Ok(InboxView::All),
+		(None, true) => Err(forbidden()),
+		(None, false) => Ok(InboxView::Platform),
+	}
 }

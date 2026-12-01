@@ -4,9 +4,13 @@
 //! REAL Postgres: each kind end to end, and the invariants that make them safe to hand the
 //! seats to (`docs/SCOPES-AND-APPROVALS.md` §5.3).
 
-use std::sync::{
-	Arc,
-	atomic::{AtomicI64, Ordering},
+use std::{
+	collections::BTreeMap,
+	path::Path,
+	sync::{
+		Arc,
+		atomic::{AtomicI64, Ordering},
+	},
 };
 
 use concierge::{
@@ -39,67 +43,6 @@ struct Fx {
 	repo: Arc<PgApprovals>,
 	clock: Arc<AtomicI64>,
 }
-
-async fn setup() -> Option<Fx> {
-	let db = common::Db::migrated().await?;
-	let pool = db.pool.clone();
-	let users = Arc::new(PgUsers::new(pool.clone()));
-	let catalogs = Arc::new(PgScopeCatalogs::new(pool.clone()));
-	let clock = Arc::new(AtomicI64::new(T0));
-	let repo = Arc::new(PgApprovals::with_fixed_time(pool.clone(), clock.clone()));
-	Some(Fx {
-		people: Approvals::new(users.clone(), Arc::new(BreakGlass::new(Vec::new())), repo.clone(), catalogs),
-		repo,
-		users,
-		db,
-		clock,
-	})
-}
-
-fn as_user<T>(id: UserId, inner: T) -> Request<T> {
-	let mut request = Request::new(inner);
-	request.extensions_mut().insert(Claims {
-		sub: id.to_string(),
-		iss: "https://auth.concierge.ev".into(),
-		aud: "concierge".into(),
-		exp: u64::MAX,
-		iat: 0,
-		typ: TokenType::Access,
-		jti: None,
-		token_version: 0,
-		auth_time: None,
-	});
-	request
-}
-
-fn state(approval: &Approval) -> ApprovalState {
-	ApprovalState::try_from(approval.state).unwrap()
-}
-
-/// The decisions, named for the RPC that opens each.
-#[derive(Clone, Copy, Debug)]
-enum Decision {
-	Admit,
-	Remove,
-	Suspend,
-	Reinstate,
-	Admin,
-	ResetSecondFactor,
-}
-
-impl Decision {
-	fn kind(self) -> &'static str {
-		match self {
-			Self::Admit => "concierge:owner_admission",
-			Self::Remove => "concierge:owner_removal",
-			Self::Suspend => "concierge:user_suspension",
-			Self::Reinstate => "concierge:user_reinstatement",
-			Self::Admin => "concierge:admin_admission",
-			Self::ResetSecondFactor => "concierge:second_factor_reset",
-		}
-	}
-}
-
 impl Fx {
 	fn at(&self, now: i64) {
 		self.clock.store(now, Ordering::SeqCst);
@@ -244,6 +187,66 @@ impl Fx {
 			.await
 			.expect("a platform policy change opens")
 			.into_inner()
+	}
+}
+
+async fn setup() -> Option<Fx> {
+	let db = common::Db::migrated().await?;
+	let pool = db.pool.clone();
+	let users = Arc::new(PgUsers::new(pool.clone()));
+	let catalogs = Arc::new(PgScopeCatalogs::new(pool.clone()));
+	let clock = Arc::new(AtomicI64::new(T0));
+	let repo = Arc::new(PgApprovals::with_fixed_time(pool.clone(), clock.clone()));
+	Some(Fx {
+		people: Approvals::new(users.clone(), Arc::new(BreakGlass::new(Vec::new())), repo.clone(), catalogs),
+		repo,
+		users,
+		db,
+		clock,
+	})
+}
+
+fn as_user<T>(id: UserId, inner: T) -> Request<T> {
+	let mut request = Request::new(inner);
+	request.extensions_mut().insert(Claims {
+		sub: id.to_string(),
+		iss: "https://auth.concierge.ev".into(),
+		aud: "concierge".into(),
+		exp: u64::MAX,
+		iat: 0,
+		typ: TokenType::Access,
+		jti: None,
+		token_version: 0,
+		auth_time: None,
+	});
+	request
+}
+
+fn state(approval: &Approval) -> ApprovalState {
+	ApprovalState::try_from(approval.state).unwrap()
+}
+
+/// The decisions, named for the RPC that opens each.
+#[derive(Clone, Copy, Debug)]
+enum Decision {
+	Admit,
+	Remove,
+	Suspend,
+	Reinstate,
+	Admin,
+	ResetSecondFactor,
+}
+
+impl Decision {
+	fn kind(self) -> &'static str {
+		match self {
+			Self::Admit => "concierge:owner_admission",
+			Self::Remove => "concierge:owner_removal",
+			Self::Suspend => "concierge:user_suspension",
+			Self::Reinstate => "concierge:user_reinstatement",
+			Self::Admin => "concierge:admin_admission",
+			Self::ResetSecondFactor => "concierge:second_factor_reset",
+		}
 	}
 }
 
@@ -821,8 +824,8 @@ async fn a_break_glass_operator_holds_no_seat_in_any_decision() {
 /// rollout, so a trigger would fail closed on paths nobody changed.)
 #[test]
 fn nothing_else_writes_the_owner_seat() {
-	let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-	let mut found: std::collections::BTreeMap<&str, Vec<String>> = std::collections::BTreeMap::new();
+	let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+	let mut found: BTreeMap<&str, Vec<String>> = BTreeMap::new();
 	let mut stack = vec![src.clone()];
 	while let Some(dir) = stack.pop() {
 		for entry in std::fs::read_dir(&dir).unwrap() {
@@ -857,7 +860,7 @@ fn nothing_else_writes_the_owner_seat() {
 
 #[test]
 fn the_raw_role_writer_exists_only_for_tests() {
-	let ports = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ports.rs")).unwrap();
+	let ports = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ports.rs")).unwrap();
 	let at = ports.find("async fn set_role(").expect("the port declares it");
 	assert!(
 		ports[..at].trim_end().ends_with("#[cfg(feature = \"test-support\")]"),

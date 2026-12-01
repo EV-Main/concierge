@@ -48,6 +48,13 @@ const ACCOUNT_PAGE: &str = "account.html";
 const SHORT_CACHE: &str = "public, max-age=300";
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
+/// What a page here may load: its own bundles and the plane's routes, Turnstile (a mailed
+/// code and a password ask for a human), and the inline `<style>` the elements insert
+/// and the `style` attributes React writes — hence `'unsafe-inline'` for styles, never for
+/// scripts. `data:` images are the tokens' inline brand mark.
+const PAGE_CSP: &str = "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; \
+	style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; object-src 'none'; form-action 'none'; frame-ancestors 'none'";
+
 pub struct MfeAssets {
 	root: PathBuf,
 	files: ServeDir,
@@ -127,13 +134,6 @@ async fn serve(State(assets): State<Arc<MfeAssets>>, UrlPath(path): UrlPath<Stri
 		None => StatusCode::NOT_FOUND.into_response(),
 	}
 }
-
-/// What a page here may load: its own bundles and the plane's routes, Turnstile (a mailed
-/// code and a password ask for a human), and the inline `<style>` the elements insert
-/// and the `style` attributes React writes — hence `'unsafe-inline'` for styles, never for
-/// scripts. `data:` images are the tokens' inline brand mark.
-const PAGE_CSP: &str = "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; \
-	style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; object-src 'none'; form-action 'none'; frame-ancestors 'none'";
 
 fn describe(mut response: Response, name: &str) -> Response {
 	let status = response.status();

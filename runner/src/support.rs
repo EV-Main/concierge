@@ -42,11 +42,6 @@ pub fn authenticate_service<T>(expected: Option<&Arc<str>>, request: &Request<T>
 	}
 }
 
-pub(crate) fn bearer_token<T>(request: &Request<T>) -> Option<String> {
-	let value = request.metadata().get("authorization")?.to_str().ok()?;
-	value.strip_prefix("Bearer ").map(str::to_owned)
-}
-
 /// One page of a pull stream a caller reads through a filter
 /// (`docs/SCOPES-AND-APPROVALS.md` §4.2). `scanned` is `(position, visible, row)`, oldest
 /// first. The cursor is the MAXIMUM POSITION SCANNED: past rows the caller may not see, so
@@ -66,6 +61,11 @@ pub fn filtered_page<T>(scanned: impl IntoIterator<Item = (i64, bool, T)>, after
 		}
 	}
 	(page, next)
+}
+
+pub(crate) fn bearer_token<T>(request: &Request<T>) -> Option<String> {
+	let value = request.metadata().get("authorization")?.to_str().ok()?;
+	value.strip_prefix("Bearer ").map(str::to_owned)
 }
 
 #[cfg(test)]

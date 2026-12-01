@@ -1,8 +1,6 @@
 //! The sign-in methods this plane checks itself, driven through the web router the
 //! conductor reaches: emailed codes (and, beside them, passwords and verify-later).
 
-use crate::common;
-
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -29,58 +27,17 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use crate::common;
+
 const ORIGIN: &str = "https://evinvest.test";
+
+const PASSWORD: &str = "correct horse battery";
 
 struct Fx {
 	router: Router,
 	db: common::Db,
 	users: Arc<PgUsers>,
 }
-
-async fn setup() -> Option<Fx> {
-	let db = common::Db::migrated().await?;
-	let pool = db.pool.clone();
-	let users = Arc::new(PgUsers::new(pool.clone()));
-	let auth = common::signing_auth(users.clone()).await;
-	let state = web::WebState::try_new(
-		auth,
-		ORIGIN.to_string(),
-		false,
-		common::sign_in_with_turnstile(&pool, &common::stub_turnstile().await),
-		KycDeps {
-			users: users.clone(),
-			cases: Arc::new(PgKycCases::new(pool.clone())),
-			notifications: Arc::new(PgNotifications::new(pool.clone())),
-			governance: Arc::new(PgGovernance::new(pool.clone())),
-			provider: None,
-			support_email: "support@evinvest.test".into(),
-			case_ttl_secs: 86_400,
-		},
-		None,
-	)
-	.await
-	.expect("build the web state");
-	Some(Fx {
-		router: web::router(state),
-		db,
-		users,
-	})
-}
-
-macro_rules! fixture {
-	() => {
-		match setup().await {
-			Some(fx) => fx,
-			None => return,
-		}
-	};
-}
-
-struct Answer {
-	status: StatusCode,
-	body: Value,
-}
-
 impl Fx {
 	async fn post_from(&self, origin: &str, path: &str, body: Value, browser: &mut Browser) -> Answer {
 		let mut request = Request::post(path).header(header::CONTENT_TYPE, "application/json").header(header::ORIGIN, origin);
@@ -137,6 +94,130 @@ impl Fx {
 		let response = self.router.clone().oneshot(request).await.unwrap();
 		serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap()
 	}
+
+	async fn sign_up(&self, email: &str, password: &str, verify: bool, browser: &mut Browser) -> Answer {
+		self.post(
+			"/auth/password/signup",
+			json!({ "email": email, "password": password, "verify": verify, "turnstileToken": "human" }),
+			browser,
+		)
+		.await
+	}
+
+	async fn password_sign_in(&self, identifier: &str, password: &str, browser: &mut Browser) -> Answer {
+		self.post(
+			"/auth/password/signin",
+			json!({ "identifier": identifier, "password": password, "turnstileToken": "human" }),
+			browser,
+		)
+		.await
+	}
+
+	async fn request_verification(&self, turnstile: &str, browser: &mut Browser) -> Answer {
+		self.post("/auth/email/verify/request", json!({ "turnstileToken": turnstile }), browser).await
+	}
+
+	/// Mail the signed-in account a verification code and read it back.
+	async fn verification_code(&self, browser: &mut Browser) -> String {
+		let answer = self.request_verification("human", browser).await;
+		assert_eq!(answer.body, json!({ "ok": true }));
+		let email = self.session(browser).await["user"]["email"].as_str().unwrap().to_owned();
+		self.mailed_code(&email).await
+	}
+
+	async fn methods(&self, browser: &Browser) -> Value {
+		let request = Request::get("/auth/methods").header(header::COOKIE, browser.header()).body(Body::empty()).unwrap();
+		let response = self.router.clone().oneshot(request).await.unwrap();
+		serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap()
+	}
+
+	/// Any request as `browser` sends it from this plane's origin, the CSRF header included.
+	async fn send(&self, method: Method, path: &str, body: Option<Value>, extra: &[(&str, &str)], browser: &mut Browser) -> Answer {
+		let mut request = Request::builder().method(method).uri(path).header(header::ORIGIN, ORIGIN);
+		if !browser.cookies.is_empty() {
+			request = request.header(header::COOKIE, browser.header());
+		}
+		if let Some(csrf) = browser.get("ev_csrf") {
+			request = request.header("x-ev-csrf", csrf);
+		}
+		for (name, value) in extra {
+			request = request.header(*name, *value);
+		}
+		if body.is_some() {
+			request = request.header(header::CONTENT_TYPE, "application/json");
+		}
+		let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+		let response = self.router.clone().oneshot(request.body(body).unwrap()).await.unwrap();
+		browser.absorb(response.headers());
+		let status = response.status();
+		let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+		Answer {
+			status,
+			body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+		}
+	}
+
+	async fn user_id(&self, email: &str) -> Uuid {
+		sqlx::query_scalar("SELECT id FROM users WHERE email = $1 ORDER BY created_at DESC LIMIT 1")
+			.bind(email)
+			.fetch_one(&self.db.pool)
+			.await
+			.unwrap()
+	}
+
+	/// Move every code queued for `email` out of the send window, keeping it inside the day.
+	async fn age_codes(&self, email: &str) {
+		sqlx::query("UPDATE email_codes SET created_at = created_at - $2 WHERE email = $1")
+			.bind(email)
+			.bind(CODE_SEND_WINDOW_SECS + 1)
+			.execute(&self.db.pool)
+			.await
+			.unwrap();
+	}
+}
+
+async fn setup() -> Option<Fx> {
+	let db = common::Db::migrated().await?;
+	let pool = db.pool.clone();
+	let users = Arc::new(PgUsers::new(pool.clone()));
+	let auth = common::signing_auth(users.clone()).await;
+	let state = web::WebState::try_new(
+		auth,
+		ORIGIN.to_string(),
+		false,
+		common::sign_in_with_turnstile(&pool, &common::stub_turnstile().await),
+		KycDeps {
+			users: users.clone(),
+			cases: Arc::new(PgKycCases::new(pool.clone())),
+			notifications: Arc::new(PgNotifications::new(pool.clone())),
+			governance: Arc::new(PgGovernance::new(pool.clone())),
+			provider: None,
+			support_email: "support@evinvest.test".into(),
+			case_ttl_secs: 86_400,
+		},
+		None,
+	)
+	.await
+	.expect("build the web state");
+	Some(Fx {
+		router: web::router(state),
+		db,
+		users,
+	})
+}
+
+macro_rules! fixture {
+	() => {
+		match setup().await {
+			Some(fx) => fx,
+			None => return,
+		}
+	};
+}
+
+struct Answer {
+	status: StatusCode,
+	body: Value,
 }
 
 fn wrong(code: &str) -> String {
@@ -150,7 +231,9 @@ async fn a_code_signs_a_new_address_into_a_new_verified_account() {
 	let mut browser = Browser::default();
 	let answer = fx.sign_in_with_code(&email, &mut browser).await;
 	assert_eq!((answer.status, answer.body), (StatusCode::OK, json!({ "ok": true })));
-	assert!(browser.get("ev_session").is_some() && browser.get("ev_access").is_some() && browser.get("ev_csrf").is_some());
+	assert!(browser.get("ev_session").is_some());
+	assert!(browser.get("ev_access").is_some());
+	assert!(browser.get("ev_csrf").is_some());
 
 	let session = fx.session(&browser).await;
 	assert_eq!(session["authenticated"], true);
@@ -279,7 +362,7 @@ async fn the_code_leaves_in_a_mail_and_not_in_the_table() {
 	let outbox = Outbox::default();
 	let cfg = DispatcherConfig {
 		mail_from: "EV <noreply@evinvest.test>".into(),
-		notice_links: std::sync::Arc::new(concierge::notice_link::NoticeLinkBases::cabinet_only(&format!("{ORIGIN}/cabinet"))),
+		notice_links: Arc::new(concierge::notice_link::NoticeLinkBases::cabinet_only(&format!("{ORIGIN}/cabinet"))),
 		public_origin: ORIGIN.into(),
 		approvals_url: format!("{ORIGIN}/admin/approvals"),
 		daily_budget: i64::MAX,
@@ -288,7 +371,8 @@ async fn the_code_leaves_in_a_mail_and_not_in_the_table() {
 	while drain_once(&PgNotifications::new(fx.db.pool.clone()), &outbox, &cfg).await > 0 {}
 
 	let sent = outbox.0.lock().unwrap().iter().find(|m| m.to == email).cloned().expect("the code mail was sent");
-	assert!(sent.subject.contains(&code) && sent.text.contains(&code));
+	assert!(sent.subject.contains(&code));
+	assert!(sent.text.contains(&code));
 	assert!(sent.unsubscribe_url.is_empty(), "nobody unsubscribes from their own sign-in code");
 	let stored: Option<Value> = sqlx::query_scalar("SELECT payload FROM notification_deliveries WHERE kind = 'email_code' AND recipient = $1")
 		.bind(&email)
@@ -297,46 +381,6 @@ async fn the_code_leaves_in_a_mail_and_not_in_the_table() {
 		.unwrap();
 	assert!(stored.is_none(), "the plaintext is struck once the mail is out");
 }
-
-impl Fx {
-	async fn sign_up(&self, email: &str, password: &str, verify: bool, browser: &mut Browser) -> Answer {
-		self.post(
-			"/auth/password/signup",
-			json!({ "email": email, "password": password, "verify": verify, "turnstileToken": "human" }),
-			browser,
-		)
-		.await
-	}
-
-	async fn password_sign_in(&self, identifier: &str, password: &str, browser: &mut Browser) -> Answer {
-		self.post(
-			"/auth/password/signin",
-			json!({ "identifier": identifier, "password": password, "turnstileToken": "human" }),
-			browser,
-		)
-		.await
-	}
-
-	async fn request_verification(&self, turnstile: &str, browser: &mut Browser) -> Answer {
-		self.post("/auth/email/verify/request", json!({ "turnstileToken": turnstile }), browser).await
-	}
-
-	/// Mail the signed-in account a verification code and read it back.
-	async fn verification_code(&self, browser: &mut Browser) -> String {
-		let answer = self.request_verification("human", browser).await;
-		assert_eq!(answer.body, json!({ "ok": true }));
-		let email = self.session(browser).await["user"]["email"].as_str().unwrap().to_owned();
-		self.mailed_code(&email).await
-	}
-
-	async fn methods(&self, browser: &Browser) -> Value {
-		let request = Request::get("/auth/methods").header(header::COOKIE, browser.header()).body(Body::empty()).unwrap();
-		let response = self.router.clone().oneshot(request).await.unwrap();
-		serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap()
-	}
-}
-
-const PASSWORD: &str = "correct horse battery";
 
 #[tokio::test]
 async fn a_password_account_works_unverified_and_verifies_later() {
@@ -503,52 +547,6 @@ async fn the_session_states_a_guests_permissions_and_then_the_seats() {
 	let held: Vec<&str> = session["permissions"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
 	assert_eq!(held, domain::authz::Role::Investor.permissions());
 	assert!(held.contains(&"concierge:self:profile"), "an account holds its own record");
-}
-
-impl Fx {
-	/// Any request as `browser` sends it from this plane's origin, the CSRF header included.
-	async fn send(&self, method: Method, path: &str, body: Option<Value>, extra: &[(&str, &str)], browser: &mut Browser) -> Answer {
-		let mut request = Request::builder().method(method).uri(path).header(header::ORIGIN, ORIGIN);
-		if !browser.cookies.is_empty() {
-			request = request.header(header::COOKIE, browser.header());
-		}
-		if let Some(csrf) = browser.get("ev_csrf") {
-			request = request.header("x-ev-csrf", csrf);
-		}
-		for (name, value) in extra {
-			request = request.header(*name, *value);
-		}
-		if body.is_some() {
-			request = request.header(header::CONTENT_TYPE, "application/json");
-		}
-		let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
-		let response = self.router.clone().oneshot(request.body(body).unwrap()).await.unwrap();
-		browser.absorb(response.headers());
-		let status = response.status();
-		let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
-		Answer {
-			status,
-			body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-		}
-	}
-
-	async fn user_id(&self, email: &str) -> Uuid {
-		sqlx::query_scalar("SELECT id FROM users WHERE email = $1 ORDER BY created_at DESC LIMIT 1")
-			.bind(email)
-			.fetch_one(&self.db.pool)
-			.await
-			.unwrap()
-	}
-
-	/// Move every code queued for `email` out of the send window, keeping it inside the day.
-	async fn age_codes(&self, email: &str) {
-		sqlx::query("UPDATE email_codes SET created_at = created_at - $2 WHERE email = $1")
-			.bind(email)
-			.bind(CODE_SEND_WINDOW_SECS + 1)
-			.execute(&self.db.pool)
-			.await
-			.unwrap();
-	}
 }
 
 #[tokio::test]

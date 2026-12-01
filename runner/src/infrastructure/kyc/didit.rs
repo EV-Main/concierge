@@ -75,6 +75,22 @@ impl DiditKyc {
 	}
 }
 
+/// Sign a body the way Didit signs `X-Signature-V2` — over the canonicalised form.
+///
+/// `None` for a body that is not JSON, which has no canonical form to sign.
+pub fn sign_body_v2(secret: &str, body: &[u8]) -> Option<String> {
+	canonical_v2(body).map(|canonical| sign_body(secret, canonical.as_bytes()))
+}
+
+/// Sign a body the way Didit signs `X-Signature` — over the raw bytes. The stub
+/// adapter's session flow and the tests both need to produce a delivery this module will
+/// accept.
+pub fn sign_body(secret: &str, body: &[u8]) -> String {
+	let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).expect("HMAC accepts a key of any length");
+	mac.update(body);
+	hex_lower(&mac.finalize().into_bytes())
+}
+
 #[derive(Deserialize)]
 struct SessionResponse {
 	session_id: String,
@@ -318,22 +334,6 @@ pub(super) fn hex_lower(bytes: &[u8]) -> String {
 		let _ = write!(out, "{b:02x}");
 		out
 	})
-}
-
-/// Sign a body the way Didit signs `X-Signature-V2` — over the canonicalised form.
-///
-/// `None` for a body that is not JSON, which has no canonical form to sign.
-pub fn sign_body_v2(secret: &str, body: &[u8]) -> Option<String> {
-	canonical_v2(body).map(|canonical| sign_body(secret, canonical.as_bytes()))
-}
-
-/// Sign a body the way Didit signs `X-Signature` — over the raw bytes. The stub
-/// adapter's session flow and the tests both need to produce a delivery this module will
-/// accept.
-pub fn sign_body(secret: &str, body: &[u8]) -> String {
-	let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).expect("HMAC accepts a key of any length");
-	mac.update(body);
-	hex_lower(&mac.finalize().into_bytes())
 }
 
 /// Didit's status vocabulary, verbatim — spacing and capitalisation included.

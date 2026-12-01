@@ -4,7 +4,7 @@
 #![cfg(feature = "sqlite")]
 
 use std::{
-	collections::{BTreeMap, VecDeque},
+	collections::{BTreeMap, BTreeSet, VecDeque},
 	io::Write,
 	sync::{Arc, Mutex},
 	time::Duration,
@@ -21,6 +21,21 @@ use tokio::time::Instant;
 
 const SCOPE: &str = "sa";
 const OCCURRED_AT: i64 = 1_760_000_000;
+
+// --- GrpcSource: reading the wire ---------------------------------------------------------
+
+use tonic::{
+	Request, Response, Status,
+	transport::{Server, server::TcpIncoming},
+};
+use wire::{
+	PullScopeEventsRequest, PullScopeEventsResponse, PullUserLifecycleRequest, PullUserLifecycleResponse,
+	scope_events_server::{ScopeEvents, ScopeEventsServer},
+	user_events_server::{UserEvents, UserEventsServer},
+};
+
+/// A pull's `x-ev-client-id` and `authorization` headers.
+type Credential = (Option<String>, Option<String>);
 
 // --- fixtures -----------------------------------------------------------------------------
 
@@ -768,7 +783,8 @@ async fn should_keep_a_key_parked_and_log_when_its_position_resolves_to_another_
 	);
 	assert_eq!(h.handler.applied(), Vec::<String>::new());
 	let text = log.text();
-	assert!(text.contains("ERROR") && text.contains("resolves to another event (needs intervention)"), "{text}");
+	assert!(text.contains("ERROR"), "{text}");
+	assert!(text.contains("resolves to another event (needs intervention)"), "{text}");
 }
 
 #[tokio::test]
@@ -792,7 +808,8 @@ async fn should_keep_a_key_parked_and_log_when_its_position_no_longer_resolves()
 	assert_eq!(replayed, 0);
 	assert_eq!(h.store.parked_count().await.unwrap(), 1);
 	let text = log.text();
-	assert!(text.contains("ERROR") && text.contains("no longer resolves to any event (needs intervention)"), "{text}");
+	assert!(text.contains("ERROR"), "{text}");
+	assert!(text.contains("no longer resolves to any event (needs intervention)"), "{text}");
 }
 
 // --- the stream contract ------------------------------------------------------------------
@@ -855,7 +872,8 @@ async fn should_never_pull_with_a_limit_of_zero() {
 	result.unwrap();
 	assert_eq!(h.handler.applied(), ["g-carol", "g-dave"]);
 	let limits = h.concierge.limits();
-	assert!(!limits.is_empty() && limits.iter().all(|&limit| limit == 1), "{limits:?}");
+	assert!(!limits.is_empty(), "{limits:?}");
+	assert!(limits.iter().all(|&limit| limit == 1), "{limits:?}");
 }
 
 #[tokio::test]
@@ -910,7 +928,7 @@ struct MemoryStore(Arc<Mutex<Book>>);
 #[derive(Default)]
 struct Book {
 	cursors: BTreeMap<&'static str, i64>,
-	applied: std::collections::BTreeSet<String>,
+	applied: BTreeSet<String>,
 	sequences: BTreeMap<String, u64>,
 	parked: BTreeMap<(&'static str, i64), Parked>,
 }
@@ -970,7 +988,7 @@ impl ProjectionStore for MemoryStore {
 	}
 
 	async fn parked_keys(&self) -> Result<Vec<String>, StoreError> {
-		let keys: std::collections::BTreeSet<String> = self.0.lock().unwrap().parked.values().map(|p| p.key.clone()).collect();
+		let keys: BTreeSet<String> = self.0.lock().unwrap().parked.values().map(|p| p.key.clone()).collect();
 		Ok(keys.into_iter().collect())
 	}
 
@@ -1102,21 +1120,6 @@ async fn sqlite_parked_should_report_a_row_with_an_unknown_reason_as_corrupt() {
 
 	assert!(matches!(error, StoreError::Corrupt(_)), "{error:?}");
 }
-
-// --- GrpcSource: reading the wire ---------------------------------------------------------
-
-use tonic::{
-	Request, Response, Status,
-	transport::{Server, server::TcpIncoming},
-};
-use wire::{
-	PullScopeEventsRequest, PullScopeEventsResponse, PullUserLifecycleRequest, PullUserLifecycleResponse,
-	scope_events_server::{ScopeEvents, ScopeEventsServer},
-	user_events_server::{UserEvents, UserEventsServer},
-};
-
-/// A pull's `x-ev-client-id` and `authorization` headers.
-type Credential = (Option<String>, Option<String>);
 
 /// concierge's two pull RPCs, answering canned wire rows and keeping the credential each
 /// pull presented.

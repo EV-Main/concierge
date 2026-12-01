@@ -6,7 +6,7 @@
 //! is crossed by setting it, never by sleeping.
 
 use std::sync::{
-	Arc,
+	Arc, Mutex,
 	atomic::{AtomicI64, Ordering},
 };
 
@@ -52,176 +52,6 @@ struct Fx {
 	repo: Arc<PgApprovals>,
 	clock: Arc<AtomicI64>,
 }
-
-#[derive(Clone)]
-struct Scope {
-	id: String,
-	client: String,
-	secret: String,
-}
-
-impl Scope {
-	fn kind(&self, name: &str) -> String {
-		format!("{}:{name}", self.id)
-	}
-}
-
-async fn setup() -> Option<Fx> {
-	let db = common::Db::migrated().await?;
-	let pool = db.pool.clone();
-	let callers = ServiceCallers::new(Some(BRIDGE_TOKEN.into()), Arc::new(PgRelyingParties::new(pool.clone())));
-	let users = Arc::new(PgUsers::new(pool.clone()));
-	let catalog_repo = Arc::new(PgScopeCatalogs::new(pool.clone()));
-	let clock = Arc::new(AtomicI64::new(T0));
-	let repo = Arc::new(PgApprovals::with_fixed_time(pool.clone(), clock.clone()));
-	let tokens = Arc::new(FakeTokens::default());
-	let client_tokens = Arc::new(FakeTokens::default());
-	Some(Fx {
-		people: Approvals::new(users.clone(), Arc::new(BreakGlass::new(Vec::new())), repo.clone(), catalog_repo.clone()),
-		services: ApprovalExecution::new(callers.clone(), repo.clone(), catalog_repo.clone())
-			.with_user_tokens(tokens.clone())
-			.with_client_tokens(client_tokens.clone()),
-		tokens,
-		client_tokens,
-		repo,
-		catalogs: ScopeCatalogs::new(callers, catalog_repo),
-		rp: PgRelyingParties::new(pool.clone()),
-		users,
-		db,
-		clock,
-	})
-}
-
-/// This plane's verifier as the approvals see it: a token is valid when a test minted it.
-/// The signature check itself is `evconcierge_auth`'s and tested there.
-#[derive(Default)]
-struct FakeTokens {
-	issued: std::sync::Mutex<std::collections::HashMap<String, Claims>>,
-}
-
-#[async_trait::async_trait]
-impl concierge::ports::UserTokenVerifier for FakeTokens {
-	async fn verify(&self, token: &str) -> Result<Claims, evconcierge_auth::AuthError> {
-		self.issued.lock().unwrap().get(token).cloned().ok_or(evconcierge_auth::AuthError::InvalidToken)
-	}
-}
-
-impl FakeTokens {
-	/// A token for `user` minted at `iat` by a re-authentication, so `auth_time` = `iat`:
-	/// the token a proposer presents when the person just proved themselves again.
-	fn mint(&self, user: UserId, iat: i64) -> String {
-		self.mint_signed_in(user, iat, Some(iat))
-	}
-
-	/// A token for `user` minted at `iat` for a session last authenticated at `auth_time`
-	/// (`None`: a session older than the claim).
-	fn mint_signed_in(&self, user: UserId, iat: i64, auth_time: Option<i64>) -> String {
-		self.mint_for("concierge", user, iat, auth_time)
-	}
-
-	/// A token under `audience`: a client's own when it names that client.
-	fn mint_for(&self, audience: &str, user: UserId, iat: i64, auth_time: Option<i64>) -> String {
-		let token = format!("token-{}", Uuid::new_v4());
-		self.issued.lock().unwrap().insert(
-			token.clone(),
-			Claims {
-				sub: user.to_string(),
-				iss: "https://auth.concierge.ev".into(),
-				aud: audience.into(),
-				exp: u64::MAX,
-				iat: u64::try_from(iat).unwrap(),
-				typ: TokenType::Access,
-				jti: None,
-				token_version: 0,
-				auth_time: auth_time.map(|at| u64::try_from(at).unwrap()),
-			},
-		);
-		token
-	}
-}
-
-fn with_user_token<T>(mut request: Request<T>, token: &str) -> Request<T> {
-	request.metadata_mut().insert("x-ev-user-token", MetadataValue::try_from(token).unwrap());
-	request
-}
-
-fn as_client<T>(body: T, scope: &Scope) -> Request<T> {
-	let mut request = Request::new(body);
-	request.metadata_mut().insert("x-ev-client-id", MetadataValue::try_from(scope.client.as_str()).unwrap());
-	request
-		.metadata_mut()
-		.insert("authorization", MetadataValue::try_from(format!("Bearer {}", scope.secret)).unwrap());
-	request
-}
-
-fn as_bridge<T>(body: T) -> Request<T> {
-	let mut request = Request::new(body);
-	request.metadata_mut().insert("authorization", MetadataValue::try_from(format!("Bearer {BRIDGE_TOKEN}")).unwrap());
-	request
-}
-
-fn as_user<T>(id: UserId, inner: T) -> Request<T> {
-	let mut request = Request::new(inner);
-	request.extensions_mut().insert(Claims {
-		sub: id.to_string(),
-		iss: "https://auth.concierge.ev".into(),
-		aud: "concierge".into(),
-		exp: u64::MAX,
-		iat: 0,
-		typ: TokenType::Access,
-		jti: None,
-		token_version: 0,
-		auth_time: None,
-	});
-	request
-}
-
-fn code<T>(result: Result<T, tonic::Status>) -> Option<Code> {
-	result.err().map(|status| status.code())
-}
-
-fn subject_ref() -> String {
-	format!("payment:{}", Uuid::new_v4())
-}
-
-fn text(key: &str, value: &str) -> ApprovalFieldValue {
-	ApprovalFieldValue {
-		key: key.into(),
-		value: Some(Value::Text(value.into())),
-	}
-}
-
-fn amount(value: &str, currency: &str) -> ApprovalFieldValue {
-	ApprovalFieldValue {
-		key: "amount".into(),
-		value: Some(Value::Amount(ApprovalAmount {
-			value: value.into(),
-			currency: currency.into(),
-		})),
-	}
-}
-
-fn transfer(scope: &Scope, value: &str) -> ProposeRequest {
-	ProposeRequest {
-		kind: scope.kind("transfer"),
-		scope: scope.id.clone(),
-		subject_ref: subject_ref(),
-		requested_by: String::new(),
-		reason: "Monthly rebalance".into(),
-		fields: vec![text("to_account", "ops"), amount(value, "USDT")],
-		dedupe_key: Uuid::new_v4().to_string(),
-	}
-}
-
-fn spec(key: &str, field_type: ApprovalFieldType) -> ApprovalFieldSpec {
-	ApprovalFieldSpec {
-		key: key.into(),
-		label: key.into(),
-		r#type: field_type as i32,
-		required: true,
-	}
-}
-
 impl Fx {
 	fn at(&self, now: i64) {
 		self.clock.store(now, Ordering::SeqCst);
@@ -393,6 +223,371 @@ impl Fx {
 			))
 			.await
 			.map(tonic::Response::into_inner)
+	}
+
+	/// One pass of the executor of this plane's own kinds, as the background loop runs it.
+	async fn execute(&self) {
+		let mut backoff = concierge::approvals::ExecutorBackoff::default();
+		concierge::approvals::execute_due(self.repo.as_ref(), &mut backoff, std::time::Duration::from_secs(30))
+			.await
+			.expect("an executor pass");
+	}
+
+	async fn get(&self, who: UserId, id: &str) -> Approval {
+		self.people
+			.get_approval(as_user(who, GetApprovalRequest { approval_id: id.into() }))
+			.await
+			.expect("get")
+			.into_inner()
+	}
+
+	async fn grant_admin(&self, who: UserId, scope: &Scope, subject: UserId) -> Result<Approval, tonic::Status> {
+		self.people
+			.propose_scope_admin_grant(as_user(
+				who,
+				ProposeScopeAdminGrantRequest {
+					scope: scope.id.clone(),
+					subject: Some(propose_scope_admin_grant_request::Subject::UserId(subject.to_string())),
+					reason: "Runs the desk from Monday".into(),
+				},
+			))
+			.await
+			.map(tonic::Response::into_inner)
+	}
+
+	async fn change_policy(&self, who: UserId, policy: ScopeApprovalPolicy) -> Result<Approval, tonic::Status> {
+		self.people
+			.propose_scope_policy_change(as_user(
+				who,
+				ProposeScopePolicyChangeRequest {
+					policy: Some(policy),
+					reason: "Tighter limits for the quarter".into(),
+				},
+			))
+			.await
+			.map(tonic::Response::into_inner)
+	}
+
+	async fn holds_admin(&self, scope: &Scope, user: UserId) -> bool {
+		sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM grants WHERE user_id = $1 AND target = $2 || ':admin' AND revoked_at IS NULL)")
+			.bind(user.raw())
+			.bind(&scope.id)
+			.fetch_one(&self.db.pool)
+			.await
+			.unwrap()
+	}
+
+	/// A `bank:` kind of the money plane's catalog, published for this test.
+	/// Add `kind` to the money plane's catalog. Every suite in this binary shares that one
+	/// catalog and republishes it whole, so publications are serialised and versioned past
+	/// the stored one, or two tests would each publish a catalog missing the other's kind.
+	async fn publish_bank_kind(&self, kind: ApprovalKindSpec) {
+		self.publish_bank(kind).await.expect("publish bank's catalog");
+	}
+
+	/// The money plane's in-scope transfer, as every suite here publishes it: one spec, so
+	/// suites sharing the catalog never publish it two ways.
+	async fn bank_kind(&self, _scope: &Scope) -> String {
+		let kind = "bank:account_transfer".to_owned();
+		self.publish_bank_kind(ApprovalKindSpec {
+			name: kind.clone(),
+			label: "Transfer".into(),
+			description: String::new(),
+			level: ApprovalLevel::Scope as i32,
+			fields: vec![spec("amount", ApprovalFieldType::Amount)],
+			escalations: vec![],
+			proposer: String::new(),
+		})
+		.await;
+		kind
+	}
+
+	/// A platform-level `bank:` kind, published beside the money plane's others.
+	async fn bank_platform_kind(&self, _scope: &Scope) -> String {
+		let kind = "bank:payment".to_owned();
+		self.publish_bank_kind(ApprovalKindSpec {
+			name: kind.clone(),
+			label: "Transfer".into(),
+			description: String::new(),
+			level: ApprovalLevel::Platform as i32,
+			fields: vec![spec("amount", ApprovalFieldType::Amount)],
+			escalations: vec![],
+			proposer: String::new(),
+		})
+		.await;
+		kind
+	}
+
+	async fn payment(&self, kind: &str, scope: &Scope, asker: Option<UserId>, token: Option<&str>) -> Result<Approval, tonic::Status> {
+		let requested_by = match asker {
+			Some(user) => self.auth_subject(user).await,
+			None => String::new(),
+		};
+		let request = as_bridge(ProposeRequest {
+			kind: kind.into(),
+			requested_by,
+			fields: vec![amount("10", "USDT")],
+			..transfer(scope, "10")
+		});
+		let request = match token {
+			Some(token) => with_user_token(request, token),
+			None => request,
+		};
+		self.services.propose(request).await.map(tonic::Response::into_inner)
+	}
+
+	/// The scope's own PLATFORM kind, proposed by its client for `asker` with `token`.
+	async fn client_grant(&self, scope: &Scope, asker: UserId, holder: UserId, token: Option<&str>) -> Result<Approval, tonic::Status> {
+		let request = as_client(
+			ProposeRequest {
+				kind: scope.kind("grant"),
+				requested_by: self.auth_subject(asker).await,
+				fields: vec![ApprovalFieldValue {
+					key: "holder".into(),
+					value: Some(Value::AuthSubject(self.auth_subject(holder).await)),
+				}],
+				..transfer(scope, "1")
+			},
+			scope,
+		);
+		let request = match token {
+			Some(token) => with_user_token(request, token),
+			None => request,
+		};
+		self.services.propose(request).await.map(tonic::Response::into_inner)
+	}
+
+	async fn db_now(&self) -> i64 {
+		sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::BIGINT")
+			.fetch_one(&self.db.pool)
+			.await
+			.unwrap()
+	}
+
+	async fn platform_policy(&self, owner: UserId) -> PlatformApprovalPolicy {
+		self.people
+			.get_platform_approval_policy(as_user(owner, GetPlatformApprovalPolicyRequest {}))
+			.await
+			.expect("an owner reads it")
+			.into_inner()
+	}
+
+	/// Add `spec` to the money plane's catalog. Every suite in this binary shares that one
+	/// catalog and republishes it whole, so publications are serialised and versioned past
+	/// the stored one, or two tests would each publish a catalog missing the other's kind.
+	async fn publish_bank(&self, spec: ApprovalKindSpec) -> Result<(), tonic::Status> {
+		static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+		let _serial = SERIAL.lock().await;
+		let stored = self
+			.catalogs
+			.get_scope_catalog(as_bridge(evconcierge_contracts::concierge::v1::GetScopeCatalogRequest {}))
+			.await
+			.map(tonic::Response::into_inner)
+			.ok();
+		let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+		let version = stored.as_ref().map_or(now, |c| c.version + 1).max(now);
+		let mut kinds = stored.map(|c| c.approval_kinds).unwrap_or_default();
+		kinds.retain(|k| k.name != spec.name);
+		kinds.insert(0, spec);
+		kinds.truncate(64);
+		self.catalogs
+			.publish_scope_catalog(as_bridge(PublishScopeCatalogRequest {
+				version,
+				approval_kinds: kinds,
+				notification_topics: vec![],
+			}))
+			.await
+			.map(drop)
+	}
+
+	/// The approval mail queued under `prefix`, by dedupe key: (key, recipient, payload).
+	async fn mails(&self, prefix: &str) -> Vec<(String, String, serde_json::Value)> {
+		sqlx::query_as("SELECT dedupe_key, recipient, payload FROM notification_deliveries WHERE dedupe_key LIKE $1 || '%' ORDER BY dedupe_key")
+			.bind(prefix)
+			.fetch_all(&self.db.pool)
+			.await
+			.unwrap()
+	}
+
+	async fn email(&self, user: UserId) -> String {
+		sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+			.bind(user.raw())
+			.fetch_one(&self.db.pool)
+			.await
+			.unwrap()
+	}
+
+	/// Run the outcome sweep until it finds nothing.
+	async fn sweep(&self) {
+		while self.repo.mail_outcomes(500).await.expect("the outcome sweep") > 0 {}
+	}
+}
+
+#[derive(Clone)]
+struct Scope {
+	id: String,
+	client: String,
+	secret: String,
+}
+
+impl Scope {
+	fn kind(&self, name: &str) -> String {
+		format!("{}:{name}", self.id)
+	}
+}
+
+async fn setup() -> Option<Fx> {
+	let db = common::Db::migrated().await?;
+	let pool = db.pool.clone();
+	let callers = ServiceCallers::new(Some(BRIDGE_TOKEN.into()), Arc::new(PgRelyingParties::new(pool.clone())));
+	let users = Arc::new(PgUsers::new(pool.clone()));
+	let catalog_repo = Arc::new(PgScopeCatalogs::new(pool.clone()));
+	let clock = Arc::new(AtomicI64::new(T0));
+	let repo = Arc::new(PgApprovals::with_fixed_time(pool.clone(), clock.clone()));
+	let tokens = Arc::new(FakeTokens::default());
+	let client_tokens = Arc::new(FakeTokens::default());
+	Some(Fx {
+		people: Approvals::new(users.clone(), Arc::new(BreakGlass::new(Vec::new())), repo.clone(), catalog_repo.clone()),
+		services: ApprovalExecution::new(callers.clone(), repo.clone(), catalog_repo.clone())
+			.with_user_tokens(tokens.clone())
+			.with_client_tokens(client_tokens.clone()),
+		tokens,
+		client_tokens,
+		repo,
+		catalogs: ScopeCatalogs::new(callers, catalog_repo),
+		rp: PgRelyingParties::new(pool.clone()),
+		users,
+		db,
+		clock,
+	})
+}
+
+/// This plane's verifier as the approvals see it: a token is valid when a test minted it.
+/// The signature check itself is `evconcierge_auth`'s and tested there.
+#[derive(Default)]
+struct FakeTokens {
+	issued: Mutex<std::collections::HashMap<String, Claims>>,
+}
+impl FakeTokens {
+	/// A token for `user` minted at `iat` by a re-authentication, so `auth_time` = `iat`:
+	/// the token a proposer presents when the person just proved themselves again.
+	fn mint(&self, user: UserId, iat: i64) -> String {
+		self.mint_signed_in(user, iat, Some(iat))
+	}
+
+	/// A token for `user` minted at `iat` for a session last authenticated at `auth_time`
+	/// (`None`: a session older than the claim).
+	fn mint_signed_in(&self, user: UserId, iat: i64, auth_time: Option<i64>) -> String {
+		self.mint_for("concierge", user, iat, auth_time)
+	}
+
+	/// A token under `audience`: a client's own when it names that client.
+	fn mint_for(&self, audience: &str, user: UserId, iat: i64, auth_time: Option<i64>) -> String {
+		let token = format!("token-{}", Uuid::new_v4());
+		self.issued.lock().unwrap().insert(
+			token.clone(),
+			Claims {
+				sub: user.to_string(),
+				iss: "https://auth.concierge.ev".into(),
+				aud: audience.into(),
+				exp: u64::MAX,
+				iat: u64::try_from(iat).unwrap(),
+				typ: TokenType::Access,
+				jti: None,
+				token_version: 0,
+				auth_time: auth_time.map(|at| u64::try_from(at).unwrap()),
+			},
+		);
+		token
+	}
+}
+
+#[async_trait::async_trait]
+impl concierge::ports::UserTokenVerifier for FakeTokens {
+	async fn verify(&self, token: &str) -> Result<Claims, evconcierge_auth::AuthError> {
+		self.issued.lock().unwrap().get(token).cloned().ok_or(evconcierge_auth::AuthError::InvalidToken)
+	}
+}
+
+fn with_user_token<T>(mut request: Request<T>, token: &str) -> Request<T> {
+	request.metadata_mut().insert("x-ev-user-token", MetadataValue::try_from(token).unwrap());
+	request
+}
+
+fn as_client<T>(body: T, scope: &Scope) -> Request<T> {
+	let mut request = Request::new(body);
+	request.metadata_mut().insert("x-ev-client-id", MetadataValue::try_from(scope.client.as_str()).unwrap());
+	request
+		.metadata_mut()
+		.insert("authorization", MetadataValue::try_from(format!("Bearer {}", scope.secret)).unwrap());
+	request
+}
+
+fn as_bridge<T>(body: T) -> Request<T> {
+	let mut request = Request::new(body);
+	request.metadata_mut().insert("authorization", MetadataValue::try_from(format!("Bearer {BRIDGE_TOKEN}")).unwrap());
+	request
+}
+
+fn as_user<T>(id: UserId, inner: T) -> Request<T> {
+	let mut request = Request::new(inner);
+	request.extensions_mut().insert(Claims {
+		sub: id.to_string(),
+		iss: "https://auth.concierge.ev".into(),
+		aud: "concierge".into(),
+		exp: u64::MAX,
+		iat: 0,
+		typ: TokenType::Access,
+		jti: None,
+		token_version: 0,
+		auth_time: None,
+	});
+	request
+}
+
+fn code<T>(result: Result<T, tonic::Status>) -> Option<Code> {
+	result.err().map(|status| status.code())
+}
+
+fn subject_ref() -> String {
+	format!("payment:{}", Uuid::new_v4())
+}
+
+fn text(key: &str, value: &str) -> ApprovalFieldValue {
+	ApprovalFieldValue {
+		key: key.into(),
+		value: Some(Value::Text(value.into())),
+	}
+}
+
+fn amount(value: &str, currency: &str) -> ApprovalFieldValue {
+	ApprovalFieldValue {
+		key: "amount".into(),
+		value: Some(Value::Amount(ApprovalAmount {
+			value: value.into(),
+			currency: currency.into(),
+		})),
+	}
+}
+
+fn transfer(scope: &Scope, value: &str) -> ProposeRequest {
+	ProposeRequest {
+		kind: scope.kind("transfer"),
+		scope: scope.id.clone(),
+		subject_ref: subject_ref(),
+		requested_by: String::new(),
+		reason: "Monthly rebalance".into(),
+		fields: vec![text("to_account", "ops"), amount(value, "USDT")],
+		dedupe_key: Uuid::new_v4().to_string(),
+	}
+}
+
+fn spec(key: &str, field_type: ApprovalFieldType) -> ApprovalFieldSpec {
+	ApprovalFieldSpec {
+		key: key.into(),
+		label: key.into(),
+		r#type: field_type as i32,
+		required: true,
 	}
 }
 
@@ -1213,85 +1408,6 @@ async fn a_namespace_holds_a_bounded_number_of_live_proposals() {
 // This plane's own kinds (`concierge:*`), the executor, lost seats, execution window.
 // ---------------------------------------------------------------------------------
 
-impl Fx {
-	/// One pass of the executor of this plane's own kinds, as the background loop runs it.
-	async fn execute(&self) {
-		let mut backoff = concierge::approvals::ExecutorBackoff::default();
-		concierge::approvals::execute_due(self.repo.as_ref(), &mut backoff, std::time::Duration::from_secs(30))
-			.await
-			.expect("an executor pass");
-	}
-
-	async fn get(&self, who: UserId, id: &str) -> Approval {
-		self.people
-			.get_approval(as_user(who, GetApprovalRequest { approval_id: id.into() }))
-			.await
-			.expect("get")
-			.into_inner()
-	}
-
-	async fn grant_admin(&self, who: UserId, scope: &Scope, subject: UserId) -> Result<Approval, tonic::Status> {
-		self.people
-			.propose_scope_admin_grant(as_user(
-				who,
-				ProposeScopeAdminGrantRequest {
-					scope: scope.id.clone(),
-					subject: Some(propose_scope_admin_grant_request::Subject::UserId(subject.to_string())),
-					reason: "Runs the desk from Monday".into(),
-				},
-			))
-			.await
-			.map(tonic::Response::into_inner)
-	}
-
-	async fn change_policy(&self, who: UserId, policy: ScopeApprovalPolicy) -> Result<Approval, tonic::Status> {
-		self.people
-			.propose_scope_policy_change(as_user(
-				who,
-				ProposeScopePolicyChangeRequest {
-					policy: Some(policy),
-					reason: "Tighter limits for the quarter".into(),
-				},
-			))
-			.await
-			.map(tonic::Response::into_inner)
-	}
-
-	async fn holds_admin(&self, scope: &Scope, user: UserId) -> bool {
-		sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM grants WHERE user_id = $1 AND target = $2 || ':admin' AND revoked_at IS NULL)")
-			.bind(user.raw())
-			.bind(&scope.id)
-			.fetch_one(&self.db.pool)
-			.await
-			.unwrap()
-	}
-
-	/// A `bank:` kind of the money plane's catalog, published for this test.
-	/// Add `kind` to the money plane's catalog. Every suite in this binary shares that one
-	/// catalog and republishes it whole, so publications are serialised and versioned past
-	/// the stored one, or two tests would each publish a catalog missing the other's kind.
-	async fn publish_bank_kind(&self, kind: ApprovalKindSpec) {
-		self.publish_bank(kind).await.expect("publish bank's catalog");
-	}
-
-	/// The money plane's in-scope transfer, as every suite here publishes it: one spec, so
-	/// suites sharing the catalog never publish it two ways.
-	async fn bank_kind(&self, _scope: &Scope) -> String {
-		let kind = "bank:account_transfer".to_owned();
-		self.publish_bank_kind(ApprovalKindSpec {
-			name: kind.clone(),
-			label: "Transfer".into(),
-			description: String::new(),
-			level: ApprovalLevel::Scope as i32,
-			fields: vec![spec("amount", ApprovalFieldType::Amount)],
-			escalations: vec![],
-			proposer: String::new(),
-		})
-		.await;
-		kind
-	}
-}
-
 fn policy(scope: &Scope, delay_secs: u32, thresholds: Vec<ApprovalThreshold>) -> ScopeApprovalPolicy {
 	ScopeApprovalPolicy {
 		scope: scope.id.clone(),
@@ -1792,78 +1908,6 @@ async fn only_seated_against_votes_reject() {
 // D24: a proven initiator of a money decision, and the pause after the owners change.
 // ---------------------------------------------------------------------------------
 
-impl Fx {
-	/// A platform-level `bank:` kind, published beside the money plane's others.
-	async fn bank_platform_kind(&self, _scope: &Scope) -> String {
-		let kind = "bank:payment".to_owned();
-		self.publish_bank_kind(ApprovalKindSpec {
-			name: kind.clone(),
-			label: "Transfer".into(),
-			description: String::new(),
-			level: ApprovalLevel::Platform as i32,
-			fields: vec![spec("amount", ApprovalFieldType::Amount)],
-			escalations: vec![],
-			proposer: String::new(),
-		})
-		.await;
-		kind
-	}
-
-	async fn payment(&self, kind: &str, scope: &Scope, asker: Option<UserId>, token: Option<&str>) -> Result<Approval, tonic::Status> {
-		let requested_by = match asker {
-			Some(user) => self.auth_subject(user).await,
-			None => String::new(),
-		};
-		let request = as_bridge(ProposeRequest {
-			kind: kind.into(),
-			requested_by,
-			fields: vec![amount("10", "USDT")],
-			..transfer(scope, "10")
-		});
-		let request = match token {
-			Some(token) => with_user_token(request, token),
-			None => request,
-		};
-		self.services.propose(request).await.map(tonic::Response::into_inner)
-	}
-
-	/// The scope's own PLATFORM kind, proposed by its client for `asker` with `token`.
-	async fn client_grant(&self, scope: &Scope, asker: UserId, holder: UserId, token: Option<&str>) -> Result<Approval, tonic::Status> {
-		let request = as_client(
-			ProposeRequest {
-				kind: scope.kind("grant"),
-				requested_by: self.auth_subject(asker).await,
-				fields: vec![ApprovalFieldValue {
-					key: "holder".into(),
-					value: Some(Value::AuthSubject(self.auth_subject(holder).await)),
-				}],
-				..transfer(scope, "1")
-			},
-			scope,
-		);
-		let request = match token {
-			Some(token) => with_user_token(request, token),
-			None => request,
-		};
-		self.services.propose(request).await.map(tonic::Response::into_inner)
-	}
-
-	async fn db_now(&self) -> i64 {
-		sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::BIGINT")
-			.fetch_one(&self.db.pool)
-			.await
-			.unwrap()
-	}
-
-	async fn platform_policy(&self, owner: UserId) -> PlatformApprovalPolicy {
-		self.people
-			.get_platform_approval_policy(as_user(owner, GetPlatformApprovalPolicyRequest {}))
-			.await
-			.expect("an owner reads it")
-			.into_inner()
-	}
-}
-
 /// D24(1): the person who asked for a money decision does not decide it — when the
 /// proposer proves who that was with their own access token. A name alone proves nothing
 /// and changes nothing.
@@ -2249,36 +2293,6 @@ async fn a_retry_with_a_token_is_checked_as_the_first_call_was() {
 // The floor this plane keeps on the known money kinds, whatever their catalog says (D24).
 // ---------------------------------------------------------------------------------
 
-impl Fx {
-	/// Add `spec` to the money plane's catalog. Every suite in this binary shares that one
-	/// catalog and republishes it whole, so publications are serialised and versioned past
-	/// the stored one, or two tests would each publish a catalog missing the other's kind.
-	async fn publish_bank(&self, spec: ApprovalKindSpec) -> Result<(), tonic::Status> {
-		static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-		let _serial = SERIAL.lock().await;
-		let stored = self
-			.catalogs
-			.get_scope_catalog(as_bridge(evconcierge_contracts::concierge::v1::GetScopeCatalogRequest {}))
-			.await
-			.map(tonic::Response::into_inner)
-			.ok();
-		let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-		let version = stored.as_ref().map_or(now, |c| c.version + 1).max(now);
-		let mut kinds = stored.map(|c| c.approval_kinds).unwrap_or_default();
-		kinds.retain(|k| k.name != spec.name);
-		kinds.insert(0, spec);
-		kinds.truncate(64);
-		self.catalogs
-			.publish_scope_catalog(as_bridge(PublishScopeCatalogRequest {
-				version,
-				approval_kinds: kinds,
-				notification_topics: vec![],
-			}))
-			.await
-			.map(drop)
-	}
-}
-
 fn bank_spec(name: &str, level: ApprovalLevel, fields: Vec<ApprovalFieldSpec>, escalations: Vec<ApprovalEscalation>) -> ApprovalKindSpec {
 	ApprovalKindSpec {
 		name: name.into(),
@@ -2588,30 +2602,6 @@ async fn the_daily_floor_counts_the_live_transfers() {
 	}
 	let sixth = transfer_999().await.unwrap().into_inner();
 	assert_eq!((sixth.level, sixth.escalated_by), (ApprovalLevel::Platform as i32, vec!["floor_daily".to_owned()]));
-}
-
-impl Fx {
-	/// The approval mail queued under `prefix`, by dedupe key: (key, recipient, payload).
-	async fn mails(&self, prefix: &str) -> Vec<(String, String, serde_json::Value)> {
-		sqlx::query_as("SELECT dedupe_key, recipient, payload FROM notification_deliveries WHERE dedupe_key LIKE $1 || '%' ORDER BY dedupe_key")
-			.bind(prefix)
-			.fetch_all(&self.db.pool)
-			.await
-			.unwrap()
-	}
-
-	async fn email(&self, user: UserId) -> String {
-		sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
-			.bind(user.raw())
-			.fetch_one(&self.db.pool)
-			.await
-			.unwrap()
-	}
-
-	/// Run the outcome sweep until it finds nothing.
-	async fn sweep(&self) {
-		while self.repo.mail_outcomes(500).await.expect("the outcome sweep") > 0 {}
-	}
 }
 
 /// §5.5: opening a proposal queues the request to every roster member who can act on it —

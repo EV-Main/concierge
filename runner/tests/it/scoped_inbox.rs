@@ -8,8 +8,6 @@
 
 use std::sync::Arc;
 
-use crate::common;
-
 use axum::http::{Method, StatusCode};
 use common::web::{Browser, ORIGIN, Surface, address, surface_on};
 use concierge::{
@@ -27,6 +25,8 @@ use sqlx::PgPool;
 use tonic::{Code, Request};
 use uuid::Uuid;
 
+use crate::common;
+
 macro_rules! db {
 	() => {
 		match common::Db::migrated().await {
@@ -35,6 +35,11 @@ macro_rules! db {
 		}
 	};
 }
+
+const REASON: &str = "Holders are told before new fee terms bind";
+
+/// The required `bank:` topic [`bank_topic`] publishes beside the ordinary one.
+const BANK_NOTICE: &str = "bank:notice_test";
 
 struct Scope {
 	id: String,
@@ -51,8 +56,6 @@ fn now() -> i64 {
 async fn scope(pool: &PgPool) -> Scope {
 	scope_with(pool, false).await
 }
-
-const REASON: &str = "Holders are told before new fee terms bind";
 
 /// [`scope`], its topic `required` or not.
 async fn scope_with(pool: &PgPool, required: bool) -> Scope {
@@ -86,9 +89,6 @@ async fn scope_with(pool: &PgPool, required: bool) -> Scope {
 		.expect("publish the scope's catalog");
 	scope
 }
-
-/// The required `bank:` topic [`bank_topic`] publishes beside the ordinary one.
-const BANK_NOTICE: &str = "bank:notice_test";
 
 /// A `bank:` topic in the money plane's catalog, and the required [`BANK_NOTICE`] beside it.
 async fn bank_topic(pool: &PgPool) -> String {
@@ -332,7 +332,7 @@ async fn a_user_token_on_grpc_reads_the_platform_inbox() {
 		repo.clone(),
 		users.clone(),
 		Arc::new(RateLimiter::new(std::time::Duration::from_secs(60), 10)),
-		std::sync::Arc::new(concierge::notice_link::NoticeLinkBases::cabinet_only("https://evinvest.ltd/cabinet")),
+		Arc::new(concierge::notice_link::NoticeLinkBases::cabinet_only("https://evinvest.ltd/cabinet")),
 	);
 	let user = users.resolve(common::google("grpc", true), 0).await.unwrap();
 	let id = user.id().raw();
@@ -472,7 +472,11 @@ async fn a_required_topic_is_locked_on_the_web_and_on_grpc() {
 	assert!(refused.message().starts_with("required_topic:"), "{refused:?}");
 	let settings = service.set_topic_subscription(grpc(id, change(true), false)).await.unwrap().into_inner();
 	let notice = settings.topics.iter().find(|t| t.topic == BANK_NOTICE).expect("the platform inbox offers it");
-	assert!(notice.required && notice.subscribed && notice.email_enabled && notice.required_reason == REASON, "{notice:?}");
+	assert!(notice.required, "{notice:?}");
+	assert!(notice.subscribed, "{notice:?}");
+	assert!(notice.email_enabled, "{notice:?}");
+	assert!(notice.required_reason == REASON, "{notice:?}");
 	let ordinary = settings.topics.iter().find(|t| t.topic == "bank:inbox_test").expect("and the ordinary one");
-	assert!(!ordinary.required && ordinary.required_reason.is_empty(), "{ordinary:?}");
+	assert!(!ordinary.required, "{ordinary:?}");
+	assert!(ordinary.required_reason.is_empty(), "{ordinary:?}");
 }

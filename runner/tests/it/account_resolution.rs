@@ -3,8 +3,6 @@
 //! on an unverified one, and the rollout bridge for the binary that still provisions by
 //! Google `sub`.
 
-use crate::common;
-
 use concierge::{
 	infrastructure::users::{AdminAction, PgUsers},
 	ports::UserDirectoryRepository,
@@ -16,53 +14,12 @@ use domain::{
 };
 use uuid::Uuid;
 
+use crate::common;
+
 struct Fx {
 	users: PgUsers,
 	db: common::Db,
 }
-
-async fn setup() -> Option<Fx> {
-	let db = common::Db::migrated().await?;
-	let pool = db.pool.clone();
-	Some(Fx {
-		users: PgUsers::new(pool.clone()),
-		db,
-	})
-}
-
-macro_rules! fixture {
-	() => {
-		match setup().await {
-			Some(fx) => fx,
-			None => return,
-		}
-	};
-}
-
-fn address(tag: &str) -> String {
-	format!("{tag}-{}@example.com", Uuid::new_v4().simple())
-}
-
-fn subject() -> String {
-	format!("sub-{}", Uuid::new_v4())
-}
-
-fn code_login(email: &str) -> ProvenIdentity {
-	ProvenIdentity {
-		provider: None,
-		email: Email::parse(email).unwrap(),
-		email_proven: true,
-	}
-}
-
-fn github(subject: &str, email: &str) -> ProvenIdentity {
-	ProvenIdentity {
-		provider: Some((Provider::Github, subject.to_owned())),
-		email: Email::parse(email).unwrap(),
-		email_proven: true,
-	}
-}
-
 impl Fx {
 	/// An account registered by email + password and never verified — the squatter's shape.
 	async fn password_account(&self, email: &str) -> UserId {
@@ -126,6 +83,48 @@ impl Fx {
 			.fetch_all(&self.db.pool)
 			.await
 			.unwrap()
+	}
+}
+
+async fn setup() -> Option<Fx> {
+	let db = common::Db::migrated().await?;
+	let pool = db.pool.clone();
+	Some(Fx {
+		users: PgUsers::new(pool.clone()),
+		db,
+	})
+}
+
+macro_rules! fixture {
+	() => {
+		match setup().await {
+			Some(fx) => fx,
+			None => return,
+		}
+	};
+}
+
+fn address(tag: &str) -> String {
+	format!("{tag}-{}@example.com", Uuid::new_v4().simple())
+}
+
+fn subject() -> String {
+	format!("sub-{}", Uuid::new_v4())
+}
+
+fn code_login(email: &str) -> ProvenIdentity {
+	ProvenIdentity {
+		provider: None,
+		email: Email::parse(email).unwrap(),
+		email_proven: true,
+	}
+}
+
+fn github(subject: &str, email: &str) -> ProvenIdentity {
+	ProvenIdentity {
+		provider: Some((Provider::Github, subject.to_owned())),
+		email: Email::parse(email).unwrap(),
+		email_proven: true,
 	}
 }
 
@@ -220,7 +219,8 @@ async fn proving_a_mailbox_takes_over_an_unverified_password_registration() {
 		.fetch_one(&fx.db.pool)
 		.await
 		.unwrap();
-	assert!(in_app && mail, "a squatter who switched mail off does not silence the owner");
+	assert!(in_app, "a squatter who switched mail off does not silence the owner");
+	assert!(mail, "a squatter who switched mail off does not silence the owner");
 	let topics: i64 = sqlx::query_scalar("SELECT count(*) FROM notification_subscriptions s JOIN notification_subscribers n ON n.id = s.subscriber_id WHERE n.user_id = $1")
 		.bind(squatted.raw())
 		.fetch_one(&fx.db.pool)

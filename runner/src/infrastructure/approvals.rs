@@ -52,15 +52,63 @@ use crate::ports::{
 	AccountRef, ApprovalActor, ApprovalFilter, ApprovalPerson, ApprovalRecord, ApprovalRepository, ApprovalViewer, GovernanceMailQueued, NewApproval, PersonRef, Proposed, ProvenInitiator,
 };
 
-pub(super) fn repo_err(err: sqlx::Error) -> DomainError {
-	DomainError::Repository(err.to_string())
-}
-
 const COLUMNS: &str = "a.id, a.kind, a.proposer, a.scope, a.level, a.escalated_by, a.state, a.subject_ref, a.fields, a.payload_hash, \
 	a.requested_by, rb.auth_subject AS rb_subject, rb.email AS rb_email, a.reason, a.threshold, a.policy_version, a.delay_secs, \
 	a.created_at, a.expires_at, a.passed_at, a.executable_at, a.decided_at, a.vetoed_by, vb.auth_subject AS vb_subject, vb.email AS vb_email, \
 	a.veto_reason, a.void_reason, a.outcome, a.outcome_detail, a.requested_by_client, a.version, a.action, a.requested_by_proven";
+
 const FROM: &str = " FROM approvals a LEFT JOIN users rb ON rb.id = a.requested_by LEFT JOIN users vb ON vb.id = a.vetoed_by";
+/// The SQLSTATE the store's pause raises (migration 0038, `approvals_platform_pause`).
+const PAUSE_SQLSTATE: &str = "EVA01";
+
+const MAIL_REQUEST: &str = "approval_request";
+
+const MAIL_OUTCOME: &str = "approval_outcome";
+pub struct PgApprovals {
+	pool: PgPool,
+	clock: Clock,
+}
+impl PgApprovals {
+	pub fn new(pool: PgPool) -> Self {
+		Self { pool, clock: Clock::Database }
+	}
+
+	/// Every instant read from `now` instead of the database. For suites only: an
+	/// integration test is another crate, so `cfg(test)` cannot hide it, and a feature
+	/// would put a second clock one flag away from production.
+	#[doc(hidden)]
+	pub fn with_fixed_time(pool: PgPool, now: Arc<AtomicI64>) -> Self {
+		Self { pool, clock: Clock::Fixed(now) }
+	}
+
+	/// The instant on `conn`: inside a transaction, the transaction's own `now()`, so every
+	/// comparison it makes is against one value.
+	async fn instant(&self, conn: &mut PgConnection) -> Result<i64, DomainError> {
+		match &self.clock {
+			// `clock_timestamp()`, not `now()`: `now()` is when the transaction began, which
+			// can be long before a lock it then waited for was granted.
+			Clock::Database => sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::BIGINT")
+				.fetch_one(conn)
+				.await
+				.map_err(repo_err),
+			Clock::Fixed(now) => Ok(now.load(Ordering::SeqCst)),
+		}
+	}
+
+	async fn begin_locked(&self, id: Uuid) -> Result<(sqlx::Transaction<'_, sqlx::Postgres>, ApprovalRecord, i64), DomainError> {
+		let mut tx = self.pool.begin().await.map_err(repo_err)?;
+		let mut record = load(&mut tx, id, true, 0).await?.ok_or_else(|| not_found(id))?;
+		// Read after the row lock is held, so a deadline is judged at the instant the act
+		// takes effect, not before it waited.
+		let now = self.instant(&mut tx).await?;
+		record.as_of = now;
+		Ok((tx, record, now))
+	}
+}
+
+pub(super) fn repo_err(err: sqlx::Error) -> DomainError {
+	DomainError::Repository(err.to_string())
+}
 
 fn level_str(level: ApprovalLevel) -> &'static str {
 	match level {
@@ -348,9 +396,6 @@ async fn user_by_subject(conn: &mut PgConnection, subject: &str) -> Result<Optio
 		.map_err(repo_err)
 }
 
-/// The SQLSTATE the store's pause raises (migration 0038, `approvals_platform_pause`).
-const PAUSE_SQLSTATE: &str = "EVA01";
-
 /// A token proves who asked only if it is the named person's (`requested_by`, resolved),
 /// still standing as it was when the token was minted.
 async fn check_proof(conn: &mut PgConnection, proven: &ProvenInitiator, requested_by: Option<Uuid>) -> Result<(), DomainError> {
@@ -421,9 +466,6 @@ async fn tell_initiator(conn: &mut PgConnection, user: UserId, approval: Uuid, s
 	.map_err(repo_err)?;
 	Ok(())
 }
-
-const MAIL_REQUEST: &str = "approval_request";
-const MAIL_OUTCOME: &str = "approval_outcome";
 
 /// The typed mail about `record`, labelled from `kind`. A kind its catalog no longer
 /// carries falls back to its name and the field keys: the mail still says what was
@@ -555,49 +597,6 @@ async fn is_owner(conn: &mut PgConnection, user: UserId) -> Result<bool, DomainE
 enum Clock {
 	Database,
 	Fixed(Arc<AtomicI64>),
-}
-
-pub struct PgApprovals {
-	pool: PgPool,
-	clock: Clock,
-}
-
-impl PgApprovals {
-	pub fn new(pool: PgPool) -> Self {
-		Self { pool, clock: Clock::Database }
-	}
-
-	/// Every instant read from `now` instead of the database. For suites only: an
-	/// integration test is another crate, so `cfg(test)` cannot hide it, and a feature
-	/// would put a second clock one flag away from production.
-	#[doc(hidden)]
-	pub fn with_fixed_time(pool: PgPool, now: Arc<AtomicI64>) -> Self {
-		Self { pool, clock: Clock::Fixed(now) }
-	}
-
-	/// The instant on `conn`: inside a transaction, the transaction's own `now()`, so every
-	/// comparison it makes is against one value.
-	async fn instant(&self, conn: &mut PgConnection) -> Result<i64, DomainError> {
-		match &self.clock {
-			// `clock_timestamp()`, not `now()`: `now()` is when the transaction began, which
-			// can be long before a lock it then waited for was granted.
-			Clock::Database => sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::BIGINT")
-				.fetch_one(conn)
-				.await
-				.map_err(repo_err),
-			Clock::Fixed(now) => Ok(now.load(Ordering::SeqCst)),
-		}
-	}
-
-	async fn begin_locked(&self, id: Uuid) -> Result<(sqlx::Transaction<'_, sqlx::Postgres>, ApprovalRecord, i64), DomainError> {
-		let mut tx = self.pool.begin().await.map_err(repo_err)?;
-		let mut record = load(&mut tx, id, true, 0).await?.ok_or_else(|| not_found(id))?;
-		// Read after the row lock is held, so a deadline is judged at the instant the act
-		// takes effect, not before it waited.
-		let now = self.instant(&mut tx).await?;
-		record.as_of = now;
-		Ok((tx, record, now))
-	}
 }
 
 #[async_trait]

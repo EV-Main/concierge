@@ -46,11 +46,11 @@ use crate::{
 	support::domain_to_status,
 };
 
-const SEAM: &str = "scope inbox";
-
 /// The metadata carrying the user's access token, as the client received it for that user
 /// (raw, no `Bearer`): `authorization` already carries the client's secret.
 pub const USER_TOKEN_HEADER: &str = "x-ev-user-token";
+
+const SEAM: &str = "scope inbox";
 
 #[derive(Clone)]
 pub struct ScopeInbox {
@@ -63,14 +63,6 @@ pub struct ScopeInbox {
 	user_tokens: Option<ClientTokenAuthenticator>,
 	links: Arc<NoticeLinkBases>,
 }
-
-/// Whose inbox, through which scope. `member` is `None` for anyone the scope may not show
-/// one to — an unknown id, a non-member and a disabled account are deliberately one case.
-struct Reader {
-	view: InboxView,
-	member: Option<Uuid>,
-}
-
 impl ScopeInbox {
 	pub fn new(
 		callers: ServiceCallers,
@@ -152,6 +144,13 @@ impl ScopeInbox {
 			.await
 			.map_err(domain_to_status)
 	}
+}
+
+/// Whose inbox, through which scope. `member` is `None` for anyone the scope may not show
+/// one to — an unknown id, a non-member and a disabled account are deliberately one case.
+struct Reader {
+	view: InboxView,
+	member: Option<Uuid>,
 }
 
 #[tonic::async_trait]

@@ -52,6 +52,11 @@ pub struct UserEvent {
 	/// `investor` / `operator` / `admin` / `owner` — the platform role, not the direction's.
 	pub role: String,
 }
+impl UserEvent {
+	pub(crate) fn key(&self) -> String {
+		user_key(&self.auth_subject)
+	}
+}
 
 /// The lifecycle kinds this build can name. A kind it cannot is never one of these: it
 /// takes the [`UnknownKind`](super::UnknownKind) policy instead.
@@ -80,6 +85,14 @@ pub struct ScopeEvent {
 	/// user) for the other two.
 	pub sequence: u64,
 	pub body: ScopeEventBody,
+}
+impl ScopeEvent {
+	pub(crate) fn key(&self) -> String {
+		match &self.body {
+			ScopeEventBody::ScopeChanged(_) => scope_key(&self.scope),
+			ScopeEventBody::GrantsChanged { auth_subject, .. } | ScopeEventBody::MemberJoined { auth_subject, .. } => scope_user_key(&self.scope, auth_subject),
+		}
+	}
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -159,19 +172,4 @@ pub(crate) fn scope_key(scope: &str) -> String {
 
 pub(crate) fn scope_user_key(scope: &str, auth_subject: &str) -> String {
 	format!("scope:{scope}:user:{auth_subject}")
-}
-
-impl UserEvent {
-	pub(crate) fn key(&self) -> String {
-		user_key(&self.auth_subject)
-	}
-}
-
-impl ScopeEvent {
-	pub(crate) fn key(&self) -> String {
-		match &self.body {
-			ScopeEventBody::ScopeChanged(_) => scope_key(&self.scope),
-			ScopeEventBody::GrantsChanged { auth_subject, .. } | ScopeEventBody::MemberJoined { auth_subject, .. } => scope_user_key(&self.scope, auth_subject),
-		}
-	}
 }

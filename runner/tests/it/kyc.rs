@@ -11,8 +11,6 @@
 //! session; callback verification is the same code the live adapter runs, so a test that
 //! passes here is a test of what ships.
 
-use crate::common;
-
 use std::sync::{
 	Arc,
 	atomic::{AtomicUsize, Ordering},
@@ -48,6 +46,8 @@ use tokio::sync::{Notify, watch};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use crate::common;
+
 const SECRET: &str = "kyc-integration-secret";
 const PROVIDER: &str = "stub";
 const SUPPORT: &str = "support@evinvest.test";
@@ -67,6 +67,9 @@ const CABINET_ORIGIN: &str = "https://evinvest.test";
 /// The vendor's own words for an exhausted account. It must never reach a browser, so
 /// the tests below grep the response body for this exact string.
 const VENDOR_DETAIL: &str = "insufficient balance on the didit account";
+
+/// The pepper the duplicate-person tests below drive the digest with.
+const PEPPER: &str = "kyc-integration-pepper";
 
 /// A provider that is configured, reachable and simply will not open a session — the
 /// out-of-balance / over-quota / vendor-is-down case.
@@ -229,50 +232,6 @@ struct Harness {
 	notifications: Arc<PgNotifications>,
 	db: common::Db,
 }
-
-async fn setup() -> Option<Harness> {
-	setup_with(Some(Arc::new(StubKyc::new(SECRET.to_string(), KYC_RETURN_URL.to_string())))).await
-}
-
-/// The same router with the vendor swapped out, so a test can drive the two ways
-/// verification becomes unavailable — absent, and present but refusing.
-async fn setup_with(provider: Option<Arc<dyn KycProvider>>) -> Option<Harness> {
-	let db = common::Db::migrated().await?;
-	let pool = db.pool.clone();
-
-	let users = Arc::new(PgUsers::new(pool.clone()));
-	let cases = Arc::new(PgKycCases::new(pool.clone()));
-	let notifications = Arc::new(PgNotifications::new(pool.clone()));
-	let auth = common::signing_auth(users.clone()).await;
-	let state = web::WebState::try_new(
-		auth.clone(),
-		"https://evinvest.test".to_string(),
-		false,
-		common::inert_sign_in(&pool),
-		KycDeps {
-			users: users.clone(),
-			cases: cases.clone(),
-			notifications: notifications.clone(),
-			governance: Arc::new(PgGovernance::new(pool.clone())),
-			provider,
-			support_email: SUPPORT.to_string(),
-			case_ttl_secs: CASE_TTL_SECS,
-		},
-		None,
-	)
-	.await
-	.expect("build the web state");
-
-	Some(Harness {
-		router: web::router(state),
-		auth,
-		users,
-		cases,
-		notifications,
-		db,
-	})
-}
-
 impl Harness {
 	/// A brand-new user, so runs neither collide nor need a clean database.
 	async fn user(&self) -> UserId {
@@ -530,6 +489,72 @@ impl Harness {
 			.await
 			.expect("read case")
 	}
+
+	/// Opens a REAL session in the locker the router reads — issued by the router's own
+	/// signer, so the live-account gate admits it — and returns the cookie header plus the
+	/// CSRF token to pair with it. `None` when Redis is absent (see [`signed_in_as`]).
+	async fn signed_in(&self, user: UserId) -> Option<(String, String)> {
+		self.signed_in_for(user, None).await
+	}
+
+	/// The same, with the access token's remaining lifetime chosen by the caller.
+	///
+	/// A value inside `ACCESS_SKEW_SECS` (30) is what puts `WebSessions::fresh` on its
+	/// REFRESH path — the one that rotates the pair and saves it — which is the only way a
+	/// test can observe whether a handler hands the new token back to the browser.
+	async fn signed_in_for(&self, user: UserId, access_ttl_secs: Option<i64>) -> Option<(String, String)> {
+		std::env::var("REDIS_URL").ok().filter(|u| !u.is_empty())?;
+		let mut tokens = self.auth.open_session(&user.to_string(), "itest".into(), String::new()).await.expect("open a session");
+		if let Some(ttl) = access_ttl_secs {
+			tokens.access_expires_at = now() + ttl;
+		}
+		let sessions = web::WebSessions::from_env().await.expect("session store");
+		let (session_id, csrf, _) = sessions.put(tokens).await.expect("open session").expect("token pair carries a user");
+		Some((format!("ev_session={session_id}; ev_csrf={csrf}"), csrf))
+	}
+}
+
+async fn setup() -> Option<Harness> {
+	setup_with(Some(Arc::new(StubKyc::new(SECRET.to_string(), KYC_RETURN_URL.to_string())))).await
+}
+
+/// The same router with the vendor swapped out, so a test can drive the two ways
+/// verification becomes unavailable — absent, and present but refusing.
+async fn setup_with(provider: Option<Arc<dyn KycProvider>>) -> Option<Harness> {
+	let db = common::Db::migrated().await?;
+	let pool = db.pool.clone();
+
+	let users = Arc::new(PgUsers::new(pool.clone()));
+	let cases = Arc::new(PgKycCases::new(pool.clone()));
+	let notifications = Arc::new(PgNotifications::new(pool.clone()));
+	let auth = common::signing_auth(users.clone()).await;
+	let state = web::WebState::try_new(
+		auth.clone(),
+		"https://evinvest.test".to_string(),
+		false,
+		common::inert_sign_in(&pool),
+		KycDeps {
+			users: users.clone(),
+			cases: cases.clone(),
+			notifications: notifications.clone(),
+			governance: Arc::new(PgGovernance::new(pool.clone())),
+			provider,
+			support_email: SUPPORT.to_string(),
+			case_ttl_secs: CASE_TTL_SECS,
+		},
+		None,
+	)
+	.await
+	.expect("build the web state");
+
+	Some(Harness {
+		router: web::router(state),
+		auth,
+		users,
+		cases,
+		notifications,
+		db,
+	})
 }
 
 fn now() -> i64 {
@@ -874,31 +899,6 @@ async fn the_webhook_needs_no_cookie_and_no_csrf_token() {
 /// `web_sessions.rs`), so a session opened here would be invisible to the router.
 async fn signed_in_as(user_id: &str) -> Option<(String, String)> {
 	signed_in_with(user_id, 900).await
-}
-
-impl Harness {
-	/// Opens a REAL session in the locker the router reads — issued by the router's own
-	/// signer, so the live-account gate admits it — and returns the cookie header plus the
-	/// CSRF token to pair with it. `None` when Redis is absent (see [`signed_in_as`]).
-	async fn signed_in(&self, user: UserId) -> Option<(String, String)> {
-		self.signed_in_for(user, None).await
-	}
-
-	/// The same, with the access token's remaining lifetime chosen by the caller.
-	///
-	/// A value inside `ACCESS_SKEW_SECS` (30) is what puts `WebSessions::fresh` on its
-	/// REFRESH path — the one that rotates the pair and saves it — which is the only way a
-	/// test can observe whether a handler hands the new token back to the browser.
-	async fn signed_in_for(&self, user: UserId, access_ttl_secs: Option<i64>) -> Option<(String, String)> {
-		std::env::var("REDIS_URL").ok().filter(|u| !u.is_empty())?;
-		let mut tokens = self.auth.open_session(&user.to_string(), "itest".into(), String::new()).await.expect("open a session");
-		if let Some(ttl) = access_ttl_secs {
-			tokens.access_expires_at = now() + ttl;
-		}
-		let sessions = web::WebSessions::from_env().await.expect("session store");
-		let (session_id, csrf, _) = sessions.put(tokens).await.expect("open session").expect("token pair carries a user");
-		Some((format!("ev_session={session_id}; ev_csrf={csrf}"), csrf))
-	}
 }
 
 async fn signed_in_with(user_id: &str, access_ttl_secs: i64) -> Option<(String, String)> {
@@ -1570,9 +1570,6 @@ async fn a_verdict_recorded_without_its_level_is_repaired_by_the_redelivery() {
 	assert_eq!(h.kyc_level(user).await, 1, "the retry is what repairs a verdict whose level never landed");
 	assert_eq!(h.kyc_changed_count(user).await, 1, "and it emits the ONE event the original attempt owed the money plane");
 }
-
-/// The pepper the duplicate-person tests below drive the digest with.
-const PEPPER: &str = "kyc-integration-pepper";
 
 /// A stub that computes identity digests, i.e. a deployment with `KYC_IDENTITY_PEPPER`
 /// set. The default stub has none, which is also the shape of a deployment without one.
