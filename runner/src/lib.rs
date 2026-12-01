@@ -27,6 +27,9 @@
 //!   scope_events    — `ScopeEvents`, the per-scope stream relying parties project from
 //!   scope_catalog   — `ScopeCatalogService`: approval kinds and notification topics per namespace
 //!   service_caller  — who calls a service-credential RPC: the bridge token or a client secret
+//!   connections     — `ConnectionService`: an account's provider grants (GitHub), brokered to
+//!                     the backends of first-party apps (`docs/CONNECTIONS.md`)
+//!   seal            — secrets read back at rest (AES-256-GCM, bound to their row)
 //!   approvals       — `ApprovalService` (people) and `ApprovalExecutionService` (proposers):
 //!                     the consilium generalised to every scope, plus the executor loop of
 //!                     this plane's own `concierge:*` kinds
@@ -44,6 +47,7 @@ pub mod authz;
 pub mod bridge;
 pub mod bridge_tls;
 pub mod config;
+pub mod connections;
 pub mod directory;
 pub mod dispatch;
 pub mod genesis;
@@ -58,6 +62,7 @@ pub mod scope_catalog;
 pub mod scope_events;
 pub mod scope_inbox;
 pub mod scopes;
+pub mod seal;
 pub mod second_factor;
 pub mod service_caller;
 pub mod support;

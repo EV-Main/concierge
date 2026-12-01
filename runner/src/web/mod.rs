@@ -26,6 +26,7 @@ mod account;
 pub mod allowlist;
 mod authorize;
 mod cli;
+mod connections;
 mod cors;
 mod kyc;
 mod logout;
@@ -40,7 +41,7 @@ pub mod second_factor;
 mod session;
 mod sign_in;
 mod signup;
-mod single_flight;
+pub(crate) mod single_flight;
 pub mod stepup;
 mod turnstile;
 
@@ -54,6 +55,7 @@ use axum::{
 	routing::{get, post},
 };
 use axum_extra::extract::cookie::{Cookie, SameSite};
+pub use connections::ConnectionDeps;
 use domain::users::UserId;
 use evconcierge_auth::{AuthService, oauth::OAuthProvider};
 /// Re-exported so the integration suite asserts against the cap the route actually
@@ -164,6 +166,7 @@ impl WebState {
 				subscribe_limiter: sign_in.subscribe_limiter,
 				stepup,
 				second_factor,
+				connections: sign_in.connections,
 				public_origin: public_origin.trim_end_matches('/').to_string(),
 				users: kyc.users,
 				kyc_cases: kyc.cases,
@@ -199,6 +202,9 @@ pub struct SignInDeps {
 	/// `None` ⇒ `/auth/second-factor/*` is not mounted and answers 404
 	/// (`SECOND_FACTOR_SEAL_KEY_FILE` unset): no account can enrol a factor.
 	pub second_factor: Option<second_factor::SecondFactorDeps>,
+	/// `None` ⇒ no provider delegates (GitHub is not configured): `/auth/connections/*`
+	/// answer `provider_unavailable` and `/auth/methods` lists no connection.
+	pub connections: Option<ConnectionDeps>,
 }
 
 /// What the identity-verification routes need, gathered so the composition root hands
@@ -227,7 +233,7 @@ pub struct KycDeps {
 pub fn router(state: WebState) -> Router {
 	// The routes a scope's host may call — closed on purpose (`docs/SCOPES-AND-APPROVALS.md`
 	// §3.1). Everything acting on an open session (email verification, password set,
-	// passkey register/remove, second factors, sessions, username, methods, `/auth/me`, notification
+	// passkey register/remove, second factors, connections, sessions, username, methods, `/auth/me`, notification
 	// settings, logout, `/kyc/*`) stays off this list: those carry the CSRF double-submit,
 	// or read the account, and a script on a scope host must be able to start a sign-in but
 	// never act for the account. A scope host proves a mailbox by signing in with a code,
@@ -316,6 +322,9 @@ pub fn router(state: WebState) -> Router {
 		.route("/auth/passkey/register/options", post(passkey::register_options))
 		.route("/auth/passkey/register/verify", post(passkey::register_verify))
 		.route("/auth/passkey/remove", post(passkey::remove))
+		// The account's provider grants (`web::connections`): `PUBLIC_ORIGIN` only, CSRF.
+		.route("/auth/connections/connect", post(connections::connect))
+		.route("/auth/connections/remove", post(connections::remove))
 		// Re-authentication: prove the signed-in account again and move the session's
 		// `auth_time`, without a new session. `PUBLIC_ORIGIN` only (no CORS), CSRF-checked
 		// (`web::reauth`).
@@ -385,6 +394,7 @@ struct Inner {
 	subscribe_limiter: Arc<RateLimiter>,
 	stepup: Option<stepup::Stepup>,
 	second_factor: Option<second_factor::SecondFactor>,
+	connections: Option<ConnectionDeps>,
 	/// The user-facing origin the conductor serves (e.g. `https://evinvest.ltd`).
 	/// Builds the redirect_uri: `{public_origin}/api/callback/auth/<provider>`.
 	public_origin: String,

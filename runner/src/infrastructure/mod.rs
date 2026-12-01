@@ -24,11 +24,14 @@
 //!   transition and its history row in one transaction.
 //! - [`people`] — the decisions about people inside `approvals`: what may be asked at open
 //!   and what an executed one writes, through the same `users` helpers every identity write uses.
+//! - [`connections`] — the grants provider identities carry (`user_identities`) and the
+//!   registry column that lets a client be brokered them.
 //! - [`credentials`] — what this plane checks itself: emailed one-time codes and
 //!   passwords.
 //! - [`email`] — the SMTP transport seam and the rendered messages that cross it.
 
 pub mod approvals;
+pub mod connections;
 pub mod credentials;
 pub mod db;
 pub mod email;

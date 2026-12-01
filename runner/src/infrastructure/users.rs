@@ -150,15 +150,6 @@ pub struct AdminAction {
 	pub client_ip: String,
 	pub user_agent: String,
 }
-
-/// Where a command came from, recorded against its audit row: a decision whose provenance
-/// was never captured cannot be audited afterwards.
-#[derive(Clone, Default)]
-pub struct Audit {
-	pub client_ip: String,
-	pub user_agent: String,
-}
-
 impl AdminAction {
 	/// An action with no human behind it.
 	pub fn system(action: &'static str) -> Self {
@@ -192,6 +183,14 @@ impl AdminAction {
 	}
 }
 
+/// Where a command came from, recorded against its audit row: a decision whose provenance
+/// was never captured cannot be audited afterwards.
+#[derive(Clone, Default)]
+pub struct Audit {
+	pub client_ip: String,
+	pub user_agent: String,
+}
+
 /// What [`UserDirectoryRepository::reinstate_outside_governance`] did.
 ///
 /// The refusal is the point. `ReinstateUser` is one admin's button, and a suspension the
@@ -214,6 +213,22 @@ pub struct AuthzRecord {
 	pub status: UserStatus,
 	pub token_version: u64,
 }
+/// Whom an account handle — an email or a username — names.
+pub enum Named {
+	One(UserId),
+	Nobody,
+	/// Several accounts answer to it; it names none of them.
+	Several,
+}
+impl Named {
+	pub fn id(&self) -> Option<UserId> {
+		match self {
+			Self::One(id) => Some(*id),
+			Self::Nobody | Self::Several => None,
+		}
+	}
+}
+
 #[derive(sqlx::FromRow)]
 struct UserRow {
 	id: Uuid,
@@ -819,23 +834,6 @@ async fn reset_notification_settings(conn: &mut PgConnection, user: UserId) -> R
 	Ok(())
 }
 
-/// Whom an account handle — an email or a username — names.
-pub enum Named {
-	One(UserId),
-	Nobody,
-	/// Several accounts answer to it; it names none of them.
-	Several,
-}
-
-impl Named {
-	pub fn id(&self) -> Option<UserId> {
-		match self {
-			Self::One(id) => Some(*id),
-			Self::Nobody | Self::Several => None,
-		}
-	}
-}
-
 /// THE resolver for every surface that names an account by handle (password sign-in,
 /// grants). An email names the accounts it is verified on or backs a password of —
 /// what a stranger merely typed into a provider names nobody. Only when no account
@@ -909,7 +907,10 @@ async fn link(conn: &mut PgConnection, provider: Provider, subject: &str, user: 
 		.bind(now)
 		.execute(&mut *conn)
 		.await
-		.map_err(repo_err)?;
+		.map_err(|err| match &err {
+			sqlx::Error::Database(db) if db.constraint() == Some("user_identities_one_github") => DomainError::Conflict("the account is connected to another GitHub account".into()),
+			_ => repo_err(err),
+		})?;
 	Ok(())
 }
 

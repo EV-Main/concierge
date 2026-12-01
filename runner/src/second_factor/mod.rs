@@ -6,14 +6,13 @@
 //! routes, the store and every consumer see only the kind's name and opaque JSON, so a new
 //! kind changes nothing outside this module.
 
-mod seal;
+mod binding;
 mod totp;
 
 use std::{any::Any, marker::PhantomData};
 
+pub(crate) use binding::Binding;
 use evconcierge_auth::stepup::Aal;
-pub(crate) use seal::Binding;
-pub use seal::SealKey;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use totp::Totp;
@@ -23,62 +22,6 @@ use totp::Totp;
 pub enum FactorKind {
 	Totp,
 }
-
-/// The answer does not prove the factor.
-pub(crate) struct Wrong;
-
-pub(crate) trait Factor: 'static {
-	/// What a proof minted on this kind's answer says it gave (`evconcierge_auth::stepup`).
-	const AAL: Aal;
-	/// What is kept, sealed, for the factor: its secret and whatever state verification moves.
-	type Material: Serialize + DeserializeOwned;
-	/// What is kept, sealed, between the start of an enrolment and its proof.
-	type Enrolling: Serialize + DeserializeOwned;
-	/// Shown once, at enrolment, so the person can set the factor up on their side.
-	type Offer: Serialize;
-	/// The proof that ends an enrolment.
-	type EnrolResponse: DeserializeOwned;
-	/// Sent with a verification's options.
-	type Challenge: Serialize;
-	/// Held by the ceremony between options and the answer.
-	type Pending: Send + 'static;
-	type Response: DeserializeOwned;
-
-	fn begin_enrol(account: &str) -> (Self::Enrolling, Self::Offer);
-	fn finish_enrol(enrolling: Self::Enrolling, response: Self::EnrolResponse, now: u64) -> Result<Self::Material, Wrong>;
-	fn challenge(material: &Self::Material) -> (Self::Challenge, Self::Pending);
-	fn verify(material: &mut Self::Material, pending: Self::Pending, response: Self::Response, now: u64) -> Result<(), Wrong>;
-}
-
-pub(crate) struct Enrolment {
-	/// The kind's [`Factor::Enrolling`], to be sealed.
-	pub enrolling: Vec<u8>,
-	pub offer: Value,
-}
-
-pub(crate) struct Challenged {
-	pub challenge: Value,
-	pub pending: Box<dyn Any + Send>,
-}
-
-pub(crate) enum Checked {
-	/// Proven; the material as it must be stored from now on.
-	Right(Vec<u8>),
-	Wrong,
-	/// The answer is not shaped as this kind's answer at all: no guess was made.
-	Malformed,
-}
-
-/// Stored material that does not read back as its kind's: a write of ours went wrong.
-#[derive(Debug)]
-pub(crate) struct Corrupt;
-
-impl std::fmt::Display for Corrupt {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str("second-factor material does not parse as its kind")
-	}
-}
-
 impl FactorKind {
 	pub(crate) fn begin_enrol(self, account: &str) -> Enrolment {
 		self.ops().begin_enrol(account)
@@ -108,12 +51,67 @@ impl FactorKind {
 	}
 }
 
+pub(crate) trait Factor: 'static {
+	/// What a proof minted on this kind's answer says it gave (`evconcierge_auth::stepup`).
+	const AAL: Aal;
+	/// What is kept, sealed, for the factor: its secret and whatever state verification moves.
+	type Material: Serialize + DeserializeOwned;
+	/// What is kept, sealed, between the start of an enrolment and its proof.
+	type Enrolling: Serialize + DeserializeOwned;
+	/// Shown once, at enrolment, so the person can set the factor up on their side.
+	type Offer: Serialize;
+	/// The proof that ends an enrolment.
+	type EnrolResponse: DeserializeOwned;
+	/// Sent with a verification's options.
+	type Challenge: Serialize;
+	/// Held by the ceremony between options and the answer.
+	type Pending: Send + 'static;
+	type Response: DeserializeOwned;
+
+	fn begin_enrol(account: &str) -> (Self::Enrolling, Self::Offer);
+	fn finish_enrol(enrolling: Self::Enrolling, response: Self::EnrolResponse, now: u64) -> Result<Self::Material, Wrong>;
+	fn challenge(material: &Self::Material) -> (Self::Challenge, Self::Pending);
+	fn verify(material: &mut Self::Material, pending: Self::Pending, response: Self::Response, now: u64) -> Result<(), Wrong>;
+}
+
 trait Ops: Sync {
 	fn aal(&self) -> Aal;
 	fn begin_enrol(&self, account: &str) -> Enrolment;
 	fn finish_enrol(&self, enrolling: &[u8], response: Value, now: u64) -> Result<Checked, Corrupt>;
 	fn challenge(&self, material: &[u8]) -> Result<Challenged, Corrupt>;
 	fn verify(&self, material: &[u8], pending: Box<dyn Any + Send>, response: Value, now: u64) -> Result<Checked, Corrupt>;
+}
+
+/// The answer does not prove the factor.
+pub(crate) struct Wrong;
+
+pub(crate) struct Enrolment {
+	/// The kind's [`Factor::Enrolling`], to be sealed.
+	pub enrolling: Vec<u8>,
+	pub offer: Value,
+}
+
+pub(crate) struct Challenged {
+	pub challenge: Value,
+	pub pending: Box<dyn Any + Send>,
+}
+
+pub(crate) enum Checked {
+	/// Proven; the material as it must be stored from now on.
+	Right(Vec<u8>),
+	Wrong,
+	/// The answer is not shaped as this kind's answer at all: no guess was made.
+	Malformed,
+}
+
+/// Stored material that does not read back as its kind's: a write of ours went wrong.
+#[derive(Debug)]
+pub(crate) struct Corrupt;
+
+impl std::fmt::Display for Corrupt {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("second-factor material does not parse as its kind")
+	}
 }
 
 struct As<F>(PhantomData<fn() -> F>);
