@@ -53,12 +53,6 @@ pub fn random_state() -> Result<String, ConciergeError> {
 	random_b64("an authorize state", STATE_BYTES)
 }
 
-fn random_b64(what: &'static str, len: usize) -> Result<String, ConciergeError> {
-	let mut bytes = vec![0u8; len];
-	getrandom::fill(&mut bytes).map_err(|source| ConciergeError::Randomness { what, source })?;
-	Ok(URL_SAFE_NO_PAD.encode(bytes))
-}
-
 /// Ask concierge to show its account picker even when the browser is already signed in.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Prompt {
@@ -78,7 +72,6 @@ pub struct Authorize<'a> {
 	pub verifier: &'a PkceVerifier,
 	pub prompt: Option<Prompt>,
 }
-
 impl Authorize<'_> {
 	pub fn url(&self) -> String {
 		let mut url = format!(
@@ -95,6 +88,12 @@ impl Authorize<'_> {
 		}
 		url
 	}
+}
+
+fn random_b64(what: &'static str, len: usize) -> Result<String, ConciergeError> {
+	let mut bytes = vec![0u8; len];
+	getrandom::fill(&mut bytes).map_err(|source| ConciergeError::Randomness { what, source })?;
+	Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 /// RFC 3986 query-component encoding: everything but the unreserved set is `%XX`.

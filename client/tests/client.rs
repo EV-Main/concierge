@@ -4,14 +4,17 @@
 use std::sync::{Arc, Mutex};
 
 use evconcierge_client::{
-	Authorize, ClientConfig, ClientTokens, ConciergeClient, ConciergeError, DEFAULT_INBOX_LIMIT, InboxQuery, MarkRead, Me, PkceVerifier, Prompt, ScopeCatalog, proto, random_state,
+	Authorize, ClientConfig, ClientTokens, ConciergeClient, ConciergeError, ConnectionUnusable, DEFAULT_INBOX_LIMIT, InboxQuery, MarkRead, Me, PkceVerifier, Prompt, ScopeCatalog, proto,
+	random_state,
 };
 use proto::{
-	ClientTokenResponse, EmitRequest, EmitResponse, ExchangeCodeRequest, GetScopeCatalogRequest, GetScopeNotificationSettingsRequest, GetScopeUnreadCountRequest, GetUnreadCountResponse,
-	JwksRequest, JwksResponse, ListNotificationsResponse, ListScopeNotificationsRequest, ListSessionsRequest, ListSessionsResponse, LogoutRequest, LogoutResponse, MarkReadResponse,
-	MarkScopeNotificationsReadRequest, NotificationSettings, PublishCatalogRequest, PublishCatalogResponse, PublishScopeCatalogRequest, PublishScopeCatalogResponse,
-	RefreshClientTokenRequest, RefreshRequest, RevokeSessionRequest, RevokeSessionResponse, SetScopeTopicSubscriptionRequest, TokenResponse, UserProfile,
+	ClientTokenResponse, ConnectionProvider, EmitRequest, EmitResponse, ExchangeCodeRequest, GetConnectionTokenRequest, GetScopeCatalogRequest, GetScopeNotificationSettingsRequest,
+	GetScopeUnreadCountRequest, GetUnreadCountResponse, JwksRequest, JwksResponse, ListConnectionsRequest, ListConnectionsResponse, ListNotificationsResponse, ListScopeNotificationsRequest,
+	ListSessionsRequest, ListSessionsResponse, LogoutRequest, LogoutResponse, MarkReadResponse, MarkScopeNotificationsReadRequest, NotificationSettings, PublishCatalogRequest,
+	PublishCatalogResponse, PublishScopeCatalogRequest, PublishScopeCatalogResponse, PullConnectionEventsRequest, PullConnectionEventsResponse, RefreshClientTokenRequest, RefreshRequest,
+	RevokeSessionRequest, RevokeSessionResponse, SetScopeTopicSubscriptionRequest, TokenResponse, UserProfile,
 	auth_service_server::{AuthService, AuthServiceServer},
+	connection_service_server::{ConnectionService, ConnectionServiceServer},
 	scope_catalog_service_server::{ScopeCatalogService, ScopeCatalogServiceServer},
 	scope_inbox_service_server::{ScopeInboxService, ScopeInboxServiceServer},
 };
@@ -24,6 +27,18 @@ use uuid::Uuid;
 /// RFC 7636, Appendix B.
 const RFC_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const RFC_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+// --- the direction's inbox ----------------------------------------------------------------
+
+const ANN: &str = "6f1c8a4e-2b0d-4c61-9b8e-0a1d2c3e4f50";
+
+// --- the calls, against a fake concierge --------------------------------------------------
+
+/// A `GetConnectionToken` as the fake saw it: `x-ev-client-id`, `authorization`, the request.
+type ConnectionCall = (Option<String>, Option<String>, GetConnectionTokenRequest);
+
+/// A `PublishScopeCatalog` as the fake saw it: `x-ev-client-id`, `authorization`, `version`.
+type ScopePublish = (Option<String>, Option<String>, u64);
 
 // --- PKCE and the authorize URL -------------------------------------------------------
 
@@ -252,11 +267,6 @@ fn get_me_profile_should_keep_the_permissions_as_concierge_sent_them() {
 	assert_eq!(me.permissions, vec!["sa.leads.read".to_owned(), "sa.places.write".to_owned()]);
 }
 
-// --- the calls, against a fake concierge --------------------------------------------------
-
-/// A `PublishScopeCatalog` as the fake saw it: `x-ev-client-id`, `authorization`, `version`.
-type ScopePublish = (Option<String>, Option<String>, u64);
-
 /// What the fake concierge answers and what it was sent.
 #[derive(Clone, Default)]
 struct FakeConcierge {
@@ -266,6 +276,8 @@ struct FakeConcierge {
 	scope_publishes: Arc<Mutex<Vec<ScopePublish>>>,
 	inbox_calls: Arc<Mutex<Vec<InboxCall>>>,
 	inbox_refusal: Arc<Mutex<Option<Status>>>,
+	connection_calls: Arc<Mutex<Vec<ConnectionCall>>>,
+	connection_refusal: Arc<Mutex<Option<Status>>>,
 }
 
 impl FakeConcierge {
@@ -286,6 +298,25 @@ impl FakeConcierge {
 			refresh_token: "refresh".into(),
 			refresh_expires_at: 1_702_592_000,
 		}))
+	}
+
+	fn inbox_call<T: std::fmt::Debug>(&self, rpc: &'static str, request: &Request<T>) -> Result<(), Status> {
+		let header = |name: &str| request.metadata().get(name).map(|v| v.to_str().unwrap().to_owned());
+		self.inbox_calls.lock().unwrap().push(InboxCall {
+			rpc,
+			client_id: header("x-ev-client-id"),
+			authorization: header("authorization"),
+			user_token: header("x-ev-user-token"),
+			message: format!("{:?}", request.get_ref()),
+		});
+		match self.inbox_refusal.lock().unwrap().clone() {
+			Some(status) => Err(status),
+			None => Ok(()),
+		}
+	}
+
+	fn inbox_calls(&self) -> Vec<InboxCall> {
+		self.inbox_calls.lock().unwrap().clone()
 	}
 }
 
@@ -339,6 +370,34 @@ impl ScopeCatalogService for FakeConcierge {
 	}
 }
 
+#[async_trait::async_trait]
+impl ConnectionService for FakeConcierge {
+	async fn list_connections(&self, _: Request<ListConnectionsRequest>) -> Result<Response<ListConnectionsResponse>, Status> {
+		Err(Status::unimplemented("not in this fake"))
+	}
+
+	async fn get_connection_token(&self, request: Request<GetConnectionTokenRequest>) -> Result<Response<proto::ConnectionToken>, Status> {
+		let header = |name: &str| request.metadata().get(name).map(|v| v.to_str().unwrap().to_owned());
+		let call = (header("x-ev-client-id"), header("authorization"), request.get_ref().clone());
+		self.connection_calls.lock().unwrap().push(call);
+		if let Some(refusal) = self.connection_refusal.lock().unwrap().clone() {
+			return Err(refusal);
+		}
+		Ok(Response::new(proto::ConnectionToken {
+			access_token: "ghu_TOKEN".into(),
+			expires_at: 1_700_028_800,
+			connection: Some(proto::Connection {
+				login: "octocat".into(),
+				..proto::Connection::default()
+			}),
+		}))
+	}
+
+	async fn pull_connection_events(&self, _: Request<PullConnectionEventsRequest>) -> Result<Response<PullConnectionEventsResponse>, Status> {
+		Err(Status::unimplemented("not in this fake"))
+	}
+}
+
 /// Serve `fake` on a loopback port and return a client pointed at it.
 async fn serve(fake: FakeConcierge) -> ConciergeClient {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -347,7 +406,8 @@ async fn serve(fake: FakeConcierge) -> ConciergeClient {
 		Server::builder()
 			.add_service(AuthServiceServer::new(fake.clone()))
 			.add_service(ScopeCatalogServiceServer::new(fake.clone()))
-			.add_service(ScopeInboxServiceServer::new(fake))
+			.add_service(ScopeInboxServiceServer::new(fake.clone()))
+			.add_service(ConnectionServiceServer::new(fake))
 			.serve_with_incoming(TcpIncoming::from(listener)),
 	);
 	ConciergeClient::connect_lazy(ClientConfig::new(format!("http://{addr}"), "sa", "client-SECRET")).unwrap()
@@ -440,10 +500,6 @@ async fn a_call_to_a_concierge_nobody_listens_on_should_be_unavailable() {
 	assert!(error.is_transient());
 }
 
-// --- the direction's inbox ----------------------------------------------------------------
-
-const ANN: &str = "6f1c8a4e-2b0d-4c61-9b8e-0a1d2c3e4f50";
-
 /// An inbox call as the fake saw it: the RPC, `x-ev-client-id`, `authorization`,
 /// `x-ev-user-token`, and the request message's `Debug`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -453,27 +509,6 @@ struct InboxCall {
 	authorization: Option<String>,
 	user_token: Option<String>,
 	message: String,
-}
-
-impl FakeConcierge {
-	fn inbox_call<T: std::fmt::Debug>(&self, rpc: &'static str, request: &Request<T>) -> Result<(), Status> {
-		let header = |name: &str| request.metadata().get(name).map(|v| v.to_str().unwrap().to_owned());
-		self.inbox_calls.lock().unwrap().push(InboxCall {
-			rpc,
-			client_id: header("x-ev-client-id"),
-			authorization: header("authorization"),
-			user_token: header("x-ev-user-token"),
-			message: format!("{:?}", request.get_ref()),
-		});
-		match self.inbox_refusal.lock().unwrap().clone() {
-			Some(status) => Err(status),
-			None => Ok(()),
-		}
-	}
-
-	fn inbox_calls(&self) -> Vec<InboxCall> {
-		self.inbox_calls.lock().unwrap().clone()
-	}
 }
 
 #[async_trait::async_trait]
@@ -652,7 +687,8 @@ async fn emit_scope_notification_should_carry_the_client_credential_and_no_user_
 	assert_eq!(calls[0].client_id.as_deref(), Some("sa"));
 	assert_eq!(calls[0].authorization.as_deref(), Some("Bearer client-SECRET"));
 	assert_eq!(calls[0].user_token, None, "an emit acts for the service, not for a user");
-	assert!(calls[0].message.contains("sa:leads:new") && calls[0].message.contains(ANN), "{:?}", calls[0]);
+	assert!(calls[0].message.contains("sa:leads:new"), "{:?}", calls[0]);
+	assert!(calls[0].message.contains(ANN), "{:?}", calls[0]);
 }
 
 #[tokio::test]
@@ -763,4 +799,47 @@ async fn an_inbox_read_with_a_refused_credential_should_be_refused() {
 	let error = client.scope_unread_count(ann()).await.unwrap_err();
 
 	assert!(matches!(error, ConciergeError::Refused { code: Code::Unauthenticated }), "{error:?}");
+}
+
+#[tokio::test]
+async fn connection_token_should_carry_the_credential_and_answer_the_token() {
+	let fake = FakeConcierge::default();
+	let client = serve(fake.clone()).await;
+
+	let token = client.connection_token(ann(), ConnectionProvider::Github, true).await.unwrap().unwrap();
+
+	assert_eq!(token.access_token, "ghu_TOKEN");
+	assert_eq!(token.login, "octocat");
+	assert_eq!(token.expires_at, std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_028_800));
+	assert!(!format!("{token:?}").contains("ghu_TOKEN"), "Debug never prints the token");
+	let (client_id, authorization, sent) = fake.connection_calls.lock().unwrap()[0].clone();
+	assert_eq!((client_id.as_deref(), authorization.as_deref()), (Some("sa"), Some("Bearer client-SECRET")));
+	assert_eq!(
+		sent,
+		GetConnectionTokenRequest {
+			user_id: ann().to_string(),
+			provider: ConnectionProvider::Github.into(),
+			force_refresh: true,
+		}
+	);
+}
+
+#[tokio::test]
+async fn a_connection_concierge_cannot_use_should_be_an_answer_and_anything_else_an_error() {
+	for (status, unusable) in [
+		(Status::not_found("not_connected"), ConnectionUnusable::NotConnected),
+		(Status::failed_precondition("not_authorized"), ConnectionUnusable::NotAuthorized),
+		(Status::failed_precondition("connection_broken: revoked"), ConnectionUnusable::Broken { reason: "revoked".into() }),
+	] {
+		let fake = FakeConcierge::default();
+		*fake.connection_refusal.lock().unwrap() = Some(status);
+		let client = serve(fake).await;
+		assert_eq!(client.connection_token(ann(), ConnectionProvider::Github, false).await.unwrap().unwrap_err(), unusable);
+	}
+
+	let fake = FakeConcierge::default();
+	*fake.connection_refusal.lock().unwrap() = Some(Status::unavailable("the provider could not be reached"));
+	let client = serve(fake).await;
+	let error = client.connection_token(ann(), ConnectionProvider::Github, false).await.unwrap_err();
+	assert!(error.is_transient(), "{error:?}");
 }
