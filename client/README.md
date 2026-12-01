@@ -18,6 +18,16 @@ the EV identity plane. Server-side only: the client secret never reaches a brows
   `scope_notification_settings` by concierge's `user_id`; `mark_scope_notifications_read`
   and `set_scope_topic_subscription` with the access token this client holds for the
   user, sent as `x-ev-user-token` beside the client credential.
+- **A staff user's connections** (`ConnectionService`, concierge `docs/CONNECTIONS.md`), for a
+  client whose registry row lists the provider: `connection_token(user_id, provider,
+  force_refresh)` answers `Ok(ConnectionToken)` — an access token to act on GitHub as the
+  user, its expiry and their login — or `Err(ConnectionUnusable)` (`NotConnected`,
+  `NotAuthorized`, `Broken { reason }`: each one means "send the person to their concierge
+  account page"). When GitHub refuses a brokered token, ask once more with
+  `force_refresh = true`: that is how concierge learns of a revocation now.
+  `connections(user_id)` names the user on GitHub; `pull_connection_events(after, limit)`
+  keeps those names fresh — full snapshots, upsert the newer `position`, delete on
+  `REMOVED`.
 
 ```rust
 use evconcierge_client::{Authorize, ClientConfig, ConciergeClient, PkceVerifier, random_state};
