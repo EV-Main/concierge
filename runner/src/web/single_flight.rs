@@ -1,9 +1,9 @@
 //! Per-key single flight: at most one in-flight section per key, across every process
 //! sharing `REDIS_URL`.
 //!
-//! The two callers are the session refresh (two racing rotations of one refresh token
-//! read as theft upstream) and `/kyc/start` (two racing starts buy two paid vendor
-//! sessions). Both need the same thing — "the second caller waits for the first and then
+//! The callers are the session refresh (two racing rotations of one refresh token read
+//! as theft upstream), `/kyc/start` (two racing starts buy two paid vendor sessions) and a
+//! connection's grant refresh (GitHub rotates the refresh token: a second use breaks it). Both need the same thing — "the second caller waits for the first and then
 //! re-reads" — and neither wants a database lock, because what they hold it across is a
 //! network round trip.
 //!
@@ -33,7 +33,7 @@ const POLL: Duration = Duration::from_millis(50);
 const RENEW: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) end return 0";
 const RELEASE: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0";
 
-pub(super) struct KeyedLocks<K> {
+pub(crate) struct KeyedLocks<K> {
 	ns: &'static str,
 	redis: Option<ConnectionManager>,
 	locks: Mutex<HashMap<K, Arc<Mutex<()>>>>,
@@ -41,7 +41,7 @@ pub(super) struct KeyedLocks<K> {
 
 impl<K: Hash + Eq + Display> KeyedLocks<K> {
 	/// Leases in Redis when `REDIS_URL` is set, under `flight:<ns>:`.
-	pub(super) async fn from_env(ns: &'static str) -> color_eyre::Result<Self> {
+	pub(crate) async fn from_env(ns: &'static str) -> color_eyre::Result<Self> {
 		let redis = match std::env::var("REDIS_URL").ok().filter(|u| !u.is_empty()) {
 			Some(url) => Some(
 				redis::Client::open(url.as_str())
@@ -62,7 +62,7 @@ impl<K: Hash + Eq + Display> KeyedLocks<K> {
 	/// Run `section` as the key's only one in flight. `Err` when the turn did not come within
 	/// [`WAIT`] or Redis failed under it; a section whose lease was lost is dropped
 	/// mid-flight rather than finished unexcluded.
-	pub(super) async fn run<T>(&self, key: K, section: impl Future<Output = T>) -> color_eyre::Result<T> {
+	pub(crate) async fn run<T>(&self, key: K, section: impl Future<Output = T>) -> color_eyre::Result<T> {
 		let ns = self.ns;
 		let lease = format!("flight:{ns}:{key}");
 		let token = random_token(16);

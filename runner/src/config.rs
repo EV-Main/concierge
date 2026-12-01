@@ -134,6 +134,16 @@ ev::settings! {
 		/// is the secret; the path is not, so this field is not `#[secret]`. Losing the key
 		/// loses every enrolled factor: each account then recovers with a code.
 		second_factor_seal_key_file: Option<String>,
+		/// The key connections' grants are sealed under (`docs/CONNECTIONS.md`): a file holding
+		/// 32 random bytes, standard base64. REQUIRED whenever GitHub sign-in is configured
+		/// (`GITHUB_CLIENT_ID`), because every GitHub sign-in records a grant: the boot is
+		/// refused without it. A key of its own, not the second factors': losing or rotating it
+		/// breaks every connection (each person reconnects) and nothing else.
+		connection_seal_key_file: Option<String>,
+		/// The platform GitHub App's slug: the account page links
+		/// `https://github.com/apps/<slug>/installations/new` to choose repositories. Unset ⇒
+		/// no link.
+		github_app_slug: Option<String>,
 		/// Account-less subscribe attempts allowed per client IP per window.
 		subscribe_rate_limit: u32 = "5",
 		subscribe_rate_window_secs: u64 = "3600",

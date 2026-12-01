@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use crate::web::{now_secs, random_token};
+use crate::web::{connections::Link, now_secs, random_token};
 
 /// The OAuth handshake (PKCE/state/nonce) lives at most this long between authorize and callback.
 pub const OAUTH_TX_TTL: i64 = 600;
@@ -17,6 +17,9 @@ pub const OAUTH_TX_TTL: i64 = 600;
 /// entry is dropped (that abandoned login simply has to restart). Upstream rate-limiting
 /// is the first line of defense; this is defense-in-depth.
 const MAX_OAUTH_TXNS: usize = 10_000;
+
+/// The longest `returnTo` kept. A landing path is short; anything longer is a payload.
+const MAX_RETURN_TO: usize = 2048;
 
 /// A fresh PKCE verifier/challenge plus anti-forgery state and nonce.
 pub struct Challenge {
@@ -41,9 +44,6 @@ impl Challenge {
 		}
 	}
 }
-
-/// The longest `returnTo` kept. A landing path is short; anything longer is a payload.
-const MAX_RETURN_TO: usize = 2048;
 
 /// Keep a post-login redirect target same-origin to defeat open-redirects.
 ///
@@ -76,6 +76,8 @@ pub struct OAuthTx {
 	pub nonce: String,
 	pub code_verifier: String,
 	pub return_to: String,
+	/// A connect trip from the account page (`web::connections`), not a sign-in.
+	pub link: Option<Link>,
 	created_at: i64,
 }
 
@@ -93,7 +95,7 @@ impl OAuthTxStore {
 	/// Store a transaction, returning its id (the `ev_oauth_tx` cookie value). Evicts on
 	/// write: abandoned logins never replay their cookie, so `take` never frees them — drop
 	/// every expired entry here, and if the cap is still hit, drop the oldest.
-	pub async fn put(&self, provider: &'static str, state: String, nonce: String, code_verifier: String, return_to: String) -> String {
+	pub async fn put(&self, provider: &'static str, state: String, nonce: String, code_verifier: String, return_to: String, link: Option<Link>) -> String {
 		let id = random_token(32);
 		let now = now_secs();
 		let tx = OAuthTx {
@@ -102,6 +104,7 @@ impl OAuthTxStore {
 			nonce,
 			code_verifier,
 			return_to,
+			link,
 			created_at: now,
 		};
 		let mut txns = self.txns.lock().await;

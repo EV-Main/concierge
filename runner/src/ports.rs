@@ -29,7 +29,7 @@ use async_trait::async_trait;
 use domain::{
 	approvals::{Action, ApprovalState, Decision, Field, Outcome, PlatformPolicy, ScopePolicy, Vote as ApprovalVote},
 	architecture::{Reader, Repository},
-	auth::ProvenIdentity,
+	auth::{ProvenIdentity, Provider},
 	authz::Role,
 	error::DomainError,
 	iam::{Catalog, Target},
@@ -47,6 +47,890 @@ use crate::{
 		users::{AdminAction, AdminUserRow, AuthzRecord, Reinstatement},
 	},
 };
+
+/// The highest level an identity-verification VENDOR may ever cause.
+///
+/// ONE, because one is what the vendor actually checks. There is a single Didit
+/// workflow (`DIDIT_WORKFLOW_ID`) and it verifies a document and a selfie — the tier-1
+/// evidence. Tier 2 means "everything in tier 1 plus proof of address and source of
+/// funds" (`banking`'s `users.proto`), and no workflow we run asks for either, so a
+/// vendor approval is evidence for tier 1 and nothing more. Raising this again is not a
+/// constant edit: it is a second workflow id, selected by tier inside
+/// `KycProvider::start_session`, and this ceiling is what stops the constant and the
+/// vendor drifting apart in the meantime.
+///
+/// Tier 3 is the ceiling of a human decision (`UserDirectory.SetKycLevel` under
+/// `Kyc::Manage`), and so is every downgrade.
+///
+/// This is also the clamp that retires the cases opened while `/kyc/start` still took
+/// the tier from the request body: rows asking for 2 are already in the table, some of
+/// them still running, and refusing the tier at the entry point does nothing for a case
+/// that was opened yesterday. Clamping where the verdict is APPLIED is what makes those
+/// grant a 1 when they land.
+///
+/// NOT the `kyc_cases_requested_tier` CHECK, which still reads `BETWEEN 1 AND 2` and is
+/// meant to: that one bounds the tier a provider may be ASKED for and follows the
+/// platform's tier model, this one bounds what an approval may GRANT and follows the
+/// configured workflow. `0014_kyc_requested_tier_intent.sql` is the argument.
+pub const PROVIDER_MAX_TIER: u32 = 1;
+
+/// How long a signed webhook stays acceptable. Past this, a captured-and-replayed
+/// delivery is refused on age alone rather than on idempotency.
+pub const KYC_CALLBACK_WINDOW_SECS: i64 = 300;
+
+/// How long an emailed code works.
+pub const CODE_TTL_SECS: i64 = 600;
+
+/// A sign-up ticket outlives its code: a mail that is late, or a code that expired while
+/// the tab sat open, is recovered by a resend under the same ticket.
+pub const SIGNUP_TICKET_TTL_SECS: i64 = 24 * 60 * 60;
+/// Wrong guesses a code survives before it burns (`email_codes_attempts`).
+pub const CODE_MAX_ATTEMPTS: i32 = 5;
+/// Codes one address may be sent per [`CODE_SEND_WINDOW_SECS`] for one purpose, counted
+/// in the table so the cap holds across replicas. Per purpose, so a session asking for
+/// verification codes cannot spend the budget the address's owner needs to sign in.
+pub const CODE_SENDS_PER_WINDOW: i64 = 5;
+pub const CODE_SEND_WINDOW_SECS: i64 = 900;
+/// Verification codes one account may be sent per [`VERIFY_BUDGET_WINDOW_SECS`]. The
+/// per-window cap alone lets a session mail its address 480 codes a day.
+pub const VERIFY_CODES_PER_DAY: i64 = 10;
+/// Wrong verification codes one account may present per [`VERIFY_BUDGET_WINDOW_SECS`],
+/// summed across its codes: each code burns on its fifth wrong guess, so without this a
+/// day of fresh codes is fifty guesses at the mailbox.
+pub const VERIFY_WRONG_PER_DAY: i64 = 20;
+pub const VERIFY_BUDGET_WINDOW_SECS: i64 = 24 * 60 * 60;
+/// Failed password guesses before the password locks for [`PASSWORD_LOCK_SECS`]. The
+/// lock is on the password only: a code still signs the account in, so nobody can lock
+/// an owner out of their own account by guessing at it.
+pub const PASSWORD_MAX_FAILURES: i32 = 10;
+
+pub const PASSWORD_LOCK_SECS: i64 = 900;
+/// Confirmed second factors an account may hold. A person keeps one or two; the cap bounds
+/// what one stolen, factor-fresh session can plant.
+pub const MAX_SECOND_FACTORS: i64 = 5;
+
+/// How long an enrolment begun and not yet proven stays usable.
+pub const SECOND_FACTOR_ENROLMENT_TTL_SECS: i64 = 600;
+/// Wrong answers an account may give, across all its factors and recovery codes, per
+/// [`SECOND_FACTOR_WINDOW_SECS`] before every answer is refused for
+/// [`SECOND_FACTOR_LOCK_SECS`]; and per day, before every answer is refused until that day's
+/// window ends. A six-digit code with three steps accepted is one in 333 333 per guess.
+pub const SECOND_FACTOR_WRONG_PER_WINDOW: i32 = 5;
+pub const SECOND_FACTOR_WINDOW_SECS: i64 = 900;
+pub const SECOND_FACTOR_LOCK_SECS: i64 = 900;
+pub const SECOND_FACTOR_WRONG_PER_DAY: i32 = 20;
+pub const SECOND_FACTOR_DAY_SECS: i64 = 24 * 60 * 60;
+/// Run inside the transaction that holds the factor's row, so the material it reads is the
+/// material it replaces.
+pub type Check = Box<dyn FnOnce(&SealedFactor) -> Result<Verdict, DomainError> + Send>;
+
+/// Grants over tenant namespaces, and the catalogs that give them meaning.
+#[async_trait]
+pub trait GrantRepository: Send + Sync {
+	/// The actor's say over `namespace` right now, from their persisted record — for reads,
+	/// which need no lock.
+	async fn authority(&self, actor: &GrantActor, namespace: &str) -> Result<GrantAuthority, DomainError>;
+
+	/// The actor's seat and status, their own grants, and the subject's row are all read
+	/// inside the write transaction, and authority is settled before the subject is looked
+	/// at. `NotFound` for an unknown subject, said only to a seat.
+	async fn grant(&self, subject: &GrantSubject, target: &Target, actor: &GrantActor, action: &AdminAction, now: i64) -> Result<GrantOutcome, DomainError>;
+
+	async fn revoke(&self, subject: &GrantSubject, target: &Target, actor: &GrantActor, action: &AdminAction, now: i64) -> Result<RevokeOutcome, DomainError>;
+
+	/// Every active grant inside `namespace`, oldest first. `None`: no such tenant.
+	async fn holders(&self, namespace: &str) -> Result<Option<Vec<GrantHolderRecord>>, DomainError>;
+
+	/// The active targets `user` holds, in every namespace, and the namespaces of the scopes
+	/// they are a member of.
+	async fn holdings_of(&self, user: UserId) -> Result<(Vec<Target>, BTreeSet<String>), DomainError>;
+
+	/// The current catalog of every tenant that has one.
+	async fn catalogs(&self) -> Result<Vec<TenantCatalog>, DomainError>;
+
+	/// The current catalog of `namespace`. `None`: no tenant, or it never published.
+	async fn catalog(&self, namespace: &str) -> Result<Option<TenantCatalog>, DomainError>;
+
+	/// The namespace of the tenant whose client's tokens carry `audience`.
+	async fn audience_namespace(&self, audience: &str) -> Result<Option<String>, DomainError>;
+
+	/// Keep `catalog` as `namespace`'s current one, published by `client_id`, unless it is
+	/// not newer than the stored one.
+	async fn publish(&self, namespace: &str, client_id: &str, catalog: &Catalog, now: i64) -> Result<PublishOutcome, DomainError>;
+}
+
+/// Relying parties: the client registry, one-time codes and refresh families. Each
+/// method is internally atomic.
+#[async_trait]
+pub trait RelyingPartyRepository: Send + Sync {
+	async fn client(&self, client_id: &str) -> Result<Option<ClientRecord>, DomainError>;
+
+	/// Every registered client, for the boot's secret sync and verifier audiences.
+	async fn clients(&self) -> Result<Vec<ClientRecord>, DomainError>;
+
+	/// Store (or clear) a client's secret digest. Returns whether it changed.
+	async fn set_secret_hash(&self, client_id: &str, secret_hash: Option<&[u8]>, now: i64) -> Result<bool, DomainError>;
+
+	/// Store a code, reaping ones long past their expiry.
+	async fn issue_code(&self, code: NewCode<'_>) -> Result<(), DomainError>;
+
+	/// Burn a presented code and say what it was — or, if it was already burned, mark it
+	/// replayed and revoke the families it opened.
+	async fn claim_code(&self, claim: CodeClaim<'_>) -> Result<CodeOutcome, DomainError>;
+
+	/// Open a family for a redeemed code. `false` when the code was replayed since it was
+	/// claimed — nothing is opened then.
+	async fn open_session(&self, session: NewSession<'_>) -> Result<bool, DomainError>;
+
+	async fn session(&self, id: Uuid) -> Result<Option<SessionRow>, DomainError>;
+
+	/// Rotate a family from `presented_hash` to `next_hash`. `false` when the family moved
+	/// on or was revoked since it was read.
+	async fn rotate_session(&self, id: Uuid, presented_hash: &[u8], next_hash: &[u8], expires_at: i64, now: i64) -> Result<bool, DomainError>;
+
+	async fn revoke_session(&self, id: Uuid, reason: SessionRevocation, now: i64) -> Result<(), DomainError>;
+
+	/// Single logout: expire `user`'s outstanding codes and revoke their live sessions —
+	/// those authorized by `upstream_family`, or all of them when it is `None`. Returns
+	/// how many sessions ended.
+	async fn revoke_upstream(&self, user: UserId, upstream_family: Option<&str>, now: i64) -> Result<u64, DomainError>;
+
+	/// Whether an access token issued under family `id` for `audience` may still be
+	/// honoured: the family is live and belongs to a client with that audience.
+	async fn session_live(&self, id: Uuid, audience: &str, now: i64) -> Result<bool, DomainError>;
+}
+
+/// The scope registry. Read-only: scopes are written by migration and configuration.
+#[async_trait]
+pub trait ScopeRepository: Send + Sync {
+	/// Every registered scope with its clients, by id. A row that does not decode is
+	/// left out (and reported), not an error.
+	async fn scopes(&self) -> Result<Vec<ScopeRecord>, DomainError>;
+
+	/// One scope by id; `None` when there is none or its row does not decode.
+	async fn scope(&self, id: &str) -> Result<Option<ScopeRecord>, DomainError>;
+}
+
+/// The read side of the relying-party streams (`scope_outbox`, `scope_members`). The
+/// writes happen inside the transactions that change what they describe, in the adapters
+/// that own those transactions.
+#[async_trait]
+pub trait ScopeEventRepository: Send + Sync {
+	/// The scopes `client_id` of scope `own` reads: its own, and every scope naming it an
+	/// observer.
+	async fn observed_by(&self, client_id: &str, own: &str) -> Result<Vec<String>, DomainError>;
+
+	/// Up to `scan` rows past `after`, oldest first; `visible = None` sees every row.
+	async fn scan(&self, after: i64, scan: i64, visible: Option<&[String]>) -> Result<Vec<ScopeEventRecord>, DomainError>;
+}
+
+/// Every scope catalog ever published (`scope_catalogs`), one row per version.
+#[async_trait]
+pub trait ScopeCatalogRepository: Send + Sync {
+	/// Store `catalog` as `namespace`'s newest, unless it is what is stored already
+	/// (`Unchanged`) or does not supersede it (`Stale`). Serialised per namespace.
+	async fn publish(&self, namespace: &str, published_by: &str, catalog: &ScopeCatalog, now: i64) -> Result<PublishOutcome, DomainError>;
+
+	/// The catalog in force for `namespace`; `None` before its first publication.
+	async fn current(&self, namespace: &str) -> Result<Option<ScopeCatalog>, DomainError>;
+
+	/// The catalog in force for every namespace that has published one, by namespace.
+	async fn all_current(&self) -> Result<Vec<(String, ScopeCatalog)>, DomainError>;
+}
+
+/// This plane's own token verifier as an approval sees it: whose access token a proposer
+/// presented beside `requested_by` (D24(1)). A port, so the rule can be exercised without a
+/// signing key; production mounts `evconcierge_auth::Verifier`.
+#[async_trait]
+pub trait UserTokenVerifier: Send + Sync {
+	async fn verify(&self, token: &str) -> Result<evconcierge_auth::Claims, evconcierge_auth::AuthError>;
+}
+
+/// Approvals (`approvals`, migration 0036). Every write is one transaction holding the
+/// proposal row `FOR UPDATE`, and writes the lazy expiry or lapse it finds due even when
+/// the act it was asked for is then refused. Time is the STORE's, not a replica's: every
+/// deadline is compared on one clock however many replicas write.
+#[async_trait]
+pub trait ApprovalRepository: Send + Sync {
+	/// The store's clock now.
+	async fn now(&self) -> Result<i64, DomainError>;
+
+	/// Open a proposal: resolve its level, freeze the roster, refuse a second live one
+	/// about the same subject, answer an idempotent repeat with the stored proposal.
+	async fn propose(&self, new: NewApproval) -> Result<Proposed, DomainError>;
+
+	async fn viewer(&self, user: UserId) -> Result<ApprovalViewer, DomainError>;
+
+	async fn find(&self, id: Uuid) -> Result<Option<ApprovalRecord>, DomainError>;
+
+	/// Newest first, under `viewer`'s visibility.
+	async fn list(&self, viewer: &ApprovalViewer, filter: &ApprovalFilter) -> Result<Vec<ApprovalRecord>, DomainError>;
+
+	/// A roster member's vote; refused when they no longer hold the seat the roster was
+	/// drawn from.
+	async fn vote(&self, id: Uuid, voter: UserId, vote: ApprovalVote) -> Result<ApprovalRecord, DomainError>;
+
+	/// A roster member who still holds the seat, or any persisted owner.
+	async fn veto(&self, id: Uuid, by: UserId, reason: &str) -> Result<ApprovalRecord, DomainError>;
+
+	/// `proposer`'s own proposal only; any other is `NotFound`.
+	async fn withdraw(&self, id: Uuid, proposer: &str, actor: ApprovalActor<'_>, reason: &str) -> Result<ApprovalRecord, DomainError>;
+
+	/// `proposer`'s passed proposals inside their execution window, oldest
+	/// `executable_at` first.
+	async fn pull(&self, proposer: &str, limit: i64) -> Result<Vec<ApprovalRecord>, DomainError>;
+
+	/// `proposer`'s own proposal only; any other is `NotFound`. A repeated outcome
+	/// writes nothing.
+	async fn report(&self, id: Uuid, proposer: &str, actor: ApprovalActor<'_>, outcome: Outcome, detail: &str) -> Result<ApprovalRecord, DomainError>;
+
+	/// The policy scope `scope` is measured against; `None` for an unknown scope.
+	async fn policy(&self, scope: &str) -> Result<Option<ScopePolicy>, DomainError>;
+
+	/// An ACTIVE account, its `auth_subject` and whether its address is verified. A handle
+	/// naming several accounts names nobody (`Validation`).
+	async fn person(&self, who: PersonRef<'_>) -> Result<Option<(UserId, String, bool)>, DomainError>;
+
+	/// The platform's policy in force and when the owner roster last changed.
+	async fn platform_policy(&self) -> Result<(PlatformPolicy, i64), DomainError>;
+
+	/// Carry out one passed `concierge:*` proposal and record its outcome, in one
+	/// transaction. `None` when it is not (or no longer) this plane's to execute now.
+	async fn execute(&self, id: Uuid) -> Result<Option<Outcome>, DomainError>;
+
+	/// Queue the outcome mail of up to `limit` proposals whose effective state has moved
+	/// past what `requested_by` was last told (`approvals.mailed_state`), and record that
+	/// it was told; how many were settled. A sweep rather than the closing act, because an
+	/// expiry and a lapse are lazy and a void on a change of the owners is a trigger's:
+	/// no one code path sees every ending.
+	async fn mail_outcomes(&self, limit: i64) -> Result<usize, DomainError>;
+
+	/// An account by id or handle whatever its status — a suspended one is exactly who a
+	/// reinstatement is about. A handle naming several accounts names nobody (`Validation`).
+	async fn account(&self, who: PersonRef<'_>) -> Result<Option<AccountRef>, DomainError>;
+
+	/// The owner roster, oldest seat first.
+	async fn owner_roster(&self) -> Result<Vec<OwnerRow>, DomainError>;
+
+	/// Give up `who`'s seat, under the floor.
+	async fn resign(&self, who: UserId) -> Result<(), DomainError>;
+
+	/// Moves whenever an approval or the owner roster does.
+	async fn revision(&self) -> Result<u64, DomainError>;
+}
+
+/// Persistence + read port for the [`User`] aggregate (the identity control plane).
+#[async_trait]
+pub trait UserDirectoryRepository: Repository<Aggregate = User> + Reader<Aggregate = User> {
+	/// Find a user by canonical id.
+	async fn find_by_id(&self, id: UserId) -> Result<Option<User>, DomainError>;
+
+	/// The account a sign-in opens — the ONE linking rule every non-password method lands
+	/// in, decided under advisory locks on the subject and the mailbox:
+	///
+	/// 1. a linked provider subject opens its account (the email follows the provider's,
+	///    never downgrading a verified one, never onto an address another account proved);
+	/// 2. a proven mailbox opens the account it is verified on;
+	/// 3. a proven mailbox takes over the account that registered it UNVERIFIED with a
+	///    password: sessions revoked, password dropped, address verified;
+	/// 4. otherwise a new account (`CREATED`), verified iff the mailbox was proven.
+	///
+	/// A provider subject is linked to whichever account 2-4 picked.
+	async fn resolve(&self, identity: ProvenIdentity, now: i64) -> Result<User, DomainError>;
+
+	/// The caller's chosen handle. [`DomainError::Conflict`] when somebody holds it.
+	async fn set_username(&self, id: UserId, username: Username) -> Result<User, DomainError>;
+
+	/// Full-replace the caller's editable profile fields.
+	async fn update_profile(&self, id: UserId, fields: ProfileFields) -> Result<User, DomainError>;
+
+	/// Bump the user's authoritative `token_version` ("revoke all"); emits
+	/// SESSIONS_REVOKED and one `admin_action` row in the same transaction.
+	async fn revoke_tokens(&self, id: UserId, action: &AdminAction, now: i64) -> Result<User, DomainError>;
+
+	/// Disable a user UNQUALIFIED (freeze sign-in/refresh); emits SUSPENDED.
+	///
+	/// ⚠️ Records no [`domain::users::Suspension`] and no audit row, so the account reads
+	/// as one an admin may lift and one that never lapses. It is the raw brake the
+	/// fixtures and the provisioner sit on — a request-driven path calls [`Self::hold_user`]
+	/// or opens a suspension proposal, exactly as a role write must go through
+	/// [`Self::set_role_outside_ownership`] rather than `Self::set_role`.
+	async fn disable_user(&self, id: UserId) -> Result<User, DomainError>;
+
+	/// One operator's emergency brake: freeze now, lapse in
+	/// [`domain::users::HOLD_TTL_SECS`] unless the owners ratify it. Emits SUSPENDED and
+	/// one audit row.
+	///
+	/// This is the reason suspension could not simply become a quorum. The frozen flag is
+	/// re-read by the money plane when it dispatches, so a hold stops a withdrawal that is
+	/// already queued within a sweep; a quorum by mail takes hours, and a broadcast made
+	/// in those hours cannot be undone. Refused over a suspension the owners imposed —
+	/// the weaker measure must not be able to restate the stronger one and inherit its
+	/// own expiry clock. Refused, too, while a hold is live or within
+	/// [`domain::users::HOLD_COOLDOWN_SECS`] of one ending, unless a suspension proposal
+	/// about the account is open — decided under the row lock, like the rest. `by` is
+	/// the actor, whose PERSISTED role and status are read inside that same transaction:
+	/// an admin or owner seat is held only by an owner, a role resolved on another
+	/// connection before the lock could be one the owners had just revoked, and an actor
+	/// held in that same window holds nobody.
+	async fn hold_user(&self, id: UserId, action: &AdminAction, by: UserId, now: i64) -> Result<User, DomainError>;
+
+	/// Re-enable a disabled user UNQUALIFIED; emits REINSTATED. The raw writer beneath
+	/// [`Self::reinstate_outside_governance`]. `now` is when a lifted hold is recorded as
+	/// having ended — capped at its deadline, if that came first.
+	async fn enable_user(&self, id: UserId, now: i64) -> Result<User, DomainError>;
+
+	/// Re-enable a user, refusing to lift what the OWNERS imposed, with the decision taken
+	/// inside the write transaction from the target row held `FOR UPDATE`.
+	///
+	/// Without the refusal the whole suspension consilium is advisory: the owners vote to
+	/// freeze an account and any one admin presses "reinstate". The atomicity is the same
+	/// point [`Self::set_role_outside_ownership`] makes — a proposal executing between a
+	/// separate read and this write would be invisible to the check.
+	async fn reinstate_outside_governance(&self, id: UserId, action: &AdminAction, now: i64) -> Result<Reinstatement, DomainError>;
+
+	/// Release every hold whose deadline has passed, emitting REINSTATED for each so the
+	/// money plane unfreezes too. Returns whom it released; `limit` bounds one pass.
+	///
+	/// The one place this plane sweeps rather than expiring lazily — see the
+	/// implementation for why the bridge leaves no choice.
+	async fn lapse_due_holds(&self, now: i64, limit: i64) -> Result<Vec<UserId>, DomainError>;
+
+	/// Set a user's KYC level; emits KYC_CHANGED.
+	///
+	/// Unconditional in DIRECTION only. The aggregate refuses anything above
+	/// [`domain::users::MAX_KYC_LEVEL`] and the `users_kyc_level_range` CHECK refuses it
+	/// again at the column, so an out-of-range level is not something a caller here can
+	/// choose — it comes back as [`DomainError::Validation`].
+	///
+	/// The ONE writer of the level, whoever decided it: the operator RPC under
+	/// `Kyc::Manage` and the identity provider's webhook ([`KycProvider`])
+	/// both land here, so the event, the `user_outbox` row and the money plane's mirror
+	/// come out identical — and banking never learns that a KYC vendor exists.
+	async fn set_kyc_level(&self, id: UserId, level: u32, action: &AdminAction, now: i64) -> Result<User, DomainError>;
+
+	/// RAISE a user's KYC level to `target`, with the "is this actually a raise?"
+	/// comparison taken inside the write transaction from the row held `FOR UPDATE`.
+	///
+	/// The atomicity is the whole point, exactly as in
+	/// [`Self::set_role_outside_ownership`]. Read on a separate connection, "is the
+	/// target above the current level?" is a TOCTOU window, and the vendor webhook is the
+	/// one caller that cannot avoid racing: an operator revoking a level under
+	/// `Kyc::Manage` commits in between, the webhook's stale read still says
+	/// `0 -> 2`, and it then blocks on the row only to write the level a human had just
+	/// taken away — a DOWNGRADE reversed by a vendor, which is the one thing the whole
+	/// KYC surface promises cannot happen. Holding the row across the comparison makes the
+	/// two paths serialize instead.
+	///
+	/// This does NOT replace [`Self::set_kyc_level`]; it wraps the same aggregate call in
+	/// a monotonic guard. The direction-unconditional writer stays the human path's tool,
+	/// because a human under `KycManage` is precisely who is allowed to move a level DOWN.
+	///
+	/// Taking only the target's row cannot deadlock against the consilium path: that one
+	/// acquires the governance revision row, then the owner rows, then the target's, then
+	/// the outbox advisory lock — this acquires a suffix of the same order.
+	/// `action` carries no actor: no human decided this. Its `detail` is where the
+	/// decision's provenance goes — which provider, which case — so the vendor half of a
+	/// user's KYC history lands in the same log the manual half does, answering the same
+	/// question in the same shape (#48). `from` and `to` are filled in by the adapter,
+	/// which is the only place that knows what the level was under the row lock.
+	async fn raise_kyc_level_to(&self, id: UserId, target: u32, action: &AdminAction, now: i64) -> Result<KycLevelChange, DomainError>;
+
+	/// Set a user's platform access role UNCONDITIONALLY; emits ROLE_CHANGED across the
+	/// bridge.
+	///
+	/// ⚠️ THIS WRITES `owner` IF ASKED TO, and so exists only under the `test-support`
+	/// feature, for suites that need a roster. The binary has no such writer: the seats move
+	/// through the consilium and the approvals' executor, and a request-driven role change
+	/// is [`Self::set_role_outside_ownership`].
+	#[cfg(feature = "test-support")]
+	async fn set_role(&self, id: UserId, role: Role) -> Result<User, DomainError>;
+
+	/// Set a role, refusing BOTH directions of ownership, with the decision taken inside
+	/// the write transaction from the target row held `FOR UPDATE`.
+	///
+	/// The atomicity is the point, not a detail. Read on a separate connection, the check
+	/// is a TOCTOU window: an admission committing in between is invisible to it, so a
+	/// concurrent `SetRole(candidate, "investor")` sees `holds_seat = false`, sails past
+	/// both refusals, and then blocks on the row until the consilium commits — stripping
+	/// the seat it had just granted, with no consilium, no floor check and no audit row.
+	/// Holding the row across the decision makes the two paths serialize instead.
+	///
+	/// `Admin` is refused in the GRANTING direction too, and named to the caller. An
+	/// operator who can appoint operators can appoint accomplices, and the seat carries
+	/// every identity mutation except role granting — suspending accounts, moving KYC
+	/// levels, revoking anyone's sessions. Taking the role AWAY stays one act by design:
+	/// containing a rogue operator must never be the slower path.
+	///
+	/// Taking only the target's row cannot deadlock against the consilium: that path
+	/// acquires the governance revision row, then the owner rows, then the target's, then
+	/// the outbox advisory lock — this one acquires a suffix of the same order.
+	async fn set_role_outside_ownership(&self, id: UserId, role: Role, action: &AdminAction, now: i64) -> Result<RoleChange, DomainError>;
+
+	/// The role + status + authoritative `token_version` the authz gates decide on.
+	/// `None` when the user does not exist.
+	async fn authz_record(&self, id: UserId) -> Result<Option<AuthzRecord>, DomainError>;
+
+	/// How many people HOLD a seat, counted straight from `users.role`. This is the
+	/// number emergency access latches on ([`crate::authz::BreakGlass`]) — never a
+	/// count that could include someone merely authorizing as an owner.
+	async fn owner_count(&self) -> Result<i64, DomainError>;
+
+	/// The operator console's user list: filtered + paginated summaries plus the total
+	/// matching the filters.
+	async fn list(&self, query: &str, role: &str, status: &str, limit: i64, offset: i64) -> Result<(Vec<AdminUserRow>, i64), DomainError>;
+}
+
+/// Driving port for an identity-verification vendor.
+///
+/// The vendor is young and the platform may well outlive our choice of it, so the whole
+/// integration is two methods: open a session, and turn a signed callback into a
+/// verdict. No vendor type crosses this boundary, and no user identifier crosses it
+/// outbound either — the vendor is handed the CASE id, never a user id, so a breach at
+/// the vendor yields correlation handles rather than our identity space.
+#[async_trait]
+pub trait KycProvider: Send + Sync {
+	/// The `kyc_cases.provider` key this adapter writes and looks cases up by.
+	fn name(&self) -> &'static str;
+
+	/// Open a verification session for an already-opened case.
+	async fn start_session(&self, case_id: Uuid, requested_tier: u32) -> Result<KycSession, DomainError>;
+
+	/// The origins — `scheme://host[:port]`, as WHATWG serialises them — that this
+	/// adapter's [`KycSession::redirect_url`] may point at. `/kyc/start` refuses any
+	/// answer outside this set rather than sending a signed-in browser to it.
+	///
+	/// Asked of the PROVIDER and not read from configuration beside it, because the two
+	/// are the same fact and a second copy is a copy that drifts. The adapter knows both
+	/// what it dialled and what that vendor answers with — which are not always the same
+	/// host, and were not for Didit — so nothing outside it has to guess.
+	///
+	/// An EMPTY set means "this adapter cannot say", and the check then refuses
+	/// everything. That is deliberate: the alternative, degrading to "any `https:` URL",
+	/// is the state this check exists to leave, and it would arrive silently. The boot
+	/// refuses to mount a provider that declares nothing.
+	fn session_origins(&self) -> Vec<String>;
+
+	/// Authenticate and parse one webhook delivery.
+	///
+	/// I/O-FREE by contract — signature check, replay window and parsing only, with the
+	/// clock passed in. It touches no network and no database, so the security-critical
+	/// half of this integration is a pure function a test can hammer without standing
+	/// anything up.
+	fn parse_callback(&self, headers: &CallbackHeaders, body: &[u8], now: i64) -> Result<KycDecision, KycCallbackError>;
+}
+
+/// Persistence port for verification attempts.
+///
+/// [`Self::record_decision`] is internally atomic and single-shot: it takes the case row
+/// `FOR UPDATE`, decides from THAT read whether the status actually transitions, and
+/// writes at most once — so concurrent redeliveries of the same event serialize into one
+/// [`CaseDecision::Recorded`] and any number of [`CaseDecision::Redelivered`].
+#[async_trait]
+pub trait KycCaseRepository: Send + Sync {
+	/// Record a started attempt.
+	///
+	/// This is also the ONE place a case is written to `abandoned`, and it must happen in
+	/// the SAME transaction as the insert: every attempt of this user that
+	/// [`KycStatus::is_abandonable`] and has not MOVED for `ttl_secs` is decided as
+	/// `abandoned` here, because opening a new case is the moment the user says the old
+	/// one is over. The read paths only IGNORE such a row (see [`Self::live_case`]) — a
+	/// read that rewrote a status would put a decision on a `GET`, and a polled `GET` at
+	/// that.
+	///
+	/// The row must also be MARKED as retired by this plane, in a way
+	/// [`Self::record_decision`] can read back: `abandoned` on its own is a word the
+	/// vendor writes too, and only our own mark may send a later verdict to
+	/// [`CaseDecision::Ignored`].
+	///
+	/// Both halves under one transaction so the table never shows the state where the old
+	/// case has been retired and the new one does not exist: a `/kyc/status` landing in
+	/// that window would tell a user mid-start that they have no attempt at all.
+	async fn open_case(&self, case: NewCase<'_>) -> Result<(), DomainError>;
+
+	/// Read what decides whether this caller may open ANOTHER case: their still-running
+	/// attempt, and how many they have opened in the last `window_secs`.
+	///
+	/// A read, and a deliberately cheap one, because it sits in front of a BILLABLE call.
+	/// `/kyc/start` had nothing between the session check and `POST /v3/session/`, so a
+	/// signed-in account looping the route drained the platform's Didit quota — and the
+	/// degradation past that point is fail-closed, which turns one abusive user into a
+	/// verification outage for everyone. This is the read that has to happen first.
+	///
+	/// NOT a lock and not a reservation: it reports what the table says at the instant it
+	/// is read, and two simultaneous readers get the same answer. Serialising them is the
+	/// CALLER's job — `/kyc/start` single-flights per user across replicas — because doing
+	/// it here would mean holding a row across the vendor round trip.
+	async fn start_gate(&self, user_id: UserId, window_secs: i64, ttl_secs: i64) -> Result<StartGate, DomainError>;
+
+	/// This caller's still-running attempt, if they are in one.
+	///
+	/// The read half of [`Self::start_gate`], on its own, because `GET /kyc/status` must
+	/// not pay for the window count: it is polled by every cabinet that has a signed-in
+	/// user on a verification screen, while the count exists only to decide whether a
+	/// BILLED vendor call may happen. Sharing the SQL with `start_gate` rather than
+	/// copying it is what keeps "which statuses are still running" a single answer —
+	/// two lists here would let `/kyc/status` report a live case the start route no
+	/// longer considers live, which is precisely the disagreement #190 is about.
+	///
+	/// `ttl_secs` bounds how long an attempt whose next move is the USER's counts as
+	/// running, measured from the last time the case MOVED: past it the case is ABANDONED
+	/// in fact, and this read says so by ignoring it (#91). The same clock and the same
+	/// predicate as [`Self::open_case`] retires by — a row one of them calls dead and the
+	/// other leaves running is a user told to continue an attempt that has been closed. The row is left exactly as it stands — a read decides nothing, and the
+	/// status is rewritten only when the user actually opens the next case
+	/// ([`Self::open_case`]). Statuses that are not [`KycStatus::is_abandonable`] —
+	/// `in_review`, where a human at the vendor is holding the case — never age out, at
+	/// any `ttl_secs`.
+	async fn live_case(&self, user_id: UserId, ttl_secs: i64) -> Result<Option<LiveCase>, DomainError>;
+
+	/// The highest tier any OTHER case of this user was approved for and still holds
+	/// `approved` status, if there is one.
+	///
+	/// Asked when a terminal NEGATIVE verdict looks like it contradicts the level an
+	/// account holds. Without it the predicate is "this user is above this case's tier",
+	/// which fires on the most ordinary sequence there is: verified once, verified again,
+	/// and then the vendor reports the FIRST session as lapsed. That is routine, the
+	/// second approval is entirely valid, and paging the owners about it teaches them to
+	/// ignore the one mail that exists to be read.
+	///
+	/// The raw tier comes back rather than a level: what a status grants is
+	/// [`KycStatus::grants_tier`]'s answer and nobody else's, so the SQL that finds the
+	/// row does not get to have an opinion about it. `None` when no other approved case
+	/// exists.
+	async fn approved_cover(&self, user_id: UserId, excluding: Uuid) -> Result<Option<u32>, DomainError>;
+
+	/// Apply a verdict to the case it names, if it moves anything.
+	///
+	/// Ordering is decided here and nowhere else, from [`KycDecision::signed_at`] against
+	/// the instant stored with the current status — because arrival order is not send
+	/// order. Didit retries a delivery at roughly one and four minutes, so a retried
+	/// `in_review` landing after the `approved` that replaced it is routine. A verdict
+	/// strictly older than the stored one, and any delivery that would move a finished
+	/// case back to a running state, answer [`CaseDecision::Ignored`].
+	///
+	/// The [`KycDecision::vendor_data`] cross-check is decided here too, and for the same
+	/// reason ordering is: it is a REFUSAL, and a refusal has to be reached before the
+	/// write it refuses. Answering [`CaseDecision::Mismatch`] is the contract — the
+	/// implementation must compare inside the transaction that holds the row, so that a
+	/// disagreeing delivery leaves the case exactly where it stood.
+	///
+	/// A case this plane retired as `abandoned` still EXISTS as far as the vendor is
+	/// concerned, so a late delivery about it is answered, never 404-ed — see
+	/// [`CaseDecision::Ignored`]. That arm is for cases THIS plane retired and no other:
+	/// a case the vendor itself called `abandoned` takes the ordinary path, so an
+	/// applicant who returns by the same session link and finishes is still approved.
+	async fn record_decision(&self, provider: &str, decision: &KycDecision) -> Result<CaseDecision, DomainError>;
+}
+
+/// Port for the platform/cabinet control config (maintenance mode, announcement
+/// banner, feature flags) — plain config state, not a domain aggregate.
+#[async_trait]
+pub trait PlatformConfigRepository: Send + Sync {
+	async fn config(&self) -> Result<PlatformConfigRow, DomainError>;
+
+	async fn flags(&self) -> Result<Vec<FeatureFlagRow>, DomainError>;
+
+	async fn set_maintenance(&self, enabled: bool) -> Result<(), DomainError>;
+
+	async fn set_announcement(&self, title: &str, body: &str, active: bool) -> Result<(), DomainError>;
+
+	async fn upsert_flag(&self, key: &str, description: &str, enabled: bool, rollout: i32) -> Result<(), DomainError>;
+}
+
+/// Port for the notification plane's read/write surface: subscribers, their
+/// per-topic subscriptions, and the in-app inbox. Plain control-plane state rather
+/// than a domain aggregate, so — like [`PlatformConfigRepository`] — no kernel markers.
+///
+/// [`Self::emit`] is the one use case that spans two tables; it is internally atomic
+/// (inbox row + queued email in one transaction), so callers never hold a transaction
+/// across the port boundary.
+#[async_trait]
+pub trait NotificationRepository: Send + Sync {
+	/// The signed-in subscriber for a user, created on first touch and kept in step
+	/// with the directory's copy of the address.
+	async fn subscriber_for_user(&self, user_id: Uuid, email: &str, email_verified: bool) -> Result<SubscriberRow, DomainError>;
+
+	/// The user's subscriber row if one exists, written nowhere: a read that must not
+	/// create state.
+	async fn subscriber_of_user(&self, user_id: Uuid) -> Result<Option<SubscriberRow>, DomainError>;
+
+	/// Every topic the subscriber touched: the ones it follows and the ones it switched off.
+	async fn subscriptions(&self, subscriber_id: Uuid) -> Result<Vec<SubscriptionRow>, DomainError>;
+
+	/// Flip one or both master channel switches. `None` leaves a channel untouched.
+	/// Both may end up false — that is the supported "stop contacting me" state.
+	async fn set_channel_enabled(&self, subscriber_id: Uuid, in_app: Option<bool>, email: Option<bool>) -> Result<(), DomainError>;
+
+	async fn set_topic_subscription(&self, subscriber_id: Uuid, topic: &str, subscribed: bool, email_enabled: bool) -> Result<(), DomainError>;
+
+	/// Record a notification and queue its email copy if every gate allows it.
+	/// Idempotent on `(subscriber, dedupe_key)`. [`TopicDelivery::ByDefault`] follows the
+	/// topic for an account that never touched it (no subscription, no opt-out), creating
+	/// its subscriber row if need be. [`TopicDelivery::Required`] reaches the account
+	/// whatever it chose: in-app, and by mail to its current verified address with both
+	/// switches and any opt-out ignored.
+	#[allow(clippy::too_many_arguments)]
+	async fn emit(
+		&self,
+		user_id: Uuid,
+		topic: &str,
+		kind: &str,
+		title: &str,
+		body: &str,
+		link: &str,
+		dedupe_key: &str,
+		occurred_at: i64,
+		delivery: TopicDelivery,
+	) -> Result<EmitOutcome, DomainError>;
+
+	/// Write an inbox entry REGARDLESS of what the user follows, and queue no email copy.
+	///
+	/// [`Self::emit`] is opt-in per topic, which is right for fund news and wrong for a
+	/// notice that somebody is asking to move this person's own money: nobody subscribes
+	/// to that, and no topic of this plane's is followed by default. The mail itself has
+	/// already gone down the governance queue, which bypasses preferences for the same
+	/// reason — this is its in-app trace. The subscriber row is created on first touch, as
+	/// [`Self::subscriber_for_user`] does. False when `dedupe_key` had already been used
+	/// for this user. Reading is still gated: `in_app_enabled = false` hides it like every
+	/// other entry — suppression stays a read-path concern.
+	// Positional like `emit` above: the two are the same write with one gate removed, and
+	// reading them side by side is the point.
+	#[allow(clippy::too_many_arguments)]
+	async fn record(
+		&self,
+		user_id: Uuid,
+		email: &str,
+		email_verified: bool,
+		topic: &str,
+		kind: &str,
+		title: &str,
+		body: &str,
+		dedupe_key: &str,
+		occurred_at: i64,
+	) -> Result<bool, DomainError>;
+
+	/// One page of the inbox, newest first. `cursor` is the last id of the previous page.
+	async fn list(&self, subscriber_id: Uuid, cursor: Option<Uuid>, limit: i64, unread_only: bool, topic: Option<&str>, within: &InboxTopics) -> Result<Vec<NotificationRow>, DomainError>;
+
+	async fn unread_count(&self, subscriber_id: Uuid, within: &InboxTopics) -> Result<i64, DomainError>;
+
+	/// Mark specific ids, or every unread one, among `within`. Returns the number actually
+	/// flipped.
+	async fn mark_read(&self, subscriber_id: Uuid, ids: &[Uuid], all: bool, within: &InboxTopics) -> Result<u64, DomainError>;
+
+	/// Whether `user_id` is visible to `scope` (`scope_members`): the one who may see the
+	/// scope's inbox.
+	async fn is_scope_member(&self, scope: &str, user_id: Uuid) -> Result<bool, DomainError>;
+
+	/// [`Self::is_scope_member`] for an ACTIVE account only. False for an unknown id too, so
+	/// a relying party asking about an arbitrary id learns no more than its stream says.
+	async fn is_active_scope_member(&self, scope: &str, user_id: Uuid) -> Result<bool, DomainError>;
+
+	/// Account-less subscribe (double opt-in). Returns the confirmation token ONLY
+	/// when a confirmation mail was actually queued — already-confirmed addresses and
+	/// throttled repeats both return `None`, and the caller must not tell them apart.
+	async fn subscribe_anonymous(&self, email: &str, topic: &str, throttle_secs: i64) -> Result<Option<(Uuid, String)>, DomainError>;
+
+	/// Spend a confirmation token. False when it is unknown or already spent.
+	async fn confirm(&self, token: &str) -> Result<bool, DomainError>;
+
+	/// One-click unsubscribe. `None` topic switches the email channel off entirely.
+	async fn unsubscribe(&self, token: &str, topic: Option<&str>) -> Result<bool, DomainError>;
+
+	/// The notification topics of every scope catalog in force, beside this plane's own
+	/// built-ins (`notification::TOPICS`).
+	async fn scope_topics(&self) -> Result<Vec<NotificationTopic>, DomainError>;
+}
+
+/// Port for draining the outbound email queue. Split from [`NotificationRepository`]
+/// so the background dispatcher depends only on the four calls it actually makes.
+#[async_trait]
+pub trait NotificationDispatchRepository: Send + Sync {
+	/// Claim up to `limit` due jobs, leasing them for `lease_secs` so concurrent
+	/// dispatchers never send the same mail twice.
+	async fn claim_due(&self, limit: i64, lease_secs: i64) -> Result<Vec<DeliveryJob>, DomainError>;
+
+	async fn mark_sent(&self, delivery_id: i64) -> Result<(), DomainError>;
+
+	/// Reschedule with backoff, or park as `failed` once `max_attempts` is reached.
+	async fn mark_failed(&self, delivery_id: i64, error: &str, backoff_secs: i64, max_attempts: i32) -> Result<(), DomainError>;
+
+	/// Sends in the trailing 24h — the input to the daily send-budget breaker.
+	async fn sent_last_24h(&self) -> Result<i64, DomainError>;
+
+	/// The topics the scope catalogs in force publish — the labels a mail names them by.
+	async fn scope_topics(&self) -> Result<Vec<NotificationTopic>, DomainError>;
+}
+
+/// The owner roster and the mail queue that bypasses notification preferences, for the
+/// callers outside `approvals` (the KYC verdict alert).
+#[async_trait]
+pub trait GovernanceRepository: Send + Sync {
+	/// The current owner roster, oldest seat first.
+	async fn owners(&self) -> Result<Vec<OwnerRow>, DomainError>;
+
+	/// Queue one governance mail to a resolved recipient, bypassing notification
+	/// preferences. What happened to `dedupe_key` is the answer — see
+	/// [`GovernanceMailQueued`].
+	///
+	/// `recipient` and `email_verified` are the identity record's, read together: the
+	/// subscriber row this refreshes is what `emit` later consults before mailing, so
+	/// the flag written here decides whether ordinary notifications may go to the
+	/// address — it must be the record's, never assumed from the fact that a governance
+	/// mail was addressed to it.
+	async fn enqueue_mail(
+		&self,
+		user_id: Uuid,
+		recipient: &str,
+		email_verified: bool,
+		kind: &str,
+		dedupe_key: &str,
+		payload: &serde_json::Value,
+	) -> Result<GovernanceMailQueued, DomainError>;
+}
+
+/// Port for the one-shot genesis seeding of the owner registry.
+///
+/// Split from [`GovernanceRepository`] because it is not a consilium use case and has
+/// exactly one caller — the composition root, once per boot. Like every method there,
+/// it is internally atomic: the roster check, the resolution and every seat it grants
+/// are ONE transaction under the governance lock, so two replicas booting together
+/// cannot seat the fund twice.
+#[async_trait]
+pub trait OwnerGenesisRepository: Send + Sync {
+	/// Seat `subjects` iff the registry is still empty and at least
+	/// [`domain::governance::MIN_OWNERS`] of them resolve to an existing user. Returns
+	/// what happened; the caller does the logging, so the branches stay assertable in a
+	/// test rather than only readable in a log.
+	async fn seed_owners(&self, subjects: &[GenesisSubject]) -> Result<GenesisOutcome, DomainError>;
+}
+
+/// Emailed codes (and, beside them, passwords): the credentials this plane checks itself
+/// rather than trusting a provider for. Every method is one transaction, and a wrong guess
+/// is counted in it BEFORE the comparison, so an attempt that errors still counts.
+#[async_trait]
+pub trait CredentialRepository: Send + Sync {
+	/// Mint a code and queue the mail carrying it. The address a verification code goes
+	/// to is the account's current one, read here.
+	async fn issue_code(&self, purpose: CodePurpose, now: i64) -> Result<CodeIssue, DomainError>;
+
+	/// Spend a sign-in code. `Ok(Ok(()))` proves the mailbox; the account it opens is
+	/// [`UserDirectoryRepository::resolve`]'s to decide.
+	async fn redeem_login_code(&self, email: &Email, code: &str, now: i64) -> Result<Result<(), CodeRefusal>, DomainError>;
+
+	/// Spend a re-authentication code mailed to the account's CURRENT address. `Ok(Ok(()))`
+	/// proves the signed-in account again; it changes nothing on the account. The daily
+	/// code and wrong-guess budgets of [`CodePurpose::Reauth`] apply.
+	async fn redeem_reauth_code(&self, user: UserId, code: &str, now: i64) -> Result<Result<(), CodeRefusal>, DomainError>;
+
+	/// Spend a verification code and mark the account's address verified, in one
+	/// transaction.
+	async fn verify_email(&self, user: UserId, code: &str, now: i64) -> Result<Result<User, VerifyRefusal>, DomainError>;
+
+	/// A new account behind an email and a password, its address unverified.
+	async fn sign_up(&self, email: &Email, phc: String, now: i64) -> Result<SignUp, DomainError>;
+
+	/// The password of the one account `handle` names (an email or a username), if it
+	/// has one.
+	async fn password_named(&self, handle: &str) -> Result<Option<StoredPassword>, DomainError>;
+
+	/// Count a guess: a failure moves toward the lock, a success clears the count.
+	async fn record_password_attempt(&self, user: UserId, succeeded: bool, now: i64) -> Result<(), DomainError>;
+
+	/// How the account can sign in, for its settings.
+	async fn methods(&self, user: UserId) -> Result<SignInMethods, DomainError>;
+
+	/// The account's passkeys.
+	async fn passkeys(&self, user: UserId) -> Result<Vec<PasskeyRow>, DomainError>;
+
+	/// Register a passkey. `false` when its credential id is registered already.
+	async fn add_passkey(&self, user: UserId, passkey: PasskeyRow) -> Result<bool, DomainError>;
+
+	/// Record a sign-in with a passkey: its updated counter and backup state, and when.
+	async fn passkey_used(&self, credential_id: &str, passkey: serde_json::Value, now: i64) -> Result<(), DomainError>;
+
+	/// `false` when the account holds no such passkey.
+	async fn remove_passkey(&self, user: UserId, credential_id: &str) -> Result<bool, DomainError>;
+
+	/// Set (or replace) the password, on the strength of a verification code — so a stolen
+	/// session alone cannot plant a password that outlives its revocation. Spending the
+	/// code verifies the address, as [`Self::verify_email`] does.
+	async fn set_password(&self, user: UserId, code: &str, phc: String, now: i64) -> Result<Result<(), VerifyRefusal>, DomainError>;
+
+	/// Store a sign-up ticket (its digest) for `user`, bound to their current
+	/// `token_version` and password, alive for [`SIGNUP_TICKET_TTL_SECS`].
+	async fn issue_signup_ticket(&self, user: UserId, ticket_hash: &[u8], now: i64) -> Result<(), DomainError>;
+
+	/// Spend a sign-up ticket and the verification code beside it: the account's address
+	/// is verified exactly as [`Self::verify_email`] does it — the password stays, nothing
+	/// is taken over. A wrong code is counted against the code and leaves the ticket.
+	async fn confirm_signup(&self, ticket_hash: &[u8], code: &str, now: i64) -> Result<Result<User, SignUpConfirmRefusal>, DomainError>;
+
+	/// Mail a fresh verification code to the account a live sign-up ticket speaks for,
+	/// under the same throttle as every code. `None` when the ticket speaks for nobody —
+	/// unknown, spent, expired, outlived, or its account disabled — and nothing is mailed.
+	async fn resend_signup_code(&self, ticket_hash: &[u8], now: i64) -> Result<Option<CodeIssue>, DomainError>;
+}
+
+/// Second factors and the recovery codes beside them. Every method is one transaction, and
+/// every check of an answer reads and writes the account's wrong-answer count in it.
+#[async_trait]
+pub trait SecondFactorRepository: Send + Sync {
+	async fn second_factors(&self, user: UserId) -> Result<SecondFactors, DomainError>;
+
+	/// The sealed material of each confirmed factor, to challenge them with.
+	async fn sealed_factors(&self, user: UserId) -> Result<Vec<SealedFactor>, DomainError>;
+
+	/// Keep an enrolment begun, unproven. The account's dead enrolments go first.
+	async fn begin_enrolment(&self, user: UserId, factor: SealedFactor, label: &str, now: i64) -> Result<Enrolling, DomainError>;
+
+	/// Prove an enrolment with its first answer and confirm it. `recovery` (digests) become
+	/// the account's codes when this is its first factor, and are dropped otherwise.
+	async fn confirm_enrolment(&self, user: UserId, enrolment: Uuid, check: Check, recovery: Vec<[u8; 32]>, now: i64) -> Result<Attempt<Confirmed>, DomainError>;
+
+	/// Check an answer against one confirmed factor.
+	async fn attempt(&self, user: UserId, factor: Uuid, check: Check, now: i64) -> Result<Attempt<()>, DomainError>;
+
+	/// `None` when the account holds no such factor. The last one takes the recovery codes
+	/// with it.
+	async fn remove(&self, user: UserId, factor: Uuid, now: i64) -> Result<Option<Removed>, DomainError>;
+
+	/// Replace the account's recovery codes. `false` when it holds no factor to recover.
+	async fn replace_recovery_codes(&self, user: UserId, recovery: Vec<[u8; 32]>, now: i64) -> Result<bool, DomainError>;
+
+	/// Spend a recovery code: every factor and code of the account goes, and its
+	/// `token_version` moves, ending every session (`SESSIONS_REVOKED`).
+	async fn recover(&self, user: UserId, code: [u8; 32], now: i64) -> Result<Attempt<()>, DomainError>;
+}
+
+/// Connections (`user_identities` rows and their grants) and the registry's consent column.
+/// Every write is one statement or one transaction; the stream is written by trigger.
+#[async_trait]
+pub trait ConnectionRepository: Send + Sync {
+	async fn connections(&self, user: UserId) -> Result<Vec<ConnectionRow>, DomainError>;
+	async fn connection(&self, user: UserId, provider: Provider) -> Result<Option<ConnectionRow>, DomainError>;
+	/// The grant a sign-in brought, on the identity `resolve` just opened: active, verified now.
+	async fn record_grant(&self, user: UserId, provider: Provider, subject: &str, grant: NewGrant, now: i64) -> Result<(), DomainError>;
+	/// The account page's "connect": the identity joins `user`, or refreshes its grant if
+	/// it already has. Serialised with `resolve` on the identity's lock.
+	async fn link(&self, user: UserId, provider: Provider, subject: &str, grant: NewGrant, now: i64) -> Result<LinkOutcome, DomainError>;
+	/// A refreshed grant, written only over the refresh token it was refreshed from.
+	/// `false`: the row moved meanwhile and nothing was written.
+	async fn store_refresh(&self, user: UserId, provider: Provider, spent: &[u8], grant: NewGrant, now: i64) -> Result<bool, DomainError>;
+	async fn mark_broken(&self, user: UserId, provider: Provider, reason: BrokenReason) -> Result<(), DomainError>;
+	/// Delete the connection unless nothing else would sign the account in.
+	async fn remove(&self, user: UserId, provider: Provider) -> Result<Removal, DomainError>;
+	/// `rp_clients.staff_connection_providers` of the client.
+	async fn client_providers(&self, client_id: &str) -> Result<Vec<String>, DomainError>;
+	/// The scopes whose clients may use `provider`'s connections, by display name.
+	async fn used_by(&self, provider: Provider) -> Result<Vec<String>, DomainError>;
+	/// Whether the account is served by brokering: an active account in a staff seat.
+	async fn serves(&self, user: UserId) -> Result<bool, DomainError>;
+	/// At most `scan` stream rows past `after`, each marked visible when its provider is in
+	/// `providers` and its account holds a staff seat now.
+	async fn events(&self, after: i64, scan: i64, providers: &[String]) -> Result<Vec<ConnectionEventRow>, DomainError>;
+}
 
 /// The verdict of [`UserDirectoryRepository::set_role_outside_ownership`]. A refusal is
 /// an ordinary answer rather than an error, so the caller keeps the wording of the two
@@ -217,41 +1101,6 @@ pub enum PublishOutcome {
 	},
 }
 
-/// Grants over tenant namespaces, and the catalogs that give them meaning.
-#[async_trait]
-pub trait GrantRepository: Send + Sync {
-	/// The actor's say over `namespace` right now, from their persisted record — for reads,
-	/// which need no lock.
-	async fn authority(&self, actor: &GrantActor, namespace: &str) -> Result<GrantAuthority, DomainError>;
-
-	/// The actor's seat and status, their own grants, and the subject's row are all read
-	/// inside the write transaction, and authority is settled before the subject is looked
-	/// at. `NotFound` for an unknown subject, said only to a seat.
-	async fn grant(&self, subject: &GrantSubject, target: &Target, actor: &GrantActor, action: &AdminAction, now: i64) -> Result<GrantOutcome, DomainError>;
-
-	async fn revoke(&self, subject: &GrantSubject, target: &Target, actor: &GrantActor, action: &AdminAction, now: i64) -> Result<RevokeOutcome, DomainError>;
-
-	/// Every active grant inside `namespace`, oldest first. `None`: no such tenant.
-	async fn holders(&self, namespace: &str) -> Result<Option<Vec<GrantHolderRecord>>, DomainError>;
-
-	/// The active targets `user` holds, in every namespace, and the namespaces of the scopes
-	/// they are a member of.
-	async fn holdings_of(&self, user: UserId) -> Result<(Vec<Target>, BTreeSet<String>), DomainError>;
-
-	/// The current catalog of every tenant that has one.
-	async fn catalogs(&self) -> Result<Vec<TenantCatalog>, DomainError>;
-
-	/// The current catalog of `namespace`. `None`: no tenant, or it never published.
-	async fn catalog(&self, namespace: &str) -> Result<Option<TenantCatalog>, DomainError>;
-
-	/// The namespace of the tenant whose client's tokens carry `audience`.
-	async fn audience_namespace(&self, audience: &str) -> Result<Option<String>, DomainError>;
-
-	/// Keep `catalog` as `namespace`'s current one, published by `client_id`, unless it is
-	/// not newer than the stored one.
-	async fn publish(&self, namespace: &str, client_id: &str, catalog: &Catalog, now: i64) -> Result<PublishOutcome, DomainError>;
-}
-
 /// A registered relying party (`rp_clients`).
 #[derive(Clone, Debug)]
 pub struct ClientRecord {
@@ -380,47 +1229,6 @@ impl SessionRevocation {
 	}
 }
 
-/// Relying parties: the client registry, one-time codes and refresh families. Each
-/// method is internally atomic.
-#[async_trait]
-pub trait RelyingPartyRepository: Send + Sync {
-	async fn client(&self, client_id: &str) -> Result<Option<ClientRecord>, DomainError>;
-
-	/// Every registered client, for the boot's secret sync and verifier audiences.
-	async fn clients(&self) -> Result<Vec<ClientRecord>, DomainError>;
-
-	/// Store (or clear) a client's secret digest. Returns whether it changed.
-	async fn set_secret_hash(&self, client_id: &str, secret_hash: Option<&[u8]>, now: i64) -> Result<bool, DomainError>;
-
-	/// Store a code, reaping ones long past their expiry.
-	async fn issue_code(&self, code: NewCode<'_>) -> Result<(), DomainError>;
-
-	/// Burn a presented code and say what it was — or, if it was already burned, mark it
-	/// replayed and revoke the families it opened.
-	async fn claim_code(&self, claim: CodeClaim<'_>) -> Result<CodeOutcome, DomainError>;
-
-	/// Open a family for a redeemed code. `false` when the code was replayed since it was
-	/// claimed — nothing is opened then.
-	async fn open_session(&self, session: NewSession<'_>) -> Result<bool, DomainError>;
-
-	async fn session(&self, id: Uuid) -> Result<Option<SessionRow>, DomainError>;
-
-	/// Rotate a family from `presented_hash` to `next_hash`. `false` when the family moved
-	/// on or was revoked since it was read.
-	async fn rotate_session(&self, id: Uuid, presented_hash: &[u8], next_hash: &[u8], expires_at: i64, now: i64) -> Result<bool, DomainError>;
-
-	async fn revoke_session(&self, id: Uuid, reason: SessionRevocation, now: i64) -> Result<(), DomainError>;
-
-	/// Single logout: expire `user`'s outstanding codes and revoke their live sessions —
-	/// those authorized by `upstream_family`, or all of them when it is `None`. Returns
-	/// how many sessions ended.
-	async fn revoke_upstream(&self, user: UserId, upstream_family: Option<&str>, now: i64) -> Result<u64, DomainError>;
-
-	/// Whether an access token issued under family `id` for `audience` may still be
-	/// honoured: the family is live and belongs to a client with that audience.
-	async fn session_live(&self, id: Uuid, audience: &str, now: i64) -> Result<bool, DomainError>;
-}
-
 /// A registered scope (`tenants`, migration 0031). `main` is implicit and never one.
 #[derive(Clone, Debug)]
 pub struct ScopeRecord {
@@ -442,17 +1250,6 @@ pub struct ScopeClientRecord {
 	pub client_id: String,
 	pub audience: String,
 	pub disabled: bool,
-}
-
-/// The scope registry. Read-only: scopes are written by migration and configuration.
-#[async_trait]
-pub trait ScopeRepository: Send + Sync {
-	/// Every registered scope with its clients, by id. A row that does not decode is
-	/// left out (and reported), not an error.
-	async fn scopes(&self) -> Result<Vec<ScopeRecord>, DomainError>;
-
-	/// One scope by id; `None` when there is none or its row does not decode.
-	async fn scope(&self, id: &str) -> Result<Option<ScopeRecord>, DomainError>;
 }
 
 /// What a direction may hold about a person it can see (`ScopeMember`): never the
@@ -493,33 +1290,6 @@ pub struct ScopeEventRecord {
 	/// The user and their `auth_subject`, under every kind but SCOPE_CHANGED.
 	pub user: Option<(Uuid, String)>,
 	pub body: ScopeEventBody,
-}
-
-/// The read side of the relying-party streams (`scope_outbox`, `scope_members`). The
-/// writes happen inside the transactions that change what they describe, in the adapters
-/// that own those transactions.
-#[async_trait]
-pub trait ScopeEventRepository: Send + Sync {
-	/// The scopes `client_id` of scope `own` reads: its own, and every scope naming it an
-	/// observer.
-	async fn observed_by(&self, client_id: &str, own: &str) -> Result<Vec<String>, DomainError>;
-
-	/// Up to `scan` rows past `after`, oldest first; `visible = None` sees every row.
-	async fn scan(&self, after: i64, scan: i64, visible: Option<&[String]>) -> Result<Vec<ScopeEventRecord>, DomainError>;
-}
-
-/// Every scope catalog ever published (`scope_catalogs`), one row per version.
-#[async_trait]
-pub trait ScopeCatalogRepository: Send + Sync {
-	/// Store `catalog` as `namespace`'s newest, unless it is what is stored already
-	/// (`Unchanged`) or does not supersede it (`Stale`). Serialised per namespace.
-	async fn publish(&self, namespace: &str, published_by: &str, catalog: &ScopeCatalog, now: i64) -> Result<PublishOutcome, DomainError>;
-
-	/// The catalog in force for `namespace`; `None` before its first publication.
-	async fn current(&self, namespace: &str) -> Result<Option<ScopeCatalog>, DomainError>;
-
-	/// The catalog in force for every namespace that has published one, by namespace.
-	async fn all_current(&self) -> Result<Vec<(String, ScopeCatalog)>, DomainError>;
 }
 
 /// A proposal as `ApprovalExecutionService.Propose` opens it. The kind is the spec in
@@ -564,14 +1334,6 @@ pub struct ProvenInitiator {
 	/// SHA-256 of `reauth:<user>:<auth_time>`, lowercase hex: spent beside the token's, so
 	/// one re-authentication proves one request, whatever tokens a refresh mints under it.
 	pub reauth_digest: String,
-}
-
-/// This plane's own token verifier as an approval sees it: whose access token a proposer
-/// presented beside `requested_by` (D24(1)). A port, so the rule can be exercised without a
-/// signing key; production mounts `evconcierge_auth::Verifier`.
-#[async_trait]
-pub trait UserTokenVerifier: Send + Sync {
-	async fn verify(&self, token: &str) -> Result<evconcierge_auth::Claims, evconcierge_auth::AuthError>;
 }
 
 #[async_trait]
@@ -667,79 +1429,6 @@ pub enum ApprovalActor<'a> {
 	Service(&'a str),
 }
 
-/// Approvals (`approvals`, migration 0036). Every write is one transaction holding the
-/// proposal row `FOR UPDATE`, and writes the lazy expiry or lapse it finds due even when
-/// the act it was asked for is then refused. Time is the STORE's, not a replica's: every
-/// deadline is compared on one clock however many replicas write.
-#[async_trait]
-pub trait ApprovalRepository: Send + Sync {
-	/// The store's clock now.
-	async fn now(&self) -> Result<i64, DomainError>;
-
-	/// Open a proposal: resolve its level, freeze the roster, refuse a second live one
-	/// about the same subject, answer an idempotent repeat with the stored proposal.
-	async fn propose(&self, new: NewApproval) -> Result<Proposed, DomainError>;
-
-	async fn viewer(&self, user: UserId) -> Result<ApprovalViewer, DomainError>;
-
-	async fn find(&self, id: Uuid) -> Result<Option<ApprovalRecord>, DomainError>;
-
-	/// Newest first, under `viewer`'s visibility.
-	async fn list(&self, viewer: &ApprovalViewer, filter: &ApprovalFilter) -> Result<Vec<ApprovalRecord>, DomainError>;
-
-	/// A roster member's vote; refused when they no longer hold the seat the roster was
-	/// drawn from.
-	async fn vote(&self, id: Uuid, voter: UserId, vote: ApprovalVote) -> Result<ApprovalRecord, DomainError>;
-
-	/// A roster member who still holds the seat, or any persisted owner.
-	async fn veto(&self, id: Uuid, by: UserId, reason: &str) -> Result<ApprovalRecord, DomainError>;
-
-	/// `proposer`'s own proposal only; any other is `NotFound`.
-	async fn withdraw(&self, id: Uuid, proposer: &str, actor: ApprovalActor<'_>, reason: &str) -> Result<ApprovalRecord, DomainError>;
-
-	/// `proposer`'s passed proposals inside their execution window, oldest
-	/// `executable_at` first.
-	async fn pull(&self, proposer: &str, limit: i64) -> Result<Vec<ApprovalRecord>, DomainError>;
-
-	/// `proposer`'s own proposal only; any other is `NotFound`. A repeated outcome
-	/// writes nothing.
-	async fn report(&self, id: Uuid, proposer: &str, actor: ApprovalActor<'_>, outcome: Outcome, detail: &str) -> Result<ApprovalRecord, DomainError>;
-
-	/// The policy scope `scope` is measured against; `None` for an unknown scope.
-	async fn policy(&self, scope: &str) -> Result<Option<ScopePolicy>, DomainError>;
-
-	/// An ACTIVE account, its `auth_subject` and whether its address is verified. A handle
-	/// naming several accounts names nobody (`Validation`).
-	async fn person(&self, who: PersonRef<'_>) -> Result<Option<(UserId, String, bool)>, DomainError>;
-
-	/// The platform's policy in force and when the owner roster last changed.
-	async fn platform_policy(&self) -> Result<(PlatformPolicy, i64), DomainError>;
-
-	/// Carry out one passed `concierge:*` proposal and record its outcome, in one
-	/// transaction. `None` when it is not (or no longer) this plane's to execute now.
-	async fn execute(&self, id: Uuid) -> Result<Option<Outcome>, DomainError>;
-
-	/// Queue the outcome mail of up to `limit` proposals whose effective state has moved
-	/// past what `requested_by` was last told (`approvals.mailed_state`), and record that
-	/// it was told; how many were settled. A sweep rather than the closing act, because an
-	/// expiry and a lapse are lazy and a void on a change of the owners is a trigger's:
-	/// no one code path sees every ending.
-	async fn mail_outcomes(&self, limit: i64) -> Result<usize, DomainError>;
-
-	/// An account by id or handle whatever its status — a suspended one is exactly who a
-	/// reinstatement is about. A handle naming several accounts names nobody (`Validation`).
-	async fn account(&self, who: PersonRef<'_>) -> Result<Option<AccountRef>, DomainError>;
-
-	/// The owner roster, oldest seat first.
-	async fn owner_roster(&self) -> Result<Vec<OwnerRow>, DomainError>;
-
-	/// Give up `who`'s seat, under the floor.
-	async fn resign(&self, who: UserId) -> Result<(), DomainError>;
-
-	/// Moves whenever an approval or the owner roster does.
-	async fn revision(&self) -> Result<u64, DomainError>;
-}
-
 /// An account as a decision about a person resolves it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AccountRef {
@@ -748,198 +1437,6 @@ pub struct AccountRef {
 	pub active: bool,
 	pub verified: bool,
 }
-
-/// Persistence + read port for the [`User`] aggregate (the identity control plane).
-#[async_trait]
-pub trait UserDirectoryRepository: Repository<Aggregate = User> + Reader<Aggregate = User> {
-	/// Find a user by canonical id.
-	async fn find_by_id(&self, id: UserId) -> Result<Option<User>, DomainError>;
-
-	/// The account a sign-in opens — the ONE linking rule every non-password method lands
-	/// in, decided under advisory locks on the subject and the mailbox:
-	///
-	/// 1. a linked provider subject opens its account (the email follows the provider's,
-	///    never downgrading a verified one, never onto an address another account proved);
-	/// 2. a proven mailbox opens the account it is verified on;
-	/// 3. a proven mailbox takes over the account that registered it UNVERIFIED with a
-	///    password: sessions revoked, password dropped, address verified;
-	/// 4. otherwise a new account (`CREATED`), verified iff the mailbox was proven.
-	///
-	/// A provider subject is linked to whichever account 2-4 picked.
-	async fn resolve(&self, identity: ProvenIdentity, now: i64) -> Result<User, DomainError>;
-
-	/// The caller's chosen handle. [`DomainError::Conflict`] when somebody holds it.
-	async fn set_username(&self, id: UserId, username: Username) -> Result<User, DomainError>;
-
-	/// Full-replace the caller's editable profile fields.
-	async fn update_profile(&self, id: UserId, fields: ProfileFields) -> Result<User, DomainError>;
-
-	/// Bump the user's authoritative `token_version` ("revoke all"); emits
-	/// SESSIONS_REVOKED and one `admin_action` row in the same transaction.
-	async fn revoke_tokens(&self, id: UserId, action: &AdminAction, now: i64) -> Result<User, DomainError>;
-
-	/// Disable a user UNQUALIFIED (freeze sign-in/refresh); emits SUSPENDED.
-	///
-	/// ⚠️ Records no [`domain::users::Suspension`] and no audit row, so the account reads
-	/// as one an admin may lift and one that never lapses. It is the raw brake the
-	/// fixtures and the provisioner sit on — a request-driven path calls [`Self::hold_user`]
-	/// or opens a suspension proposal, exactly as a role write must go through
-	/// [`Self::set_role_outside_ownership`] rather than `Self::set_role`.
-	async fn disable_user(&self, id: UserId) -> Result<User, DomainError>;
-
-	/// One operator's emergency brake: freeze now, lapse in
-	/// [`domain::users::HOLD_TTL_SECS`] unless the owners ratify it. Emits SUSPENDED and
-	/// one audit row.
-	///
-	/// This is the reason suspension could not simply become a quorum. The frozen flag is
-	/// re-read by the money plane when it dispatches, so a hold stops a withdrawal that is
-	/// already queued within a sweep; a quorum by mail takes hours, and a broadcast made
-	/// in those hours cannot be undone. Refused over a suspension the owners imposed —
-	/// the weaker measure must not be able to restate the stronger one and inherit its
-	/// own expiry clock. Refused, too, while a hold is live or within
-	/// [`domain::users::HOLD_COOLDOWN_SECS`] of one ending, unless a suspension proposal
-	/// about the account is open — decided under the row lock, like the rest. `by` is
-	/// the actor, whose PERSISTED role and status are read inside that same transaction:
-	/// an admin or owner seat is held only by an owner, a role resolved on another
-	/// connection before the lock could be one the owners had just revoked, and an actor
-	/// held in that same window holds nobody.
-	async fn hold_user(&self, id: UserId, action: &AdminAction, by: UserId, now: i64) -> Result<User, DomainError>;
-
-	/// Re-enable a disabled user UNQUALIFIED; emits REINSTATED. The raw writer beneath
-	/// [`Self::reinstate_outside_governance`]. `now` is when a lifted hold is recorded as
-	/// having ended — capped at its deadline, if that came first.
-	async fn enable_user(&self, id: UserId, now: i64) -> Result<User, DomainError>;
-
-	/// Re-enable a user, refusing to lift what the OWNERS imposed, with the decision taken
-	/// inside the write transaction from the target row held `FOR UPDATE`.
-	///
-	/// Without the refusal the whole suspension consilium is advisory: the owners vote to
-	/// freeze an account and any one admin presses "reinstate". The atomicity is the same
-	/// point [`Self::set_role_outside_ownership`] makes — a proposal executing between a
-	/// separate read and this write would be invisible to the check.
-	async fn reinstate_outside_governance(&self, id: UserId, action: &AdminAction, now: i64) -> Result<Reinstatement, DomainError>;
-
-	/// Release every hold whose deadline has passed, emitting REINSTATED for each so the
-	/// money plane unfreezes too. Returns whom it released; `limit` bounds one pass.
-	///
-	/// The one place this plane sweeps rather than expiring lazily — see the
-	/// implementation for why the bridge leaves no choice.
-	async fn lapse_due_holds(&self, now: i64, limit: i64) -> Result<Vec<UserId>, DomainError>;
-
-	/// Set a user's KYC level; emits KYC_CHANGED.
-	///
-	/// Unconditional in DIRECTION only. The aggregate refuses anything above
-	/// [`domain::users::MAX_KYC_LEVEL`] and the `users_kyc_level_range` CHECK refuses it
-	/// again at the column, so an out-of-range level is not something a caller here can
-	/// choose — it comes back as [`DomainError::Validation`].
-	///
-	/// The ONE writer of the level, whoever decided it: the operator RPC under
-	/// `Kyc::Manage` and the identity provider's webhook ([`KycProvider`])
-	/// both land here, so the event, the `user_outbox` row and the money plane's mirror
-	/// come out identical — and banking never learns that a KYC vendor exists.
-	async fn set_kyc_level(&self, id: UserId, level: u32, action: &AdminAction, now: i64) -> Result<User, DomainError>;
-
-	/// RAISE a user's KYC level to `target`, with the "is this actually a raise?"
-	/// comparison taken inside the write transaction from the row held `FOR UPDATE`.
-	///
-	/// The atomicity is the whole point, exactly as in
-	/// [`Self::set_role_outside_ownership`]. Read on a separate connection, "is the
-	/// target above the current level?" is a TOCTOU window, and the vendor webhook is the
-	/// one caller that cannot avoid racing: an operator revoking a level under
-	/// `Kyc::Manage` commits in between, the webhook's stale read still says
-	/// `0 -> 2`, and it then blocks on the row only to write the level a human had just
-	/// taken away — a DOWNGRADE reversed by a vendor, which is the one thing the whole
-	/// KYC surface promises cannot happen. Holding the row across the comparison makes the
-	/// two paths serialize instead.
-	///
-	/// This does NOT replace [`Self::set_kyc_level`]; it wraps the same aggregate call in
-	/// a monotonic guard. The direction-unconditional writer stays the human path's tool,
-	/// because a human under `KycManage` is precisely who is allowed to move a level DOWN.
-	///
-	/// Taking only the target's row cannot deadlock against the consilium path: that one
-	/// acquires the governance revision row, then the owner rows, then the target's, then
-	/// the outbox advisory lock — this acquires a suffix of the same order.
-	/// `action` carries no actor: no human decided this. Its `detail` is where the
-	/// decision's provenance goes — which provider, which case — so the vendor half of a
-	/// user's KYC history lands in the same log the manual half does, answering the same
-	/// question in the same shape (#48). `from` and `to` are filled in by the adapter,
-	/// which is the only place that knows what the level was under the row lock.
-	async fn raise_kyc_level_to(&self, id: UserId, target: u32, action: &AdminAction, now: i64) -> Result<KycLevelChange, DomainError>;
-
-	/// Set a user's platform access role UNCONDITIONALLY; emits ROLE_CHANGED across the
-	/// bridge.
-	///
-	/// ⚠️ THIS WRITES `owner` IF ASKED TO, and so exists only under the `test-support`
-	/// feature, for suites that need a roster. The binary has no such writer: the seats move
-	/// through the consilium and the approvals' executor, and a request-driven role change
-	/// is [`Self::set_role_outside_ownership`].
-	#[cfg(feature = "test-support")]
-	async fn set_role(&self, id: UserId, role: Role) -> Result<User, DomainError>;
-
-	/// Set a role, refusing BOTH directions of ownership, with the decision taken inside
-	/// the write transaction from the target row held `FOR UPDATE`.
-	///
-	/// The atomicity is the point, not a detail. Read on a separate connection, the check
-	/// is a TOCTOU window: an admission committing in between is invisible to it, so a
-	/// concurrent `SetRole(candidate, "investor")` sees `holds_seat = false`, sails past
-	/// both refusals, and then blocks on the row until the consilium commits — stripping
-	/// the seat it had just granted, with no consilium, no floor check and no audit row.
-	/// Holding the row across the decision makes the two paths serialize instead.
-	///
-	/// `Admin` is refused in the GRANTING direction too, and named to the caller. An
-	/// operator who can appoint operators can appoint accomplices, and the seat carries
-	/// every identity mutation except role granting — suspending accounts, moving KYC
-	/// levels, revoking anyone's sessions. Taking the role AWAY stays one act by design:
-	/// containing a rogue operator must never be the slower path.
-	///
-	/// Taking only the target's row cannot deadlock against the consilium: that path
-	/// acquires the governance revision row, then the owner rows, then the target's, then
-	/// the outbox advisory lock — this one acquires a suffix of the same order.
-	async fn set_role_outside_ownership(&self, id: UserId, role: Role, action: &AdminAction, now: i64) -> Result<RoleChange, DomainError>;
-
-	/// The role + status + authoritative `token_version` the authz gates decide on.
-	/// `None` when the user does not exist.
-	async fn authz_record(&self, id: UserId) -> Result<Option<AuthzRecord>, DomainError>;
-
-	/// How many people HOLD a seat, counted straight from `users.role`. This is the
-	/// number emergency access latches on ([`crate::authz::BreakGlass`]) — never a
-	/// count that could include someone merely authorizing as an owner.
-	async fn owner_count(&self) -> Result<i64, DomainError>;
-
-	/// The operator console's user list: filtered + paginated summaries plus the total
-	/// matching the filters.
-	async fn list(&self, query: &str, role: &str, status: &str, limit: i64, offset: i64) -> Result<(Vec<AdminUserRow>, i64), DomainError>;
-}
-
-/// The highest level an identity-verification VENDOR may ever cause.
-///
-/// ONE, because one is what the vendor actually checks. There is a single Didit
-/// workflow (`DIDIT_WORKFLOW_ID`) and it verifies a document and a selfie — the tier-1
-/// evidence. Tier 2 means "everything in tier 1 plus proof of address and source of
-/// funds" (`banking`'s `users.proto`), and no workflow we run asks for either, so a
-/// vendor approval is evidence for tier 1 and nothing more. Raising this again is not a
-/// constant edit: it is a second workflow id, selected by tier inside
-/// `KycProvider::start_session`, and this ceiling is what stops the constant and the
-/// vendor drifting apart in the meantime.
-///
-/// Tier 3 is the ceiling of a human decision (`UserDirectory.SetKycLevel` under
-/// `Kyc::Manage`), and so is every downgrade.
-///
-/// This is also the clamp that retires the cases opened while `/kyc/start` still took
-/// the tier from the request body: rows asking for 2 are already in the table, some of
-/// them still running, and refusing the tier at the entry point does nothing for a case
-/// that was opened yesterday. Clamping where the verdict is APPLIED is what makes those
-/// grant a 1 when they land.
-///
-/// NOT the `kyc_cases_requested_tier` CHECK, which still reads `BETWEEN 1 AND 2` and is
-/// meant to: that one bounds the tier a provider may be ASKED for and follows the
-/// platform's tier model, this one bounds what an approval may GRANT and follows the
-/// configured workflow. `0014_kyc_requested_tier_intent.sql` is the argument.
-pub const PROVIDER_MAX_TIER: u32 = 1;
-
-/// How long a signed webhook stays acceptable. Past this, a captured-and-replayed
-/// delivery is refused on age alone rather than on idempotency.
-pub const KYC_CALLBACK_WINDOW_SECS: i64 = 300;
 
 /// A verification session the provider opened: the vendor's handle for it, and the URL
 /// the browser is sent to.
@@ -1150,45 +1647,6 @@ pub enum KycCallbackError {
 	UnknownStatus(String),
 }
 
-/// Driving port for an identity-verification vendor.
-///
-/// The vendor is young and the platform may well outlive our choice of it, so the whole
-/// integration is two methods: open a session, and turn a signed callback into a
-/// verdict. No vendor type crosses this boundary, and no user identifier crosses it
-/// outbound either — the vendor is handed the CASE id, never a user id, so a breach at
-/// the vendor yields correlation handles rather than our identity space.
-#[async_trait]
-pub trait KycProvider: Send + Sync {
-	/// The `kyc_cases.provider` key this adapter writes and looks cases up by.
-	fn name(&self) -> &'static str;
-
-	/// Open a verification session for an already-opened case.
-	async fn start_session(&self, case_id: Uuid, requested_tier: u32) -> Result<KycSession, DomainError>;
-
-	/// The origins — `scheme://host[:port]`, as WHATWG serialises them — that this
-	/// adapter's [`KycSession::redirect_url`] may point at. `/kyc/start` refuses any
-	/// answer outside this set rather than sending a signed-in browser to it.
-	///
-	/// Asked of the PROVIDER and not read from configuration beside it, because the two
-	/// are the same fact and a second copy is a copy that drifts. The adapter knows both
-	/// what it dialled and what that vendor answers with — which are not always the same
-	/// host, and were not for Didit — so nothing outside it has to guess.
-	///
-	/// An EMPTY set means "this adapter cannot say", and the check then refuses
-	/// everything. That is deliberate: the alternative, degrading to "any `https:` URL",
-	/// is the state this check exists to leave, and it would arrive silently. The boot
-	/// refuses to mount a provider that declares nothing.
-	fn session_origins(&self) -> Vec<String>;
-
-	/// Authenticate and parse one webhook delivery.
-	///
-	/// I/O-FREE by contract — signature check, replay window and parsing only, with the
-	/// clock passed in. It touches no network and no database, so the security-critical
-	/// half of this integration is a pure function a test can hammer without standing
-	/// anything up.
-	fn parse_callback(&self, headers: &CallbackHeaders, body: &[u8], now: i64) -> Result<KycDecision, KycCallbackError>;
-}
-
 /// One verification attempt, as much of it as a decision needs.
 pub struct KycCase {
 	pub id: Uuid,
@@ -1299,124 +1757,6 @@ pub struct StartGate {
 	pub recent: i64,
 }
 
-/// Persistence port for verification attempts.
-///
-/// [`Self::record_decision`] is internally atomic and single-shot: it takes the case row
-/// `FOR UPDATE`, decides from THAT read whether the status actually transitions, and
-/// writes at most once — so concurrent redeliveries of the same event serialize into one
-/// [`CaseDecision::Recorded`] and any number of [`CaseDecision::Redelivered`].
-#[async_trait]
-pub trait KycCaseRepository: Send + Sync {
-	/// Record a started attempt.
-	///
-	/// This is also the ONE place a case is written to `abandoned`, and it must happen in
-	/// the SAME transaction as the insert: every attempt of this user that
-	/// [`KycStatus::is_abandonable`] and has not MOVED for `ttl_secs` is decided as
-	/// `abandoned` here, because opening a new case is the moment the user says the old
-	/// one is over. The read paths only IGNORE such a row (see [`Self::live_case`]) — a
-	/// read that rewrote a status would put a decision on a `GET`, and a polled `GET` at
-	/// that.
-	///
-	/// The row must also be MARKED as retired by this plane, in a way
-	/// [`Self::record_decision`] can read back: `abandoned` on its own is a word the
-	/// vendor writes too, and only our own mark may send a later verdict to
-	/// [`CaseDecision::Ignored`].
-	///
-	/// Both halves under one transaction so the table never shows the state where the old
-	/// case has been retired and the new one does not exist: a `/kyc/status` landing in
-	/// that window would tell a user mid-start that they have no attempt at all.
-	async fn open_case(&self, case: NewCase<'_>) -> Result<(), DomainError>;
-
-	/// Read what decides whether this caller may open ANOTHER case: their still-running
-	/// attempt, and how many they have opened in the last `window_secs`.
-	///
-	/// A read, and a deliberately cheap one, because it sits in front of a BILLABLE call.
-	/// `/kyc/start` had nothing between the session check and `POST /v3/session/`, so a
-	/// signed-in account looping the route drained the platform's Didit quota — and the
-	/// degradation past that point is fail-closed, which turns one abusive user into a
-	/// verification outage for everyone. This is the read that has to happen first.
-	///
-	/// NOT a lock and not a reservation: it reports what the table says at the instant it
-	/// is read, and two simultaneous readers get the same answer. Serialising them is the
-	/// CALLER's job — `/kyc/start` single-flights per user across replicas — because doing
-	/// it here would mean holding a row across the vendor round trip.
-	async fn start_gate(&self, user_id: UserId, window_secs: i64, ttl_secs: i64) -> Result<StartGate, DomainError>;
-
-	/// This caller's still-running attempt, if they are in one.
-	///
-	/// The read half of [`Self::start_gate`], on its own, because `GET /kyc/status` must
-	/// not pay for the window count: it is polled by every cabinet that has a signed-in
-	/// user on a verification screen, while the count exists only to decide whether a
-	/// BILLED vendor call may happen. Sharing the SQL with `start_gate` rather than
-	/// copying it is what keeps "which statuses are still running" a single answer —
-	/// two lists here would let `/kyc/status` report a live case the start route no
-	/// longer considers live, which is precisely the disagreement #190 is about.
-	///
-	/// `ttl_secs` bounds how long an attempt whose next move is the USER's counts as
-	/// running, measured from the last time the case MOVED: past it the case is ABANDONED
-	/// in fact, and this read says so by ignoring it (#91). The same clock and the same
-	/// predicate as [`Self::open_case`] retires by — a row one of them calls dead and the
-	/// other leaves running is a user told to continue an attempt that has been closed. The row is left exactly as it stands — a read decides nothing, and the
-	/// status is rewritten only when the user actually opens the next case
-	/// ([`Self::open_case`]). Statuses that are not [`KycStatus::is_abandonable`] —
-	/// `in_review`, where a human at the vendor is holding the case — never age out, at
-	/// any `ttl_secs`.
-	async fn live_case(&self, user_id: UserId, ttl_secs: i64) -> Result<Option<LiveCase>, DomainError>;
-
-	/// The highest tier any OTHER case of this user was approved for and still holds
-	/// `approved` status, if there is one.
-	///
-	/// Asked when a terminal NEGATIVE verdict looks like it contradicts the level an
-	/// account holds. Without it the predicate is "this user is above this case's tier",
-	/// which fires on the most ordinary sequence there is: verified once, verified again,
-	/// and then the vendor reports the FIRST session as lapsed. That is routine, the
-	/// second approval is entirely valid, and paging the owners about it teaches them to
-	/// ignore the one mail that exists to be read.
-	///
-	/// The raw tier comes back rather than a level: what a status grants is
-	/// [`KycStatus::grants_tier`]'s answer and nobody else's, so the SQL that finds the
-	/// row does not get to have an opinion about it. `None` when no other approved case
-	/// exists.
-	async fn approved_cover(&self, user_id: UserId, excluding: Uuid) -> Result<Option<u32>, DomainError>;
-
-	/// Apply a verdict to the case it names, if it moves anything.
-	///
-	/// Ordering is decided here and nowhere else, from [`KycDecision::signed_at`] against
-	/// the instant stored with the current status — because arrival order is not send
-	/// order. Didit retries a delivery at roughly one and four minutes, so a retried
-	/// `in_review` landing after the `approved` that replaced it is routine. A verdict
-	/// strictly older than the stored one, and any delivery that would move a finished
-	/// case back to a running state, answer [`CaseDecision::Ignored`].
-	///
-	/// The [`KycDecision::vendor_data`] cross-check is decided here too, and for the same
-	/// reason ordering is: it is a REFUSAL, and a refusal has to be reached before the
-	/// write it refuses. Answering [`CaseDecision::Mismatch`] is the contract — the
-	/// implementation must compare inside the transaction that holds the row, so that a
-	/// disagreeing delivery leaves the case exactly where it stood.
-	///
-	/// A case this plane retired as `abandoned` still EXISTS as far as the vendor is
-	/// concerned, so a late delivery about it is answered, never 404-ed — see
-	/// [`CaseDecision::Ignored`]. That arm is for cases THIS plane retired and no other:
-	/// a case the vendor itself called `abandoned` takes the ordinary path, so an
-	/// applicant who returns by the same session link and finishes is still approved.
-	async fn record_decision(&self, provider: &str, decision: &KycDecision) -> Result<CaseDecision, DomainError>;
-}
-
-/// Port for the platform/cabinet control config (maintenance mode, announcement
-/// banner, feature flags) — plain config state, not a domain aggregate.
-#[async_trait]
-pub trait PlatformConfigRepository: Send + Sync {
-	async fn config(&self) -> Result<PlatformConfigRow, DomainError>;
-
-	async fn flags(&self) -> Result<Vec<FeatureFlagRow>, DomainError>;
-
-	async fn set_maintenance(&self, enabled: bool) -> Result<(), DomainError>;
-
-	async fn set_announcement(&self, title: &str, body: &str, active: bool) -> Result<(), DomainError>;
-
-	async fn upsert_flag(&self, key: &str, description: &str, enabled: bool, rollout: i32) -> Result<(), DomainError>;
-}
-
 /// The topics one inbox read covers, as `notification::InboxView` resolves them. A topic
 /// counts when it is one of `keys` or its namespace — the part before the first `:` — is
 /// one of `namespaces`, and it is none of `except`.
@@ -1424,158 +1764,6 @@ pub trait PlatformConfigRepository: Send + Sync {
 pub enum InboxTopics {
 	Every,
 	Within { keys: Vec<String>, namespaces: Vec<String>, except: Vec<String> },
-}
-
-/// Port for the notification plane's read/write surface: subscribers, their
-/// per-topic subscriptions, and the in-app inbox. Plain control-plane state rather
-/// than a domain aggregate, so — like [`PlatformConfigRepository`] — no kernel markers.
-///
-/// [`Self::emit`] is the one use case that spans two tables; it is internally atomic
-/// (inbox row + queued email in one transaction), so callers never hold a transaction
-/// across the port boundary.
-#[async_trait]
-pub trait NotificationRepository: Send + Sync {
-	/// The signed-in subscriber for a user, created on first touch and kept in step
-	/// with the directory's copy of the address.
-	async fn subscriber_for_user(&self, user_id: Uuid, email: &str, email_verified: bool) -> Result<SubscriberRow, DomainError>;
-
-	/// The user's subscriber row if one exists, written nowhere: a read that must not
-	/// create state.
-	async fn subscriber_of_user(&self, user_id: Uuid) -> Result<Option<SubscriberRow>, DomainError>;
-
-	/// Every topic the subscriber touched: the ones it follows and the ones it switched off.
-	async fn subscriptions(&self, subscriber_id: Uuid) -> Result<Vec<SubscriptionRow>, DomainError>;
-
-	/// Flip one or both master channel switches. `None` leaves a channel untouched.
-	/// Both may end up false — that is the supported "stop contacting me" state.
-	async fn set_channel_enabled(&self, subscriber_id: Uuid, in_app: Option<bool>, email: Option<bool>) -> Result<(), DomainError>;
-
-	async fn set_topic_subscription(&self, subscriber_id: Uuid, topic: &str, subscribed: bool, email_enabled: bool) -> Result<(), DomainError>;
-
-	/// Record a notification and queue its email copy if every gate allows it.
-	/// Idempotent on `(subscriber, dedupe_key)`. [`TopicDelivery::ByDefault`] follows the
-	/// topic for an account that never touched it (no subscription, no opt-out), creating
-	/// its subscriber row if need be. [`TopicDelivery::Required`] reaches the account
-	/// whatever it chose: in-app, and by mail to its current verified address with both
-	/// switches and any opt-out ignored.
-	#[allow(clippy::too_many_arguments)]
-	async fn emit(
-		&self,
-		user_id: Uuid,
-		topic: &str,
-		kind: &str,
-		title: &str,
-		body: &str,
-		link: &str,
-		dedupe_key: &str,
-		occurred_at: i64,
-		delivery: TopicDelivery,
-	) -> Result<EmitOutcome, DomainError>;
-
-	/// Write an inbox entry REGARDLESS of what the user follows, and queue no email copy.
-	///
-	/// [`Self::emit`] is opt-in per topic, which is right for fund news and wrong for a
-	/// notice that somebody is asking to move this person's own money: nobody subscribes
-	/// to that, and no topic of this plane's is followed by default. The mail itself has
-	/// already gone down the governance queue, which bypasses preferences for the same
-	/// reason — this is its in-app trace. The subscriber row is created on first touch, as
-	/// [`Self::subscriber_for_user`] does. False when `dedupe_key` had already been used
-	/// for this user. Reading is still gated: `in_app_enabled = false` hides it like every
-	/// other entry — suppression stays a read-path concern.
-	// Positional like `emit` above: the two are the same write with one gate removed, and
-	// reading them side by side is the point.
-	#[allow(clippy::too_many_arguments)]
-	async fn record(
-		&self,
-		user_id: Uuid,
-		email: &str,
-		email_verified: bool,
-		topic: &str,
-		kind: &str,
-		title: &str,
-		body: &str,
-		dedupe_key: &str,
-		occurred_at: i64,
-	) -> Result<bool, DomainError>;
-
-	/// One page of the inbox, newest first. `cursor` is the last id of the previous page.
-	async fn list(&self, subscriber_id: Uuid, cursor: Option<Uuid>, limit: i64, unread_only: bool, topic: Option<&str>, within: &InboxTopics) -> Result<Vec<NotificationRow>, DomainError>;
-
-	async fn unread_count(&self, subscriber_id: Uuid, within: &InboxTopics) -> Result<i64, DomainError>;
-
-	/// Mark specific ids, or every unread one, among `within`. Returns the number actually
-	/// flipped.
-	async fn mark_read(&self, subscriber_id: Uuid, ids: &[Uuid], all: bool, within: &InboxTopics) -> Result<u64, DomainError>;
-
-	/// Whether `user_id` is visible to `scope` (`scope_members`): the one who may see the
-	/// scope's inbox.
-	async fn is_scope_member(&self, scope: &str, user_id: Uuid) -> Result<bool, DomainError>;
-
-	/// [`Self::is_scope_member`] for an ACTIVE account only. False for an unknown id too, so
-	/// a relying party asking about an arbitrary id learns no more than its stream says.
-	async fn is_active_scope_member(&self, scope: &str, user_id: Uuid) -> Result<bool, DomainError>;
-
-	/// Account-less subscribe (double opt-in). Returns the confirmation token ONLY
-	/// when a confirmation mail was actually queued — already-confirmed addresses and
-	/// throttled repeats both return `None`, and the caller must not tell them apart.
-	async fn subscribe_anonymous(&self, email: &str, topic: &str, throttle_secs: i64) -> Result<Option<(Uuid, String)>, DomainError>;
-
-	/// Spend a confirmation token. False when it is unknown or already spent.
-	async fn confirm(&self, token: &str) -> Result<bool, DomainError>;
-
-	/// One-click unsubscribe. `None` topic switches the email channel off entirely.
-	async fn unsubscribe(&self, token: &str, topic: Option<&str>) -> Result<bool, DomainError>;
-
-	/// The notification topics of every scope catalog in force, beside this plane's own
-	/// built-ins (`notification::TOPICS`).
-	async fn scope_topics(&self) -> Result<Vec<NotificationTopic>, DomainError>;
-}
-
-/// Port for draining the outbound email queue. Split from [`NotificationRepository`]
-/// so the background dispatcher depends only on the four calls it actually makes.
-#[async_trait]
-pub trait NotificationDispatchRepository: Send + Sync {
-	/// Claim up to `limit` due jobs, leasing them for `lease_secs` so concurrent
-	/// dispatchers never send the same mail twice.
-	async fn claim_due(&self, limit: i64, lease_secs: i64) -> Result<Vec<DeliveryJob>, DomainError>;
-
-	async fn mark_sent(&self, delivery_id: i64) -> Result<(), DomainError>;
-
-	/// Reschedule with backoff, or park as `failed` once `max_attempts` is reached.
-	async fn mark_failed(&self, delivery_id: i64, error: &str, backoff_secs: i64, max_attempts: i32) -> Result<(), DomainError>;
-
-	/// Sends in the trailing 24h — the input to the daily send-budget breaker.
-	async fn sent_last_24h(&self) -> Result<i64, DomainError>;
-
-	/// The topics the scope catalogs in force publish — the labels a mail names them by.
-	async fn scope_topics(&self) -> Result<Vec<NotificationTopic>, DomainError>;
-}
-
-/// The owner roster and the mail queue that bypasses notification preferences, for the
-/// callers outside `approvals` (the KYC verdict alert).
-#[async_trait]
-pub trait GovernanceRepository: Send + Sync {
-	/// The current owner roster, oldest seat first.
-	async fn owners(&self) -> Result<Vec<OwnerRow>, DomainError>;
-
-	/// Queue one governance mail to a resolved recipient, bypassing notification
-	/// preferences. What happened to `dedupe_key` is the answer — see
-	/// [`GovernanceMailQueued`].
-	///
-	/// `recipient` and `email_verified` are the identity record's, read together: the
-	/// subscriber row this refreshes is what `emit` later consults before mailing, so
-	/// the flag written here decides whether ordinary notifications may go to the
-	/// address — it must be the record's, never assumed from the fact that a governance
-	/// mail was addressed to it.
-	async fn enqueue_mail(
-		&self,
-		user_id: Uuid,
-		recipient: &str,
-		email_verified: bool,
-		kind: &str,
-		dedupe_key: &str,
-		payload: &serde_json::Value,
-	) -> Result<GovernanceMailQueued, DomainError>;
 }
 
 /// What queueing a governance mail did with its `dedupe_key`.
@@ -1594,43 +1782,6 @@ pub enum GovernanceMailQueued {
 	/// The key already names a mail of another kind, or to another recipient.
 	Foreign,
 }
-
-/// Port for the one-shot genesis seeding of the owner registry.
-///
-/// Split from [`GovernanceRepository`] because it is not a consilium use case and has
-/// exactly one caller — the composition root, once per boot. Like every method there,
-/// it is internally atomic: the roster check, the resolution and every seat it grants
-/// are ONE transaction under the governance lock, so two replicas booting together
-/// cannot seat the fund twice.
-#[async_trait]
-pub trait OwnerGenesisRepository: Send + Sync {
-	/// Seat `subjects` iff the registry is still empty and at least
-	/// [`domain::governance::MIN_OWNERS`] of them resolve to an existing user. Returns
-	/// what happened; the caller does the logging, so the branches stay assertable in a
-	/// test rather than only readable in a log.
-	async fn seed_owners(&self, subjects: &[GenesisSubject]) -> Result<GenesisOutcome, DomainError>;
-}
-
-/// How long an emailed code works.
-pub const CODE_TTL_SECS: i64 = 600;
-/// A sign-up ticket outlives its code: a mail that is late, or a code that expired while
-/// the tab sat open, is recovered by a resend under the same ticket.
-pub const SIGNUP_TICKET_TTL_SECS: i64 = 24 * 60 * 60;
-/// Wrong guesses a code survives before it burns (`email_codes_attempts`).
-pub const CODE_MAX_ATTEMPTS: i32 = 5;
-/// Codes one address may be sent per [`CODE_SEND_WINDOW_SECS`] for one purpose, counted
-/// in the table so the cap holds across replicas. Per purpose, so a session asking for
-/// verification codes cannot spend the budget the address's owner needs to sign in.
-pub const CODE_SENDS_PER_WINDOW: i64 = 5;
-pub const CODE_SEND_WINDOW_SECS: i64 = 900;
-/// Verification codes one account may be sent per [`VERIFY_BUDGET_WINDOW_SECS`]. The
-/// per-window cap alone lets a session mail its address 480 codes a day.
-pub const VERIFY_CODES_PER_DAY: i64 = 10;
-/// Wrong verification codes one account may present per [`VERIFY_BUDGET_WINDOW_SECS`],
-/// summed across its codes: each code burns on its fifth wrong guess, so without this a
-/// day of fresh codes is fifty guesses at the mailbox.
-pub const VERIFY_WRONG_PER_DAY: i64 = 20;
-pub const VERIFY_BUDGET_WINDOW_SECS: i64 = 24 * 60 * 60;
 
 /// What a code is for. A sign-in code proves a mailbox to whoever asks; a verification
 /// code proves the signed-in account's own address and is bound to that account. A
@@ -1666,12 +1817,6 @@ pub enum CodeRefusal {
 	/// Wrong, and that was the last guess: the code is burned.
 	Exhausted,
 }
-
-/// Failed password guesses before the password locks for [`PASSWORD_LOCK_SECS`]. The
-/// lock is on the password only: a code still signs the account in, so nobody can lock
-/// an owner out of their own account by guessing at it.
-pub const PASSWORD_MAX_FAILURES: i32 = 10;
-pub const PASSWORD_LOCK_SECS: i64 = 900;
 
 /// The password an account handle names, for checking.
 pub struct StoredPassword {
@@ -1723,88 +1868,6 @@ pub enum SignUpConfirmRefusal {
 	Verify(VerifyRefusal),
 }
 
-/// Emailed codes (and, beside them, passwords): the credentials this plane checks itself
-/// rather than trusting a provider for. Every method is one transaction, and a wrong guess
-/// is counted in it BEFORE the comparison, so an attempt that errors still counts.
-#[async_trait]
-pub trait CredentialRepository: Send + Sync {
-	/// Mint a code and queue the mail carrying it. The address a verification code goes
-	/// to is the account's current one, read here.
-	async fn issue_code(&self, purpose: CodePurpose, now: i64) -> Result<CodeIssue, DomainError>;
-
-	/// Spend a sign-in code. `Ok(Ok(()))` proves the mailbox; the account it opens is
-	/// [`UserDirectoryRepository::resolve`]'s to decide.
-	async fn redeem_login_code(&self, email: &Email, code: &str, now: i64) -> Result<Result<(), CodeRefusal>, DomainError>;
-
-	/// Spend a re-authentication code mailed to the account's CURRENT address. `Ok(Ok(()))`
-	/// proves the signed-in account again; it changes nothing on the account. The daily
-	/// code and wrong-guess budgets of [`CodePurpose::Reauth`] apply.
-	async fn redeem_reauth_code(&self, user: UserId, code: &str, now: i64) -> Result<Result<(), CodeRefusal>, DomainError>;
-
-	/// Spend a verification code and mark the account's address verified, in one
-	/// transaction.
-	async fn verify_email(&self, user: UserId, code: &str, now: i64) -> Result<Result<User, VerifyRefusal>, DomainError>;
-
-	/// A new account behind an email and a password, its address unverified.
-	async fn sign_up(&self, email: &Email, phc: String, now: i64) -> Result<SignUp, DomainError>;
-
-	/// The password of the one account `handle` names (an email or a username), if it
-	/// has one.
-	async fn password_named(&self, handle: &str) -> Result<Option<StoredPassword>, DomainError>;
-
-	/// Count a guess: a failure moves toward the lock, a success clears the count.
-	async fn record_password_attempt(&self, user: UserId, succeeded: bool, now: i64) -> Result<(), DomainError>;
-
-	/// How the account can sign in, for its settings.
-	async fn methods(&self, user: UserId) -> Result<SignInMethods, DomainError>;
-
-	/// The account's passkeys.
-	async fn passkeys(&self, user: UserId) -> Result<Vec<PasskeyRow>, DomainError>;
-
-	/// Register a passkey. `false` when its credential id is registered already.
-	async fn add_passkey(&self, user: UserId, passkey: PasskeyRow) -> Result<bool, DomainError>;
-
-	/// Record a sign-in with a passkey: its updated counter and backup state, and when.
-	async fn passkey_used(&self, credential_id: &str, passkey: serde_json::Value, now: i64) -> Result<(), DomainError>;
-
-	/// `false` when the account holds no such passkey.
-	async fn remove_passkey(&self, user: UserId, credential_id: &str) -> Result<bool, DomainError>;
-
-	/// Set (or replace) the password, on the strength of a verification code — so a stolen
-	/// session alone cannot plant a password that outlives its revocation. Spending the
-	/// code verifies the address, as [`Self::verify_email`] does.
-	async fn set_password(&self, user: UserId, code: &str, phc: String, now: i64) -> Result<Result<(), VerifyRefusal>, DomainError>;
-
-	/// Store a sign-up ticket (its digest) for `user`, bound to their current
-	/// `token_version` and password, alive for [`SIGNUP_TICKET_TTL_SECS`].
-	async fn issue_signup_ticket(&self, user: UserId, ticket_hash: &[u8], now: i64) -> Result<(), DomainError>;
-
-	/// Spend a sign-up ticket and the verification code beside it: the account's address
-	/// is verified exactly as [`Self::verify_email`] does it — the password stays, nothing
-	/// is taken over. A wrong code is counted against the code and leaves the ticket.
-	async fn confirm_signup(&self, ticket_hash: &[u8], code: &str, now: i64) -> Result<Result<User, SignUpConfirmRefusal>, DomainError>;
-
-	/// Mail a fresh verification code to the account a live sign-up ticket speaks for,
-	/// under the same throttle as every code. `None` when the ticket speaks for nobody —
-	/// unknown, spent, expired, outlived, or its account disabled — and nothing is mailed.
-	async fn resend_signup_code(&self, ticket_hash: &[u8], now: i64) -> Result<Option<CodeIssue>, DomainError>;
-}
-
-/// Confirmed second factors an account may hold. A person keeps one or two; the cap bounds
-/// what one stolen, factor-fresh session can plant.
-pub const MAX_SECOND_FACTORS: i64 = 5;
-/// How long an enrolment begun and not yet proven stays usable.
-pub const SECOND_FACTOR_ENROLMENT_TTL_SECS: i64 = 600;
-/// Wrong answers an account may give, across all its factors and recovery codes, per
-/// [`SECOND_FACTOR_WINDOW_SECS`] before every answer is refused for
-/// [`SECOND_FACTOR_LOCK_SECS`]; and per day, before every answer is refused until that day's
-/// window ends. A six-digit code with three steps accepted is one in 333 333 per guess.
-pub const SECOND_FACTOR_WRONG_PER_WINDOW: i32 = 5;
-pub const SECOND_FACTOR_WINDOW_SECS: i64 = 900;
-pub const SECOND_FACTOR_LOCK_SECS: i64 = 900;
-pub const SECOND_FACTOR_WRONG_PER_DAY: i32 = 20;
-pub const SECOND_FACTOR_DAY_SECS: i64 = 24 * 60 * 60;
-
 /// A confirmed factor, as the account's settings list it.
 pub struct SecondFactorRow {
 	pub id: Uuid,
@@ -1834,10 +1897,6 @@ pub enum Verdict {
 	/// Not shaped as an answer of the factor's kind: nothing was guessed, nothing is counted.
 	Malformed,
 }
-
-/// Run inside the transaction that holds the factor's row, so the material it reads is the
-/// material it replaces.
-pub type Check = Box<dyn FnOnce(&SealedFactor) -> Result<Verdict, DomainError> + Send>;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Attempt<T> {
@@ -1883,33 +1942,99 @@ pub enum SecurityEvent {
 	Reset,
 }
 
-/// Second factors and the recovery codes beside them. Every method is one transaction, and
-/// every check of an answer reads and writes the account's wrong-answer count in it.
-#[async_trait]
-pub trait SecondFactorRepository: Send + Sync {
-	async fn second_factors(&self, user: UserId) -> Result<SecondFactors, DomainError>;
+/// Why a connection's grant no longer works (`user_identities.broken_reason`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, strum::EnumString, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub enum BrokenReason {
+	/// The provider refused the refresh token: the person revoked the app.
+	Revoked,
+	/// The refresh token lapsed unused.
+	Expired,
+}
 
-	/// The sealed material of each confirmed factor, to challenge them with.
-	async fn sealed_factors(&self, user: UserId) -> Result<Vec<SealedFactor>, DomainError>;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectionState {
+	/// Signs in; holds no grant.
+	Linked,
+	Active,
+	Broken(BrokenReason),
+}
 
-	/// Keep an enrolment begun, unproven. The account's dead enrolments go first.
-	async fn begin_enrolment(&self, user: UserId, factor: SealedFactor, label: &str, now: i64) -> Result<Enrolling, DomainError>;
+/// A grant as stored: both tokens sealed (`crate::connections`), expiries in unix seconds.
+#[derive(Clone, Debug)]
+pub struct SealedGrant {
+	pub access: Vec<u8>,
+	pub access_expires_at: i64,
+	pub refresh: Vec<u8>,
+	pub refresh_expires_at: i64,
+}
 
-	/// Prove an enrolment with its first answer and confirm it. `recovery` (digests) become
-	/// the account's codes when this is its first factor, and are dropped otherwise.
-	async fn confirm_enrolment(&self, user: UserId, enrolment: Uuid, check: Check, recovery: Vec<[u8; 32]>, now: i64) -> Result<Attempt<Confirmed>, DomainError>;
+/// An account's connection to a provider: its `user_identities` row (`docs/CONNECTIONS.md`).
+#[derive(Clone, Debug)]
+pub struct ConnectionRow {
+	pub user: UserId,
+	pub provider: Provider,
+	pub subject: String,
+	pub login: Option<String>,
+	pub display_name: Option<String>,
+	/// As stored; [`Self::state_at`] is what it means now.
+	pub state: ConnectionState,
+	pub linked_at: i64,
+	pub verified_at: Option<i64>,
+	/// `Some` exactly when the state is not `Linked` (`user_identities_grant`).
+	pub grant: Option<SealedGrant>,
+}
 
-	/// Check an answer against one confirmed factor.
-	async fn attempt(&self, user: UserId, factor: Uuid, check: Check, now: i64) -> Result<Attempt<()>, DomainError>;
+impl ConnectionRow {
+	/// The state with lazy expiry applied: a grant whose refresh token lapsed is broken
+	/// whether or not anything has written so yet.
+	pub fn state_at(&self, now: i64) -> ConnectionState {
+		match (&self.state, &self.grant) {
+			(ConnectionState::Active, Some(grant)) if grant.refresh_expires_at <= now => ConnectionState::Broken(BrokenReason::Expired),
+			(state, _) => *state,
+		}
+	}
+}
 
-	/// `None` when the account holds no such factor. The last one takes the recovery codes
-	/// with it.
-	async fn remove(&self, user: UserId, factor: Uuid, now: i64) -> Result<Option<Removed>, DomainError>;
+/// What a grant to store says, sealed by the caller.
+pub struct NewGrant {
+	pub sealed: SealedGrant,
+	/// `None` keeps what the row holds: the provider could not be asked.
+	pub profile: Option<(String, Option<String>)>,
+}
 
-	/// Replace the account's recovery codes. `false` when it holds no factor to recover.
-	async fn replace_recovery_codes(&self, user: UserId, recovery: Vec<[u8; 32]>, now: i64) -> Result<bool, DomainError>;
+pub enum LinkOutcome {
+	Linked,
+	/// The provider identity belongs to another account; identities never move.
+	IdentityTaken,
+	/// The account already has another identity of this provider.
+	ProviderTaken,
+}
 
-	/// Spend a recovery code: every factor and code of the account goes, and its
-	/// `token_version` moves, ending every session (`SESSIONS_REVOKED`).
-	async fn recover(&self, user: UserId, code: [u8; 32], now: i64) -> Result<Attempt<()>, DomainError>;
+pub enum Removal {
+	/// Gone; the row as it was, for revoking its grant at the provider.
+	Removed(Box<ConnectionRow>),
+	NotConnected,
+	/// Nothing else signs the account in.
+	LastMethod,
+}
+
+/// One row of the connection stream, with whether the reading client may see it.
+pub struct ConnectionEventRow {
+	pub position: i64,
+	pub visible: bool,
+	pub event_id: Uuid,
+	pub user: UserId,
+	pub auth_subject: String,
+	pub provider: String,
+	pub subject: String,
+	pub login: Option<String>,
+	pub display_name: Option<String>,
+	/// `linked` | `active` | `broken` | `removed`.
+	pub state: String,
+	pub broken_reason: Option<String>,
+	pub linked_at: i64,
+	pub verified_at: Option<i64>,
+	pub lapses_at: Option<i64>,
+	pub occurred_at: i64,
 }

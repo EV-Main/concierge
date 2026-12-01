@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use color_eyre::{
 	Result,
-	eyre::{Context, ensure, eyre},
+	eyre::{Context, bail, ensure, eyre},
 };
 use concierge::{
 	bridge, bridge_tls, config, directory,
@@ -33,6 +33,7 @@ use evconcierge_contracts::concierge::v1::{
 	approval_execution_service_server::ApprovalExecutionServiceServer,
 	approval_service_server::ApprovalServiceServer,
 	auth_service_server::AuthServiceServer,
+	connection_service_server::ConnectionServiceServer,
 	health_service_server::{HealthService, HealthServiceServer},
 	log_service_server::LogServiceServer,
 	notification_service_server::NotificationServiceServer,
@@ -48,6 +49,8 @@ use tonic::{Request, Response, Status, server::NamedService, transport::Server};
 use tonic_web::GrpcWebLayer;
 use tower::{Layer, ServiceBuilder};
 use tower_http::trace::TraceLayer;
+
+const MIN_IDENTITY_PEPPER_LEN: usize = 32;
 
 // Sentry must be initialised before the async runtime starts — no #[tokio::main].
 fn main() -> Result<()> {
@@ -98,7 +101,7 @@ fn main() -> Result<()> {
 async fn run(config: config::AppConfig) -> Result<()> {
 	// Before anything can measure a proposal: an unparsable cap must stop the boot rather
 	// than leave the floor at a value nobody chose.
-	let floor_caps = domain::floors::MoneyCaps::new(&config.approval_floor_per_operation_usdt, &config.approval_floor_daily_usdt).map_err(|e| eyre!(e))?;
+	let floor_caps = domain::floors::MoneyCaps::try_new(&config.approval_floor_per_operation_usdt, &config.approval_floor_daily_usdt).map_err(|e| eyre!(e))?;
 	tracing::info!(per_operation_usdt = floor_caps.per_operation(), daily_usdt = floor_caps.daily(), "approval money floors in force");
 	domain::floors::configure(floor_caps).map_err(|e| eyre!(e))?;
 	// `OWNER_SUBJECTS`, pre-loaded from env. It does two things and then retires: it seeds
@@ -133,7 +136,18 @@ async fn run(config: config::AppConfig) -> Result<()> {
 	let dev_redirects = relying_party::parse_dev_redirects(&std::env::var("RP_DEV_REDIRECT_URIS").unwrap_or_default(), config.app_env == "production")?;
 	let dev_origins = web::origins::DevOrigins::parse(&std::env::var("SCOPE_DEV_ORIGINS").unwrap_or_default(), config.app_env == "production")?;
 	let stepup_origins = web::stepup::parse_origins(&config.stepup_proof_origins, &config.public_origin, config.app_env == "production")?;
-	let seal_key = config.second_factor_seal_key_file.as_deref().map(concierge::second_factor::SealKey::from_file).transpose()?;
+	let seal_key = config
+		.second_factor_seal_key_file
+		.as_deref()
+		.map(|path| concierge::seal::SealKey::from_file("SECOND_FACTOR_SEAL_KEY_FILE", path))
+		.transpose()?;
+	// Every GitHub sign-in records a grant, and a grant is only ever kept sealed: there is no
+	// "GitHub without custody".
+	let connection_seal = match (&auth_config.github, config.connection_seal_key_file.as_deref()) {
+		(Some(_), Some(path)) => Some(concierge::seal::SealKey::from_file("CONNECTION_SEAL_KEY_FILE", path)?),
+		(Some(_), None) => bail!("GITHUB_CLIENT_ID is set and CONNECTION_SEAL_KEY_FILE is not: every GitHub sign-in records a grant, which is kept only sealed"),
+		(None, _) => None,
+	};
 	let notice_links = Arc::new(concierge::notice_link::NoticeLinkBases::parse(
 		&config.notice_link_bases,
 		&config.cabinet_url,
@@ -238,6 +252,15 @@ async fn run(config: config::AppConfig) -> Result<()> {
 			.await
 			.context("failed to build the sign-in allowlist")?,
 	);
+	let connection_store: Arc<dyn concierge::ports::ConnectionRepository> = Arc::new(infrastructure::connections::PgConnections::new(pool.clone()));
+	let custody = match (connection_seal, &auth_config.github) {
+		(Some(seal), Some(github)) => Some(Arc::new(
+			concierge::connections::Custody::try_new(seal, connection_store.clone(), evconcierge_auth::github::GithubOauth::new(github))
+				.await
+				.context("failed to build the connection custody")?,
+		)),
+		_ => None,
+	};
 	let providers: Vec<OAuthProvider> = auth_config
 		.google
 		.iter()
@@ -361,7 +384,9 @@ async fn run(config: config::AppConfig) -> Result<()> {
 	let notification_repo: Arc<dyn concierge::ports::NotificationRepository> = pg_notifications.clone();
 	let dispatch_repo: Arc<dyn concierge::ports::NotificationDispatchRepository> = pg_notifications;
 	// A direction's own inbox, read by its backend with its client credential (D21).
-	let scope_inbox = concierge::scope_inbox::ScopeInbox::new(service_callers, notification_repo.clone(), users.clone(), client_tokens, notice_links.clone());
+	let scope_inbox = concierge::scope_inbox::ScopeInbox::new(service_callers.clone(), notification_repo.clone(), users.clone(), client_tokens, notice_links.clone());
+	// An account's provider grants, brokered to staff tools by client credential.
+	let connections = concierge::connections::Connections::new(service_callers, connection_store, custody.clone());
 
 	// Real SMTP when configured, else a logging no-op — the same "unconfigured ⇒
 	// silent no-op" contract the analytics/Sentry seams use. The whole emit → queue →
@@ -436,6 +461,10 @@ async fn run(config: config::AppConfig) -> Result<()> {
 				seal,
 				store: Arc::new(infrastructure::second_factors::PgSecondFactors::new(pool.clone())),
 			}),
+			connections: custody.map(|custody| web::ConnectionDeps {
+				custody,
+				github_app_slug: config.github_app_slug.clone(),
+			}),
 		},
 		web::KycDeps {
 			users: users.clone(),
@@ -466,7 +495,7 @@ async fn run(config: config::AppConfig) -> Result<()> {
 	};
 
 	// The TLS listener serves ONLY the service seams: the lifecycle pull banking dials
-	// through `CONCIERGE_BRIDGE_ADDR`, and the scope stream, catalog and inbox
+	// through `CONCIERGE_BRIDGE_ADDR`, the connection broker, and the scope stream, catalog and inbox
 	// (`docs/SCOPES-AND-APPROVALS.md` §1). No gRPC-Web, no `accept_http1` — nothing a
 	// browser reaches — and the credential checks stay inside the handlers, so TLS
 	// is added proof, not a replacement. Unconfigured ⇒ resolves at once and lets the
@@ -476,6 +505,7 @@ async fn run(config: config::AppConfig) -> Result<()> {
 	let tls_scope_catalogs = scope_catalogs.clone();
 	let tls_approval_execution = approval_execution.clone();
 	let tls_scope_inbox = scope_inbox.clone();
+	let tls_connections = connections.clone();
 	let bridge_tls_server = async {
 		let Some(listener) = bridge_tls else {
 			return Ok(());
@@ -494,6 +524,7 @@ async fn run(config: config::AppConfig) -> Result<()> {
 			.add_service(ScopeCatalogServiceServer::new(tls_scope_catalogs))
 			.add_service(ApprovalExecutionServiceServer::new(tls_approval_execution))
 			.add_service(ScopeInboxServiceServer::new(tls_scope_inbox))
+			.add_service(ConnectionServiceServer::new(tls_connections))
 			.serve_with_shutdown(listener.bind, await_signal())
 			.await
 			.context("concierge bridge TLS server error")
@@ -510,6 +541,7 @@ async fn run(config: config::AppConfig) -> Result<()> {
 			.add_service(ScopeCatalogServiceServer::new(scope_catalogs))
 			.add_service(ApprovalExecutionServiceServer::new(approval_execution))
 			.add_service(ScopeInboxServiceServer::new(scope_inbox))
+			.add_service(ConnectionServiceServer::new(connections))
 			.add_service(auth.layer(UserDirectoryServer::new(
 				directory::Directory::new(users.clone(), grants, break_glass.clone()).with_grant_write_limiter(grant_write_limiter),
 			)))
@@ -622,8 +654,6 @@ fn mfe_assets(dir: Option<&str>) -> Option<web::mfe::MfeAssets> {
 		}
 	}
 }
-
-const MIN_IDENTITY_PEPPER_LEN: usize = 32;
 
 /// The configured identity pepper, or `None` — with the reason on the way out.
 ///

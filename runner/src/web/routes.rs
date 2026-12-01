@@ -14,20 +14,24 @@ use axum_extra::extract::cookie::CookieJar;
 use domain::{
 	auth::{ProvenIdentity, Provider},
 	authz::{Role, SEAT_GUEST},
+	error::DomainError,
 	users::{Email, User, UserId},
 };
-use evconcierge_auth::oauth::OAuthProvider;
+use evconcierge_auth::oauth::{OAuthIdentity, OAuthProvider};
 use evconcierge_contracts::concierge::v1::{self as cc, auth_service_server::AuthService as AuthRpc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::web::{
-	WebState, cli, now_secs,
-	oauth::{Challenge, OAUTH_TX_TTL, safe_return_to},
-	session::Fresh,
-	sign_in::{Answered, Denied, Refusal, Signed, end_session, gate, internal, signed_in_read},
+use crate::{
+	ports::LinkOutcome,
+	web::{
+		WebState, cli, connections, now_secs,
+		oauth::{Challenge, OAUTH_TX_TTL, safe_return_to},
+		session::Fresh,
+		sign_in::{Answered, Denied, Refusal, Signed, end_session, gate, internal, signed_in_read},
+	},
 };
 
 #[derive(Deserialize)]
@@ -107,7 +111,7 @@ pub async fn login(State(st): State<WebState>, jar: CookieJar, Query(q): Query<L
 		.provider(q.provider.as_deref().unwrap_or("google"))
 		.ok_or((StatusCode::SERVICE_UNAVAILABLE, "sign-in method not configured"))?;
 	let ch = Challenge::new();
-	let tx_id = st.oauth.put(provider.name(), ch.state.clone(), ch.nonce.clone(), ch.code_verifier.clone(), return_to).await;
+	let tx_id = st.oauth.put(provider.name(), ch.state.clone(), ch.nonce.clone(), ch.code_verifier.clone(), return_to, None).await;
 	let url = provider.authorize_url(&st.redirect_uri(provider.name()), &ch.state, &ch.nonce, &ch.code_challenge);
 	let jar = jar.add(st.cookies.server_cookie(st.cookies.oauth_tx.clone(), tx_id, OAUTH_TX_TTL));
 	Ok((jar, Redirect::to(&url)))
@@ -146,23 +150,36 @@ pub async fn callback(State(st): State<WebState>, Path(name): Path<String>, jar:
 			return fail(st, jar, &return_to, "exchange");
 		}
 	};
+	let provider_kind: Provider = provider.name().parse().expect("every OAuthProvider name is a domain Provider");
+	if let Some(link) = tx.link {
+		return linked(st, jar, provider_kind, link, &identity).await;
+	}
 	let Ok(email) = Email::parse(&identity.email) else {
 		tracing::warn!(provider = provider.name(), "auth callback: provider answered an unusable email");
 		return fail(st, jar, &return_to, "exchange");
 	};
-	let provider_kind: Provider = provider.name().parse().expect("every OAuthProvider name is a domain Provider");
 	let proven = ProvenIdentity {
-		provider: Some((provider_kind, identity.subject)),
+		provider: Some((provider_kind, identity.subject.clone())),
 		email,
 		email_proven: identity.email_verified,
 	};
 	let user = match st.users.resolve(proven, now_secs()).await {
 		Ok(user) => user,
+		// The mailbox opens an account already connected to another identity of this provider.
+		Err(DomainError::Conflict(_)) => return fail(st, jar, &return_to, "provider_taken"),
 		Err(e) => {
 			tracing::error!(error = %e, "auth callback: account resolution failed");
 			return fail(st, jar, &return_to, "session");
 		}
 	};
+	// The identity stays linked when this fails, and the next sign-in records the grant again.
+	if identity.delegation.is_some() {
+		let custody = &st.connections.as_ref().expect("a provider that delegates is configured with custody (main)").custody;
+		if let Err(e) = custody.record_sign_in(provider_kind, user.id(), &identity, now_secs()).await {
+			tracing::error!(error = %e, "auth callback: the provider's grant was not recorded");
+			return fail(st, jar, &return_to, "session");
+		}
+	}
 	match open_session(st, jar, &headers, &ip, user.id()).await {
 		Ok(jar) => {
 			let landing = st.landing(&tx.return_to);
@@ -172,43 +189,6 @@ pub async fn callback(State(st): State<WebState>, Path(name): Path<String>, jar:
 	}
 }
 
-/// Sign the browser in as `user`: close whatever session it held, open a new one, and
-/// set the session, CSRF and zone-shared access cookies. The one place every sign-in
-/// method ends. Errs with the jar untouched and a machine-readable reason.
-pub(super) async fn open_session(st: &super::Inner, jar: CookieJar, headers: &HeaderMap, ip: &ClientIp, user: UserId) -> Result<CookieJar, (CookieJar, &'static str)> {
-	let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-	let tokens = match st.auth.open_session(&user.to_string(), user_agent, ip.0.clone()).await {
-		Ok(tokens) => tokens,
-		Err(e) if e.code() == tonic::Code::PermissionDenied => return Err((jar, "disabled")),
-		Err(e) => {
-			tracing::error!(code = ?e.code(), detail = %e.message(), "sign-in: session issuance failed");
-			return Err((jar, "session"));
-		}
-	};
-	// Signed in again, perhaps as another account: the browser's previous session ends here.
-	if let Some(previous) = jar.get(&st.cookies.session).map(|c| c.value().to_string())
-		&& let Err(e) = close(st, &previous).await
-	{
-		tracing::error!(error = ?e, "sign-in: previous session not closed");
-		return Err((jar, "session"));
-	}
-	let access_token = tokens.access_token.clone();
-	let (id, csrf, max_age) = match st.sessions.put(tokens).await {
-		Ok(Some(opened)) => opened,
-		Ok(None) => return Err((jar, "session")),
-		Err(e) => {
-			tracing::error!(error = ?e, "sign-in: session store put failed");
-			return Err((jar, "session"));
-		}
-	};
-	Ok(jar
-		.add(st.cookies.server_cookie(st.cookies.session.clone(), id, max_age))
-		.add(st.cookies.readable_cookie(st.cookies.csrf.clone(), csrf, max_age))
-		// The zone-shared credential: every same-origin request carries it, and a zone
-		// backend verifies it locally against this plane's JWKS. The JWT inside expires
-		// on its own short TTL; `/auth/session` re-sets it.
-		.add(st.cookies.server_cookie(st.cookies.access.clone(), access_token, max_age)))
-}
 /// `GET /auth/session` — who-am-I for the browser, refreshing the access token (and
 /// its zone-shared cookie) transparently. Never returns a token in the body.
 ///
@@ -286,6 +266,150 @@ pub async fn staff_gate(State(st): State<WebState>, jar: CookieJar, headers: Hea
 		Err(NotStaff::Unknown(refusal)) => refusal.into_response(),
 	}
 }
+/// `POST /auth/logout` — CSRF-checked: drop the session, revoke the refresh family
+/// upstream (best-effort), and clear the cookies. Without a session it only clears the
+/// cookies and answers 200; a session with a bad token is still refused.
+pub async fn logout(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap) -> Result<(CookieJar, Json<Value>), (StatusCode, &'static str)> {
+	let st = &st.inner;
+	match csrf_outcome(st, &jar, &headers).await? {
+		CsrfOutcome::Ok =>
+			if let Some(id) = jar.get(&st.cookies.session).map(|c| c.value().to_string()) {
+				close(st, &id).await.map_err(store_err)?;
+			},
+		// Nothing to end and nothing for a forged request to protect; a retried or
+		// second-tab sign-out must succeed so the client can drop its stale cookies.
+		CsrfOutcome::NoSession => {}
+		CsrfOutcome::Mismatch => return Err((StatusCode::FORBIDDEN, "csrf check failed")),
+	}
+	Ok((clear_session(st, jar), Json(json!({ "ok": true }))))
+}
+
+/// `GET /auth/sessions` — the caller's active sessions (refresh-token families),
+/// proven by the server-side refresh token (never exposed to the browser). Gated as
+/// every signed-in read is (`sign_in::signed_in_read`); refusals are JSON as there.
+pub async fn list_sessions(State(st): State<WebState>, jar: CookieJar) -> Answered {
+	let st = &st.inner;
+	let Signed { caller, .. } = signed_in_read(st, &jar).await?;
+	let jar = caller.refreshed(st, jar);
+	let answer = async {
+		// Read after the gate: reading the session may have rotated the refresh token.
+		let refresh = refresh_of(st, &jar)
+			.await
+			.map_err(|_| internal("session listing: store failed", "unavailable"))?
+			.ok_or_else(|| Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
+		let response = AuthRpc::list_sessions(&st.auth, tonic::Request::new(cc::ListSessionsRequest { refresh_token: refresh }))
+			.await
+			.map_err(|e| internal("session listing failed", e.message().to_owned()))?
+			.into_inner();
+		let sessions: Vec<SessionEntry> = response
+			.sessions
+			.into_iter()
+			.map(|s| SessionEntry {
+				id: s.id,
+				user_agent: s.user_agent,
+				ip: s.ip,
+				created_at: s.created_at.to_string(),
+				last_seen: s.last_seen.to_string(),
+				current: s.current,
+				cli: s.cli,
+			})
+			.collect();
+		Ok(Json(json!({ "sessions": sessions })))
+	}
+	.await;
+	Ok((jar, answer))
+}
+/// `DELETE /auth/sessions` — CSRF-checked: revoke one session by id (must belong to
+/// the caller; revoking the current one acts like a sign-out of this device).
+pub async fn revoke_session(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap, body: Option<Json<Value>>) -> Result<Json<Value>, (StatusCode, &'static str)> {
+	let st = &st.inner;
+	if !verify_csrf(st, &jar, &headers).await? {
+		return Err((StatusCode::FORBIDDEN, "csrf check failed"));
+	}
+	let refresh = refresh_of(st, &jar).await?.ok_or((StatusCode::UNAUTHORIZED, "unauthenticated"))?;
+	let session_id = body.as_ref().and_then(|Json(v)| v.get("session_id")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+	if session_id.is_empty() {
+		return Err((StatusCode::BAD_REQUEST, "session_id required"));
+	}
+	AuthRpc::revoke_session(&st.auth, tonic::Request::new(cc::RevokeSessionRequest { refresh_token: refresh, session_id }))
+		.await
+		.map_err(|_| (StatusCode::BAD_GATEWAY, "session revoke failed"))?;
+	Ok(Json(json!({ "ok": true })))
+}
+/// The address a request came from — one reading for Turnstile's `remoteip`, the device
+/// record on the refresh family and the per-address limits, so the three never disagree
+/// about who asked.
+///
+/// Cloudflare's `Cf-Connecting-IP` when present, else the TCP peer. Never the first hop of
+/// `X-Forwarded-For` nor `X-Real-IP`: the client writes those itself, and a limit keyed on
+/// them is a limit the caller picks a fresh key for on every request. Cloudflare sets
+/// `Cf-Connecting-IP` at its edge, overwriting whatever the client sent. Empty when neither
+/// is known (a test driving the router without a socket).
+pub struct ClientIp(pub String);
+
+/// The end of a connect trip (`web::connections`): the session that began it must still be
+/// this browser's, live and gated, and the identity is recorded on THAT account — never on
+/// whoever the provider's address would resolve to.
+async fn linked(st: &super::Inner, jar: CookieJar, provider: Provider, link: connections::Link, identity: &OAuthIdentity) -> (CookieJar, Redirect) {
+	let landing = connections::LANDING;
+	let Ok(Some(caller)) = session_user(st, &jar).await else {
+		return fail(st, jar, landing, "session");
+	};
+	let session = jar.get(&st.cookies.session).map(|c| c.value().to_owned()).expect("session_user read this session");
+	let same = caller.id == link.user && gate(st, &caller).await.is_ok() && matches!(live_family_of(st, &session).await, Ok(Some(family)) if family == link.family);
+	let jar = caller.refreshed(st, jar);
+	if !same {
+		return fail(st, jar, landing, "session");
+	}
+	let custody = &st.connections.as_ref().expect("a connect trip begins only with custody").custody;
+	match custody.link(provider, link.user, identity, now_secs()).await {
+		Ok(LinkOutcome::Linked) => (clear_tx(st, jar), Redirect::to(&st.landing(landing))),
+		Ok(LinkOutcome::IdentityTaken) => fail(st, jar, landing, "identity_taken"),
+		Ok(LinkOutcome::ProviderTaken) => fail(st, jar, landing, "provider_taken"),
+		Err(e) => {
+			tracing::error!(error = %e, "connect callback: the connection was not recorded");
+			fail(st, jar, landing, "session")
+		}
+	}
+}
+
+/// Sign the browser in as `user`: close whatever session it held, open a new one, and
+/// set the session, CSRF and zone-shared access cookies. The one place every sign-in
+/// method ends. Errs with the jar untouched and a machine-readable reason.
+pub(super) async fn open_session(st: &super::Inner, jar: CookieJar, headers: &HeaderMap, ip: &ClientIp, user: UserId) -> Result<CookieJar, (CookieJar, &'static str)> {
+	let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+	let tokens = match st.auth.open_session(&user.to_string(), user_agent, ip.0.clone()).await {
+		Ok(tokens) => tokens,
+		Err(e) if e.code() == tonic::Code::PermissionDenied => return Err((jar, "disabled")),
+		Err(e) => {
+			tracing::error!(code = ?e.code(), detail = %e.message(), "sign-in: session issuance failed");
+			return Err((jar, "session"));
+		}
+	};
+	// Signed in again, perhaps as another account: the browser's previous session ends here.
+	if let Some(previous) = jar.get(&st.cookies.session).map(|c| c.value().to_string())
+		&& let Err(e) = close(st, &previous).await
+	{
+		tracing::error!(error = ?e, "sign-in: previous session not closed");
+		return Err((jar, "session"));
+	}
+	let access_token = tokens.access_token.clone();
+	let (id, csrf, max_age) = match st.sessions.put(tokens).await {
+		Ok(Some(opened)) => opened,
+		Ok(None) => return Err((jar, "session")),
+		Err(e) => {
+			tracing::error!(error = ?e, "sign-in: session store put failed");
+			return Err((jar, "session"));
+		}
+	};
+	Ok(jar
+		.add(st.cookies.server_cookie(st.cookies.session.clone(), id, max_age))
+		.add(st.cookies.readable_cookie(st.cookies.csrf.clone(), csrf, max_age))
+		// The zone-shared credential: every same-origin request carries it, and a zone
+		// backend verifies it locally against this plane's JWKS. The JWT inside expires
+		// on its own short TTL; `/auth/session` re-sets it.
+		.add(st.cookies.server_cookie(st.cookies.access.clone(), access_token, max_age)))
+}
 
 /// Why a browser is not a staff member's, with the cookies it is left holding.
 pub(super) enum NotStaff {
@@ -349,24 +473,6 @@ fn to_sign_in(st: &super::Inner, headers: &HeaderMap) -> Response {
 	sign_in_at(st, uri).into_response()
 }
 
-/// `POST /auth/logout` — CSRF-checked: drop the session, revoke the refresh family
-/// upstream (best-effort), and clear the cookies. Without a session it only clears the
-/// cookies and answers 200; a session with a bad token is still refused.
-pub async fn logout(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap) -> Result<(CookieJar, Json<Value>), (StatusCode, &'static str)> {
-	let st = &st.inner;
-	match csrf_outcome(st, &jar, &headers).await? {
-		CsrfOutcome::Ok =>
-			if let Some(id) = jar.get(&st.cookies.session).map(|c| c.value().to_string()) {
-				close(st, &id).await.map_err(store_err)?;
-			},
-		// Nothing to end and nothing for a forged request to protect; a retried or
-		// second-tab sign-out must succeed so the client can drop its stale cookies.
-		CsrfOutcome::NoSession => {}
-		CsrfOutcome::Mismatch => return Err((StatusCode::FORBIDDEN, "csrf check failed")),
-	}
-	Ok((clear_session(st, jar), Json(json!({ "ok": true }))))
-}
-
 /// The refresh family behind the session, checked first-hand, or `None` — the locker
 /// entry dropped with it — when the family is dead.
 ///
@@ -408,58 +514,6 @@ pub(super) async fn close(st: &super::Inner, id: &str) -> color_eyre::Result<()>
 	}
 	Ok(())
 }
-/// `GET /auth/sessions` — the caller's active sessions (refresh-token families),
-/// proven by the server-side refresh token (never exposed to the browser). Gated as
-/// every signed-in read is (`sign_in::signed_in_read`); refusals are JSON as there.
-pub async fn list_sessions(State(st): State<WebState>, jar: CookieJar) -> Answered {
-	let st = &st.inner;
-	let Signed { caller, .. } = signed_in_read(st, &jar).await?;
-	let jar = caller.refreshed(st, jar);
-	let answer = async {
-		// Read after the gate: reading the session may have rotated the refresh token.
-		let refresh = refresh_of(st, &jar)
-			.await
-			.map_err(|_| internal("session listing: store failed", "unavailable"))?
-			.ok_or_else(|| Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
-		let response = AuthRpc::list_sessions(&st.auth, tonic::Request::new(cc::ListSessionsRequest { refresh_token: refresh }))
-			.await
-			.map_err(|e| internal("session listing failed", e.message().to_owned()))?
-			.into_inner();
-		let sessions: Vec<SessionEntry> = response
-			.sessions
-			.into_iter()
-			.map(|s| SessionEntry {
-				id: s.id,
-				user_agent: s.user_agent,
-				ip: s.ip,
-				created_at: s.created_at.to_string(),
-				last_seen: s.last_seen.to_string(),
-				current: s.current,
-				cli: s.cli,
-			})
-			.collect();
-		Ok(Json(json!({ "sessions": sessions })))
-	}
-	.await;
-	Ok((jar, answer))
-}
-/// `DELETE /auth/sessions` — CSRF-checked: revoke one session by id (must belong to
-/// the caller; revoking the current one acts like a sign-out of this device).
-pub async fn revoke_session(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap, body: Option<Json<Value>>) -> Result<Json<Value>, (StatusCode, &'static str)> {
-	let st = &st.inner;
-	if !verify_csrf(st, &jar, &headers).await? {
-		return Err((StatusCode::FORBIDDEN, "csrf check failed"));
-	}
-	let refresh = refresh_of(st, &jar).await?.ok_or((StatusCode::UNAUTHORIZED, "unauthenticated"))?;
-	let session_id = body.as_ref().and_then(|Json(v)| v.get("session_id")).and_then(|x| x.as_str()).unwrap_or("").to_string();
-	if session_id.is_empty() {
-		return Err((StatusCode::BAD_REQUEST, "session_id required"));
-	}
-	AuthRpc::revoke_session(&st.auth, tonic::Request::new(cc::RevokeSessionRequest { refresh_token: refresh, session_id }))
-		.await
-		.map_err(|_| (StatusCode::BAD_GATEWAY, "session revoke failed"))?;
-	Ok(Json(json!({ "ok": true })))
-}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionUser {
@@ -489,11 +543,11 @@ struct SessionEntry {
 
 impl super::Inner {
 	/// The one redirect URI registered with a provider: its callback on the user-facing origin.
-	fn redirect_uri(&self, provider: &str) -> String {
+	pub(super) fn redirect_uri(&self, provider: &str) -> String {
 		format!("{}/api/callback/auth/{provider}", self.public_origin)
 	}
 
-	fn provider(&self, name: &str) -> Option<&OAuthProvider> {
+	pub(super) fn provider(&self, name: &str) -> Option<&OAuthProvider> {
 		self.providers.iter().find(|p| p.name() == name)
 	}
 
@@ -735,17 +789,6 @@ fn fail(st: &super::Inner, jar: CookieJar, return_to: &str, reason: &str) -> (Co
 	let sep = if base.contains('?') { '&' } else { '?' };
 	(clear_tx(st, jar), Redirect::to(&format!("{base}{sep}auth_error={reason}")))
 }
-
-/// The address a request came from — one reading for Turnstile's `remoteip`, the device
-/// record on the refresh family and the per-address limits, so the three never disagree
-/// about who asked.
-///
-/// Cloudflare's `Cf-Connecting-IP` when present, else the TCP peer. Never the first hop of
-/// `X-Forwarded-For` nor `X-Real-IP`: the client writes those itself, and a limit keyed on
-/// them is a limit the caller picks a fresh key for on every request. Cloudflare sets
-/// `Cf-Connecting-IP` at its edge, overwriting whatever the client sent. Empty when neither
-/// is known (a test driving the router without a socket).
-pub struct ClientIp(pub String);
 
 impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
 	type Rejection = std::convert::Infallible;

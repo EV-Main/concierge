@@ -40,7 +40,8 @@ use uuid::Uuid;
 use crate::{
 	infrastructure::email::templates::breaks_or_hides,
 	ports::{Attempt, Check, Enrolling, SealedFactor, SecondFactorRepository, Verdict},
-	second_factor::{Binding, Checked, Corrupt, FactorKind, SealKey},
+	seal::SealKey,
+	second_factor::{Binding, Checked, Corrupt, FactorKind},
 	web::{
 		Inner, WebState, now_secs,
 		reauth::{signed, verified_address},
@@ -58,158 +59,13 @@ const RECOVERY_CODES: usize = 10;
 const RECOVERY_CODE_BYTES: usize = 10;
 const MAX_LABEL_CHARS: usize = 64;
 
+/// What a factor holds between its challenge and its answer, by factor.
+pub(super) type Pending = (Uuid, FactorKind, Box<dyn Any + Send>);
+
 /// What the composition root hands the web surface; `None` there means "not mounted".
 pub struct SecondFactorDeps {
 	pub seal: SealKey,
 	pub store: Arc<dyn SecondFactorRepository>,
-}
-
-struct Ceremony {
-	user: UserId,
-	born: Instant,
-	/// Each factor the options offered, with what its kind holds until the answer.
-	pending: Vec<Pending>,
-}
-
-pub(super) struct SecondFactor {
-	seal: Arc<SealKey>,
-	pub(super) store: Arc<dyn SecondFactorRepository>,
-	ceremonies: Mutex<HashMap<String, Ceremony>>,
-}
-
-impl SecondFactor {
-	pub(super) fn new(deps: SecondFactorDeps) -> Self {
-		Self {
-			seal: Arc::new(deps.seal),
-			store: deps.store,
-			ceremonies: Mutex::new(HashMap::new()),
-		}
-	}
-
-	async fn begin(&self, ceremony: Ceremony) -> (String, i64) {
-		let id = super::random_token(24);
-		let mut open = self.ceremonies.lock().await;
-		open.retain(|_, c| c.born.elapsed() <= CEREMONY_TTL);
-		// One open ceremony per account: a newer options call supersedes the older.
-		open.retain(|_, c| c.user != ceremony.user);
-		if open.len() >= MAX_CEREMONIES
-			&& let Some(oldest) = open.iter().min_by_key(|(_, c)| c.born).map(|(k, _)| k.clone())
-		{
-			open.remove(&oldest);
-		}
-		open.insert(id.clone(), ceremony);
-		(id, now_secs() + CEREMONY_TTL.as_secs() as i64)
-	}
-
-	/// The pending half for `factor`, spending the ceremony: one answer per ceremony.
-	async fn take(&self, id: &str, user: UserId, factor: Uuid) -> Option<(FactorKind, Box<dyn Any + Send>)> {
-		let ceremony = self.ceremonies.lock().await.remove(id)?;
-		if ceremony.user != user || ceremony.born.elapsed() > CEREMONY_TTL {
-			return None;
-		}
-		ceremony.pending.into_iter().find(|(id, ..)| *id == factor).map(|(_, kind, pending)| (kind, pending))
-	}
-
-	/// The check a repository runs on the locked row: open it, let its kind judge the
-	/// answer, seal what the kind moved. `judge` is the kind's verification, or the end of
-	/// its enrolment.
-	fn check(&self, user: UserId, judge: impl FnOnce(FactorKind, &[u8]) -> Result<Checked, Corrupt> + Send + 'static) -> Check {
-		let seal = self.seal.clone();
-		Box::new(move |row: &SealedFactor| {
-			let binding = Binding {
-				factor: row.id,
-				user,
-				kind: row.kind,
-			};
-			let opened = seal
-				.open(&binding, &row.material)
-				.ok_or_else(|| DomainError::Repository(format!("second factor {} does not open under its own binding", row.id)))?;
-			Ok(match judge(row.kind, &opened).map_err(|e| DomainError::Repository(format!("second factor {}: {e}", row.id)))? {
-				Checked::Right(material) => Verdict::Right(seal.seal(&binding, &material)),
-				Checked::Wrong => Verdict::Wrong,
-				Checked::Malformed => Verdict::Malformed,
-			})
-		})
-	}
-}
-
-fn mounted(st: &Inner) -> Result<&SecondFactor, Refusal> {
-	st.second_factor.as_ref().ok_or_else(|| Refusal::new(StatusCode::NOT_FOUND, "not_found"))
-}
-
-fn invalid(code: &'static str) -> Refusal {
-	Refusal::new(StatusCode::BAD_REQUEST, code)
-}
-
-fn session_id(st: &Inner, jar: &CookieJar) -> Result<String, Refusal> {
-	jar.get(&st.cookies.session)
-		.map(|c| c.value().to_owned())
-		.ok_or_else(|| Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated"))
-}
-
-/// `403 second_factor_required` unless this session proved a factor within
-/// [`FACTOR_FRESH_SECS`]: the page runs `/auth/second-factor/verify` and retries.
-async fn require_factor_fresh(st: &Inner, jar: &CookieJar) -> Result<(), Refusal> {
-	let session = session_id(st, jar)?;
-	match st.sessions.factor_fresh(&session).await {
-		Ok(true) => Ok(()),
-		Ok(false) => Err(Refusal::new(StatusCode::FORBIDDEN, "second_factor_required")),
-		Err(e) => Err(internal("second factor: freshness not read", format!("{e:?}"))),
-	}
-}
-
-/// A refusal for every answer that was not accepted.
-pub(super) fn refused<T>(attempt: &Attempt<T>) -> Refusal {
-	match attempt {
-		Attempt::Accepted(_) => unreachable!("an accepted answer is not a refusal"),
-		Attempt::Wrong => invalid("invalid_answer"),
-		Attempt::Locked { .. } => Refusal::new(StatusCode::TOO_MANY_REQUESTS, "factor_locked"),
-		Attempt::Unknown => invalid("unknown_factor"),
-		Attempt::Malformed => invalid("invalid_request"),
-	}
-}
-
-/// Fresh recovery codes, as shown once and as kept.
-fn recovery_codes() -> (Vec<String>, Vec<[u8; 32]>) {
-	(0..RECOVERY_CODES)
-		.map(|_| {
-			let mut raw = [0u8; RECOVERY_CODE_BYTES];
-			getrandom::fill(&mut raw).expect("CSPRNG unavailable");
-			let code = BASE32_NOPAD.encode(&raw).to_ascii_lowercase();
-			let digest = recovery_digest(&code);
-			let shown = code.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).expect("base32 is ascii")).collect::<Vec<_>>().join("-");
-			(shown, digest)
-		})
-		.unzip()
-}
-
-/// A code as typed: case, dashes and spaces are not part of it.
-fn recovery_digest(typed: &str) -> [u8; 32] {
-	let normal: String = typed.chars().filter(|c| !matches!(c, '-' | ' ')).map(|c| c.to_ascii_lowercase()).collect();
-	Sha256::digest(normal.as_bytes()).into()
-}
-
-fn label(raw: &str) -> Result<String, Refusal> {
-	let label = raw.trim();
-	if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS || label.chars().any(breaks_or_hides) {
-		return Err(invalid("invalid_label"));
-	}
-	Ok(label.to_owned())
-}
-
-/// The account's factors as its settings show them; `null` where none can be enrolled.
-pub(super) async fn summary(st: &Inner, user: UserId) -> Result<Value, Refusal> {
-	let Some(sf) = st.second_factor.as_ref() else {
-		return Ok(Value::Null);
-	};
-	let held = sf.store.second_factors(user).await.map_err(|e| internal("second factors not read", e))?;
-	Ok(json!({
-		"factors": held.factors.iter().map(|f| {
-			let kind: &'static str = f.kind.into();
-			json!({ "id": f.id, "kind": kind, "label": f.label, "createdAt": f.created_at, "lastUsedAt": f.last_used_at })
-		}).collect::<Vec<_>>(),
-		"recoveryCodesLeft": held.recovery_codes_left,
-	}))
 }
 
 #[derive(Deserialize)]
@@ -238,7 +94,7 @@ pub async fn enrol_start(State(st): State<WebState>, jar: CookieJar, headers: He
 		}
 		let enrolment = kind.begin_enrol(user.email().as_str());
 		let id = Uuid::new_v4();
-		let material = sf.seal.seal(&Binding { factor: id, user: user.id(), kind }, &enrolment.enrolling);
+		let material = sf.seal.seal(&Binding { factor: id, user: user.id(), kind }.aad(), &enrolment.enrolling);
 		match sf
 			.store
 			.begin_enrolment(user.id(), SealedFactor { id, kind, material }, &label, now_secs())
@@ -294,50 +150,6 @@ pub async fn enrol_confirm(State(st): State<WebState>, jar: CookieJar, headers: 
 	}
 	.await;
 	Ok((jar, answer))
-}
-
-/// What a factor holds between its challenge and its answer, by factor.
-pub(super) type Pending = (Uuid, FactorKind, Box<dyn Any + Send>);
-
-pub(super) struct Challenges {
-	/// What the page is shown: each factor's id, kind, label and challenge.
-	pub(super) offered: Vec<Value>,
-	pub(super) pending: Vec<Pending>,
-}
-
-/// Challenge every factor of the account that gives at least `min_aal`.
-/// `409 no_second_factor` when none does.
-pub(super) async fn challenge(st: &Inner, user: UserId, min_aal: Aal) -> Result<Challenges, Refusal> {
-	let sf = mounted(st)?;
-	let held = sf.store.sealed_factors(user).await.map_err(|e| internal("second factors not read", e))?;
-	let labels = sf.store.second_factors(user).await.map_err(|e| internal("second factors not read", e))?;
-	let mut offered = Vec::new();
-	let mut pending = Vec::new();
-	for row in held.into_iter().filter(|row| row.kind.aal() >= min_aal) {
-		let binding = Binding {
-			factor: row.id,
-			user,
-			kind: row.kind,
-		};
-		let material = sf.seal.open(&binding, &row.material).ok_or_else(|| internal("second factor: material does not open", row.id))?;
-		let challenged = row.kind.challenge(&material).map_err(|e| internal("second factor: not challenged", e))?;
-		let kind: &'static str = row.kind.into();
-		let label = labels.factors.iter().find(|f| f.id == row.id).map(|f| f.label.clone());
-		offered.push(json!({ "id": row.id, "kind": kind, "label": label, "challenge": challenged.challenge }));
-		pending.push((row.id, row.kind, challenged.pending));
-	}
-	if offered.is_empty() {
-		return Err(Refusal::new(StatusCode::CONFLICT, "no_second_factor"));
-	}
-	Ok(Challenges { offered, pending })
-}
-
-/// Check `response` against `factor`, counted by the account's guard.
-pub(super) async fn answer(st: &Inner, user: UserId, factor: Uuid, pending: Box<dyn Any + Send>, response: Value) -> Result<Attempt<()>, Refusal> {
-	let sf = mounted(st)?;
-	let now = now_secs();
-	let check = sf.check(user, move |kind, material| kind.verify(material, pending, response, now as u64));
-	sf.store.attempt(user, factor, check, now).await.map_err(|e| internal("second factor: answer not checked", e))
 }
 
 /// `POST /auth/second-factor/verify/options` — the account's factors and what each is
@@ -485,6 +297,199 @@ pub async fn recover(State(st): State<WebState>, jar: CookieJar, headers: Header
 		}
 		Err(refusal) => Ok((refreshed, Err(refusal))),
 	}
+}
+
+struct Ceremony {
+	user: UserId,
+	born: Instant,
+	/// Each factor the options offered, with what its kind holds until the answer.
+	pending: Vec<Pending>,
+}
+
+pub(super) struct SecondFactor {
+	seal: Arc<SealKey>,
+	pub(super) store: Arc<dyn SecondFactorRepository>,
+	ceremonies: Mutex<HashMap<String, Ceremony>>,
+}
+
+impl SecondFactor {
+	pub(super) fn new(deps: SecondFactorDeps) -> Self {
+		Self {
+			seal: Arc::new(deps.seal),
+			store: deps.store,
+			ceremonies: Mutex::new(HashMap::new()),
+		}
+	}
+
+	async fn begin(&self, ceremony: Ceremony) -> (String, i64) {
+		let id = super::random_token(24);
+		let mut open = self.ceremonies.lock().await;
+		open.retain(|_, c| c.born.elapsed() <= CEREMONY_TTL);
+		// One open ceremony per account: a newer options call supersedes the older.
+		open.retain(|_, c| c.user != ceremony.user);
+		if open.len() >= MAX_CEREMONIES
+			&& let Some(oldest) = open.iter().min_by_key(|(_, c)| c.born).map(|(k, _)| k.clone())
+		{
+			open.remove(&oldest);
+		}
+		open.insert(id.clone(), ceremony);
+		(id, now_secs() + CEREMONY_TTL.as_secs() as i64)
+	}
+
+	/// The pending half for `factor`, spending the ceremony: one answer per ceremony.
+	async fn take(&self, id: &str, user: UserId, factor: Uuid) -> Option<(FactorKind, Box<dyn Any + Send>)> {
+		let ceremony = self.ceremonies.lock().await.remove(id)?;
+		if ceremony.user != user || ceremony.born.elapsed() > CEREMONY_TTL {
+			return None;
+		}
+		ceremony.pending.into_iter().find(|(id, ..)| *id == factor).map(|(_, kind, pending)| (kind, pending))
+	}
+
+	/// The check a repository runs on the locked row: open it, let its kind judge the
+	/// answer, seal what the kind moved. `judge` is the kind's verification, or the end of
+	/// its enrolment.
+	fn check(&self, user: UserId, judge: impl FnOnce(FactorKind, &[u8]) -> Result<Checked, Corrupt> + Send + 'static) -> Check {
+		let seal = self.seal.clone();
+		Box::new(move |row: &SealedFactor| {
+			let binding = Binding {
+				factor: row.id,
+				user,
+				kind: row.kind,
+			}
+			.aad();
+			let opened = seal
+				.open(&binding, &row.material)
+				.ok_or_else(|| DomainError::Repository(format!("second factor {} does not open under its own binding", row.id)))?;
+			Ok(match judge(row.kind, &opened).map_err(|e| DomainError::Repository(format!("second factor {}: {e}", row.id)))? {
+				Checked::Right(material) => Verdict::Right(seal.seal(&binding, &material)),
+				Checked::Wrong => Verdict::Wrong,
+				Checked::Malformed => Verdict::Malformed,
+			})
+		})
+	}
+}
+
+fn mounted(st: &Inner) -> Result<&SecondFactor, Refusal> {
+	st.second_factor.as_ref().ok_or_else(|| Refusal::new(StatusCode::NOT_FOUND, "not_found"))
+}
+
+fn invalid(code: &'static str) -> Refusal {
+	Refusal::new(StatusCode::BAD_REQUEST, code)
+}
+
+fn session_id(st: &Inner, jar: &CookieJar) -> Result<String, Refusal> {
+	jar.get(&st.cookies.session)
+		.map(|c| c.value().to_owned())
+		.ok_or_else(|| Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated"))
+}
+
+/// `403 second_factor_required` unless this session proved a factor within
+/// [`FACTOR_FRESH_SECS`]: the page runs `/auth/second-factor/verify` and retries.
+async fn require_factor_fresh(st: &Inner, jar: &CookieJar) -> Result<(), Refusal> {
+	let session = session_id(st, jar)?;
+	match st.sessions.factor_fresh(&session).await {
+		Ok(true) => Ok(()),
+		Ok(false) => Err(Refusal::new(StatusCode::FORBIDDEN, "second_factor_required")),
+		Err(e) => Err(internal("second factor: freshness not read", format!("{e:?}"))),
+	}
+}
+
+/// A refusal for every answer that was not accepted.
+pub(super) fn refused<T>(attempt: &Attempt<T>) -> Refusal {
+	match attempt {
+		Attempt::Accepted(_) => unreachable!("an accepted answer is not a refusal"),
+		Attempt::Wrong => invalid("invalid_answer"),
+		Attempt::Locked { .. } => Refusal::new(StatusCode::TOO_MANY_REQUESTS, "factor_locked"),
+		Attempt::Unknown => invalid("unknown_factor"),
+		Attempt::Malformed => invalid("invalid_request"),
+	}
+}
+
+/// Fresh recovery codes, as shown once and as kept.
+fn recovery_codes() -> (Vec<String>, Vec<[u8; 32]>) {
+	(0..RECOVERY_CODES)
+		.map(|_| {
+			let mut raw = [0u8; RECOVERY_CODE_BYTES];
+			getrandom::fill(&mut raw).expect("CSPRNG unavailable");
+			let code = BASE32_NOPAD.encode(&raw).to_ascii_lowercase();
+			let digest = recovery_digest(&code);
+			let shown = code.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).expect("base32 is ascii")).collect::<Vec<_>>().join("-");
+			(shown, digest)
+		})
+		.unzip()
+}
+
+/// A code as typed: case, dashes and spaces are not part of it.
+fn recovery_digest(typed: &str) -> [u8; 32] {
+	let normal: String = typed.chars().filter(|c| !matches!(c, '-' | ' ')).map(|c| c.to_ascii_lowercase()).collect();
+	Sha256::digest(normal.as_bytes()).into()
+}
+
+fn label(raw: &str) -> Result<String, Refusal> {
+	let label = raw.trim();
+	if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS || label.chars().any(breaks_or_hides) {
+		return Err(invalid("invalid_label"));
+	}
+	Ok(label.to_owned())
+}
+
+/// The account's factors as its settings show them; `null` where none can be enrolled.
+pub(super) async fn summary(st: &Inner, user: UserId) -> Result<Value, Refusal> {
+	let Some(sf) = st.second_factor.as_ref() else {
+		return Ok(Value::Null);
+	};
+	let held = sf.store.second_factors(user).await.map_err(|e| internal("second factors not read", e))?;
+	Ok(json!({
+		"factors": held.factors.iter().map(|f| {
+			let kind: &'static str = f.kind.into();
+			json!({ "id": f.id, "kind": kind, "label": f.label, "createdAt": f.created_at, "lastUsedAt": f.last_used_at })
+		}).collect::<Vec<_>>(),
+		"recoveryCodesLeft": held.recovery_codes_left,
+	}))
+}
+
+pub(super) struct Challenges {
+	/// What the page is shown: each factor's id, kind, label and challenge.
+	pub(super) offered: Vec<Value>,
+	pub(super) pending: Vec<Pending>,
+}
+
+/// Challenge every factor of the account that gives at least `min_aal`.
+/// `409 no_second_factor` when none does.
+pub(super) async fn challenge(st: &Inner, user: UserId, min_aal: Aal) -> Result<Challenges, Refusal> {
+	let sf = mounted(st)?;
+	let held = sf.store.sealed_factors(user).await.map_err(|e| internal("second factors not read", e))?;
+	let labels = sf.store.second_factors(user).await.map_err(|e| internal("second factors not read", e))?;
+	let mut offered = Vec::new();
+	let mut pending = Vec::new();
+	for row in held.into_iter().filter(|row| row.kind.aal() >= min_aal) {
+		let binding = Binding {
+			factor: row.id,
+			user,
+			kind: row.kind,
+		};
+		let material = sf
+			.seal
+			.open(&binding.aad(), &row.material)
+			.ok_or_else(|| internal("second factor: material does not open", row.id))?;
+		let challenged = row.kind.challenge(&material).map_err(|e| internal("second factor: not challenged", e))?;
+		let kind: &'static str = row.kind.into();
+		let label = labels.factors.iter().find(|f| f.id == row.id).map(|f| f.label.clone());
+		offered.push(json!({ "id": row.id, "kind": kind, "label": label, "challenge": challenged.challenge }));
+		pending.push((row.id, row.kind, challenged.pending));
+	}
+	if offered.is_empty() {
+		return Err(Refusal::new(StatusCode::CONFLICT, "no_second_factor"));
+	}
+	Ok(Challenges { offered, pending })
+}
+
+/// Check `response` against `factor`, counted by the account's guard.
+pub(super) async fn answer(st: &Inner, user: UserId, factor: Uuid, pending: Box<dyn Any + Send>, response: Value) -> Result<Attempt<()>, Refusal> {
+	let sf = mounted(st)?;
+	let now = now_secs();
+	let check = sf.check(user, move |kind, material| kind.verify(material, pending, response, now as u64));
+	sf.store.attempt(user, factor, check, now).await.map_err(|e| internal("second factor: answer not checked", e))
 }
 
 #[cfg(test)]
