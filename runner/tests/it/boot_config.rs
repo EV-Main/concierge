@@ -5,9 +5,9 @@
 //! Driven through the real binary against a database of its own that nothing migrated:
 //! whether `_sqlx_migrations` exists afterwards is the whole assertion.
 
-use crate::common;
-
 use std::process::{Command, Stdio};
+
+use crate::common;
 
 /// Cloudflare's always-pass Turnstile secret: the one `web::is_test_secret` refuses in
 /// production, with every other production requirement met.
@@ -37,6 +37,11 @@ async fn a_production_boot_with_a_notice_link_base_outside_the_site_leaves_the_d
 async fn a_boot_with_a_seal_key_that_is_not_32_bytes_leaves_the_database_untouched() {
 	let key = v_fixtures::Fixture::parse("//- /seal.key\nc2l4dGVlbiBieXRlcyBvbmx5").write_to_tempdir();
 	refused_boot(&[("SECOND_FACTOR_SEAL_KEY_FILE", key.path("seal.key").to_str().unwrap())], "SECOND_FACTOR_SEAL_KEY_FILE").await;
+}
+
+#[tokio::test]
+async fn a_boot_with_github_and_no_connection_seal_key_leaves_the_database_untouched() {
+	refused_boot(&[("GITHUB_CLIENT_ID", "boot"), ("GITHUB_CLIENT_SECRET", "boot")], "CONNECTION_SEAL_KEY_FILE").await;
 }
 
 /// Boot the binary as production with `overrides` over an otherwise valid configuration

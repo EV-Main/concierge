@@ -3,55 +3,28 @@
 //! GitHub's word on whether it is verified) and the account resolution behind them are
 //! exercised end to end.
 
-use crate::common;
-
-use std::{
-	collections::HashMap,
-	sync::{Arc, Mutex},
-};
+use std::{collections::HashMap, sync::Arc};
 
 use axum::{
-	Form, Json, Router,
+	Router,
 	body::Body,
-	extract::State,
 	http::{Request, StatusCode, header},
-	routing::{get, post},
 };
 use concierge::{
 	infrastructure::{governance::PgGovernance, kyc::cases::PgKycCases, notifications::PgNotifications, scopes::PgScopes, users::PgUsers},
 	ports::UserDirectoryRepository,
-	web::{self, KycDeps, allowlist::SignInAllowlist},
+	web::{self, ConnectionDeps, KycDeps, allowlist::SignInAllowlist},
 };
-use evconcierge_auth::{OAuthClientConfig, oauth::OAuthProvider};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use crate::{
+	common,
+	common::github::{Github, Person},
+};
+
 const ORIGIN: &str = "https://evinvest.test";
-
-/// Who the stand-in GitHub says is signing in, per authorization code.
-#[derive(Clone, Default)]
-struct Github(Arc<Mutex<HashMap<String, (u64, Value)>>>);
-
-async fn token(State(gh): State<Github>, Form(form): Form<HashMap<String, String>>) -> Json<Value> {
-	let code = form.get("code").cloned().unwrap_or_default();
-	match (gh.0.lock().unwrap().contains_key(&code), form.get("code_verifier").is_some_and(|v| !v.is_empty())) {
-		(true, true) => Json(json!({ "access_token": code, "token_type": "bearer" })),
-		_ => Json(json!({ "error": "bad_verification_code" })),
-	}
-}
-
-fn bearer(headers: &axum::http::HeaderMap) -> String {
-	headers.get(header::AUTHORIZATION).unwrap().to_str().unwrap().trim_start_matches("Bearer ").to_owned()
-}
-
-async fn user(State(gh): State<Github>, headers: axum::http::HeaderMap) -> Json<Value> {
-	Json(json!({ "id": gh.0.lock().unwrap()[&bearer(&headers)].0, "login": "octo" }))
-}
-
-async fn emails(State(gh): State<Github>, headers: axum::http::HeaderMap) -> Json<Value> {
-	Json(gh.0.lock().unwrap()[&bearer(&headers)].1.clone())
-}
 
 struct Fx {
 	router: Router,
@@ -59,78 +32,18 @@ struct Fx {
 	users: Arc<PgUsers>,
 	github: Github,
 }
-
-async fn setup() -> Option<Fx> {
-	let db = common::Db::migrated().await?;
-	let pool = db.pool.clone();
-	let users = Arc::new(PgUsers::new(pool.clone()));
-
-	let github = Github::default();
-	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let stub = format!("http://{}", listener.local_addr().unwrap());
-	let app = Router::new()
-		.route("/login/oauth/access_token", post(token))
-		.route("/user", get(user))
-		.route("/user/emails", get(emails))
-		.with_state(github.clone());
-	tokio::spawn(async move { axum::serve(listener, app).await });
-
-	let mut sign_in = common::inert_sign_in(&pool);
-	let client = OAuthClientConfig {
-		client_id: "gh-client".into(),
-		client_secret: "gh-secret".into(),
-	};
-	sign_in.providers.push(OAuthProvider::github_at(&client, &format!("{stub}/login/oauth/access_token"), &stub));
-	// The seeded registry: `invest` lands on `/cabinet`, `sa` on `/` and `/auth/login`.
-	sign_in.allowlist = Arc::new(SignInAllowlist::live(Arc::new(PgScopes::new(pool.clone())), ORIGIN).await.expect("read the scope registry"));
-	let state = web::WebState::try_new(
-		common::signing_auth(users.clone()).await,
-		ORIGIN.to_string(),
-		false,
-		sign_in,
-		KycDeps {
-			users: users.clone(),
-			cases: Arc::new(PgKycCases::new(pool.clone())),
-			notifications: Arc::new(PgNotifications::new(pool.clone())),
-			governance: Arc::new(PgGovernance::new(pool.clone())),
-			provider: None,
-			support_email: "support@evinvest.test".into(),
-			case_ttl_secs: 86_400,
-		},
-		None,
-	)
-	.await
-	.expect("build the web state");
-	Some(Fx {
-		router: web::router(state),
-		db,
-		users,
-		github,
-	})
-}
-
-macro_rules! fixture {
-	() => {
-		match setup().await {
-			Some(fx) => fx,
-			None => return,
-		}
-	};
-}
-
-fn cookies(headers: &axum::http::HeaderMap) -> HashMap<String, String> {
-	headers
-		.get_all(header::SET_COOKIE)
-		.iter()
-		.filter_map(|raw| raw.to_str().unwrap().split(';').next().unwrap().split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
-		.filter(|(_, v)| !v.is_empty())
-		.collect()
-}
-
 impl Fx {
 	/// GitHub will answer `code` with this numeric id and these `/user/emails`.
 	fn will_answer(&self, code: &str, id: u64, emails: Value) {
-		self.github.0.lock().unwrap().insert(code.to_owned(), (id, emails));
+		self.github.will_answer(
+			code,
+			Person {
+				id,
+				login: "octo".into(),
+				name: None,
+				emails,
+			},
+		);
 	}
 
 	/// Run the redirect out and the callback in. Returns where the browser lands and the
@@ -183,6 +96,64 @@ impl Fx {
 	}
 }
 
+async fn setup() -> Option<Fx> {
+	let db = common::Db::migrated().await?;
+	let pool = db.pool.clone();
+	let users = Arc::new(PgUsers::new(pool.clone()));
+
+	let github = Github::start().await;
+	let mut sign_in = common::inert_sign_in(&pool);
+	sign_in.providers.push(github.provider());
+	sign_in.connections = Some(ConnectionDeps {
+		custody: github.custody(&pool).await,
+		github_app_slug: None,
+	});
+	// The seeded registry: `invest` lands on `/cabinet`, `sa` on `/` and `/auth/login`.
+	sign_in.allowlist = Arc::new(SignInAllowlist::live(Arc::new(PgScopes::new(pool.clone())), ORIGIN).await.expect("read the scope registry"));
+	let state = web::WebState::try_new(
+		common::signing_auth(users.clone()).await,
+		ORIGIN.to_string(),
+		false,
+		sign_in,
+		KycDeps {
+			users: users.clone(),
+			cases: Arc::new(PgKycCases::new(pool.clone())),
+			notifications: Arc::new(PgNotifications::new(pool.clone())),
+			governance: Arc::new(PgGovernance::new(pool.clone())),
+			provider: None,
+			support_email: "support@evinvest.test".into(),
+			case_ttl_secs: 86_400,
+		},
+		None,
+	)
+	.await
+	.expect("build the web state");
+	Some(Fx {
+		router: web::router(state),
+		db,
+		users,
+		github,
+	})
+}
+
+macro_rules! fixture {
+	() => {
+		match setup().await {
+			Some(fx) => fx,
+			None => return,
+		}
+	};
+}
+
+fn cookies(headers: &axum::http::HeaderMap) -> HashMap<String, String> {
+	headers
+		.get_all(header::SET_COOKIE)
+		.iter()
+		.filter_map(|raw| raw.to_str().unwrap().split(';').next().unwrap().split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
+		.filter(|(_, v)| !v.is_empty())
+		.collect()
+}
+
 fn url_param(url: &str, name: &str) -> String {
 	let query = url.split_once('?').unwrap().1;
 	form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == name).unwrap().1.into_owned()
@@ -211,7 +182,8 @@ async fn github_signs_in_by_its_numeric_id_and_primary_address() {
 	);
 	let (landed, jar) = fx.sign_in(&code).await;
 	assert_eq!(landed, "/cabinet");
-	assert!(jar.contains_key("ev_session") && jar.contains_key("ev_access"));
+	assert!(jar.contains_key("ev_session"));
+	assert!(jar.contains_key("ev_access"));
 
 	let account = fx.github_account(id).await.expect("the id is linked");
 	let user = fx.users.find_by_id(domain::users::UserId::from_raw(account)).await.unwrap().unwrap();
