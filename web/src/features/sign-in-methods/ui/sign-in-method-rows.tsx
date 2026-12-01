@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { useElement } from "../../../shared/element/element-context";
 import { confirmVerification, readMethods, setPassword, type SignInMethods } from "../api/methods-api";
 import { CodeForm } from "./code-form";
+import { GithubConnection } from "./github-connection";
 import { Passkeys } from "./passkeys";
 import { UsernameForm } from "./username-form";
 
@@ -71,6 +72,7 @@ export function SignInMethodRows({ onChanged }: { onChanged: () => void }) {
         </Button>
       </ListRow>
       {editing === "password" && <CodeForm withPassword action={t("auth.password.save", "Save password")} submit={(code, password) => setPassword(api, password, code)} onDone={done} />}
+      <GithubConnection methods={methods} onChanged={done} />
       <Passkeys methods={methods} onChanged={done} />
     </>
   );

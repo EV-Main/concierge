@@ -163,6 +163,14 @@
     "en": "3–32 characters: letters, digits, '_', '.' or '-'.",
     "t": "3 à 32 caractères : lettres, chiffres, '_', '.' ou '-'."
   },
+  "auth.err.lastMethod": {
+    "en": "GitHub is your only way to sign in. Add a password, a passkey or verify your email first.",
+    "t": "GitHub est votre seul moyen de connexion. Ajoutez d'abord un mot de passe ou une clé d'accès, ou vérifiez votre e-mail."
+  },
+  "auth.err.notConnected": {
+    "en": "GitHub is not connected to this account.",
+    "t": "GitHub n'est pas connecté à ce compte."
+  },
   "auth.err.passkeyCancelled": {
     "en": "Passkey sign in was cancelled.",
     "t": "La connexion par clé d’accès a été annulée."
@@ -182,6 +190,10 @@
   "auth.err.passwordLocked": {
     "en": "Too many wrong passwords. Sign in with a code instead.",
     "t": "Trop de mots de passe erronés. Connectez-vous plutôt avec un code."
+  },
+  "auth.err.providerUnavailable": {
+    "en": "GitHub is not available right now. Try again later.",
+    "t": "GitHub n'est pas disponible pour le moment. Réessayez plus tard."
   },
   "auth.err.reauthStill": {
     "en": "We could not confirm it is you. Try again.",
@@ -222,6 +234,74 @@
   "auth.field.password": {
     "en": "Password",
     "t": "Mot de passe"
+  },
+  "auth.github.active": {
+    "en": "Connected",
+    "t": "Connecté"
+  },
+  "auth.github.broken": {
+    "en": "Broken: reconnect",
+    "t": "Défaillant : reconnecter"
+  },
+  "auth.github.connect": {
+    "en": "Connect",
+    "t": "Connecter"
+  },
+  "auth.github.err.failed": {
+    "en": "Connecting GitHub failed. Try again.",
+    "t": "La connexion à GitHub a échoué. Réessayez."
+  },
+  "auth.github.err.identityTaken": {
+    "en": "That GitHub account belongs to another account here.",
+    "t": "Ce compte GitHub appartient à un autre compte ici."
+  },
+  "auth.github.err.providerTaken": {
+    "en": "This account already has a different GitHub account connected. Remove it first.",
+    "t": "Un autre compte GitHub est déjà connecté à ce compte. Supprimez-le d'abord."
+  },
+  "auth.github.expired": {
+    "en": "access expired",
+    "t": "accès expiré"
+  },
+  "auth.github.linked": {
+    "en": "Sign-in only",
+    "t": "Connexion uniquement"
+  },
+  "auth.github.none": {
+    "en": "Let platform apps use your GitHub account",
+    "t": "Autoriser les applications de la plateforme à utiliser votre compte GitHub"
+  },
+  "auth.github.reconnect": {
+    "en": "Reconnect",
+    "t": "Reconnecter"
+  },
+  "auth.github.remove": {
+    "en": "Remove",
+    "t": "Supprimer"
+  },
+  "auth.github.removeConfirm": {
+    "en": "Remove GitHub",
+    "t": "Supprimer GitHub"
+  },
+  "auth.github.removeSub": {
+    "en": "Remove GitHub from this account? Apps using it lose access.",
+    "t": "Supprimer GitHub de ce compte ? Les applications qui l'utilisent perdent l'accès."
+  },
+  "auth.github.repos": {
+    "en": "Choose repositories on GitHub",
+    "t": "Choisir les dépôts sur GitHub"
+  },
+  "auth.github.revoked": {
+    "en": "access revoked",
+    "t": "accès révoqué"
+  },
+  "auth.github.settings": {
+    "en": "GitHub settings",
+    "t": "Paramètres GitHub"
+  },
+  "auth.github.usedBy": {
+    "en": "Used by: {apps}",
+    "t": "Utilisé par : {apps}"
   },
   "auth.method.code": {
     "en": "Email code",
@@ -346,6 +426,10 @@
   "auth.reauth.sub": {
     "en": "You signed in a while ago. Confirm again to change your passkeys.",
     "t": "Vous vous êtes connecté il y a un moment. Confirmez à nouveau pour modifier vos clés d’accès."
+  },
+  "auth.reauth.subConnection": {
+    "en": "You signed in a while ago. Confirm again to change your connections.",
+    "t": "Vous vous êtes connecté il y a un moment. Confirmez à nouveau pour modifier vos connexions."
   },
   "auth.reauth.title": {
     "en": "Confirm it is you",

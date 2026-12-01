@@ -12,6 +12,14 @@ export interface PasskeySummary {
   name: string;
 }
 
+export interface Connection {
+  login: string | null;
+  displayName: string | null;
+  state: "linked" | "active" | "broken";
+  brokenReason: "revoked" | "expired" | null;
+  usedBy: string[];
+}
+
 export interface SignInMethods {
   email: string;
   emailVerified: boolean;
@@ -19,6 +27,22 @@ export interface SignInMethods {
   password: boolean;
   providers: string[];
   passkeys: PasskeySummary[];
+  github: Connection | null;
+  githubInstallUrl: string | null;
+}
+
+function parseConnection(raw: unknown): (Connection & { provider: string }) | null {
+  if (!isRecord(raw)) return null;
+  const provider = str(raw, "provider");
+  const state = str(raw, "state");
+  const login = optionalStr(raw, "login");
+  const displayName = optionalStr(raw, "displayName");
+  const reason = optionalStr(raw, "brokenReason");
+  const usedBy = listOf(raw["usedBy"], (n) => (typeof n === "string" ? n : null));
+  if (provider === null || login === undefined || displayName === undefined || reason === undefined || !usedBy) return null;
+  if (state !== "linked" && state !== "active" && state !== "broken") return null;
+  if (reason !== null && reason !== "revoked" && reason !== "expired") return null;
+  return { provider, login, displayName, state, brokenReason: reason, usedBy };
 }
 
 function parsePasskey(raw: unknown): PasskeySummary | null {
@@ -36,8 +60,11 @@ function parseMethods(raw: unknown): SignInMethods | null {
   const password = bool(raw, "password");
   const providers = listOf(raw["providers"], (p) => (typeof p === "string" ? p : null));
   const passkeys = listOf(raw["passkeys"], parsePasskey);
-  if (email === null || emailVerified === null || username === undefined || password === null || !providers || !passkeys) return null;
-  return { email, emailVerified, username, password, providers, passkeys };
+  const connections = listOf(raw["connections"], parseConnection);
+  const githubInstallUrl = optionalStr(raw, "githubInstallUrl");
+  if (email === null || emailVerified === null || username === undefined || password === null || !providers || !passkeys || !connections || githubInstallUrl === undefined) return null;
+  const github = connections.find((c) => c.provider === "github") ?? null;
+  return { email, emailVerified, username, password, providers, passkeys, github, githubInstallUrl };
 }
 
 export const readMethods = (api: AuthApi) => api.get("/methods", parseMethods);
@@ -55,6 +82,12 @@ export const confirmVerification = (api: AuthApi, code: string) => api.send("POS
 export const setPassword = (api: AuthApi, password: string, code: string) => api.send("POST", "/password/set", { password, code }, anyBody, true);
 
 export const setUsername = (api: AuthApi, username: string) => api.send("POST", "/username", { username }, anyBody, true);
+
+/** The GitHub page the browser is sent to; it returns to `/account?section=security`. */
+export const connectGithub = (api: AuthApi) =>
+  api.send("POST", "/connections/connect", { provider: "github" }, (raw) => (isRecord(raw) ? str(raw, "url") : null), true);
+
+export const removeGithub = (api: AuthApi) => api.send("POST", "/connections/remove", { provider: "github" }, anyBody, true);
 
 export const removePasskey = (api: AuthApi, credentialId: string) => api.send("POST", "/passkey/remove", { credentialId }, anyBody, true);
 

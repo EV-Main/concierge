@@ -26,6 +26,12 @@ export function refusal(t: Translate, error: AuthError): string {
       return t("auth.err.passkeyRegistered", "This passkey is registered already.");
     case "reauth_required":
       return t("auth.err.reauthStill", "We could not confirm it is you. Try again.");
+    case "provider_unavailable":
+      return t("auth.err.providerUnavailable", "GitHub is not available right now. Try again later.");
+    case "last_method":
+      return t("auth.err.lastMethod", "GitHub is your only way to sign in. Add a password, a passkey or verify your email first.");
+    case "not_connected":
+      return t("auth.err.notConnected", "GitHub is not connected to this account.");
     case "unauthenticated":
       return t("auth.err.sessionEnded", "Your session has ended. Sign in again.");
     default:
