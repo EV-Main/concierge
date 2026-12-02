@@ -14,7 +14,7 @@ import type { DisclosurePhase } from "./use-disclosure";
 // 44 px rows are the touch-target floor; `flex` rather than `block` so the row can hold it,
 // and `box-border` because a host without preflight would add the padding on top of it.
 const ENTRY = cn(
-  "box-border flex min-h-11 w-full items-center gap-2 rounded-md! border-0! px-2! py-1.5! text-left text-sm! text-ink! no-underline!",
+  "box-border flex min-h-11 items-center gap-2 rounded-md! border-0! px-2! py-1.5! text-left text-sm! text-ink! no-underline!",
   CHIP_PRESS,
   CHIP_FOCUS,
 );
@@ -42,11 +42,10 @@ export type MenuPanelProps = {
   onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => void;
   /** Any entry activated: the panel closes behind the navigation or the action. */
   onPick: () => void;
-  onSwitchAccount?: () => void;
   onSignOut: () => void;
 };
 
-export function MenuPanel({ id, panelRef, phase, identity, profileHref, switchAccount, groups, onKeyDown, onPick, onSwitchAccount, onSignOut }: MenuPanelProps) {
+export function MenuPanel({ id, panelRef, phase, identity, profileHref, switchAccount, groups, onKeyDown, onPick, onSignOut }: MenuPanelProps) {
   const t = useT();
   const { api, host } = useElement();
   const shown = phase === "open";
@@ -65,16 +64,24 @@ export function MenuPanel({ id, panelRef, phase, identity, profileHref, switchAc
       // while closed. A host's own `.flex` no longer reaches the panel: ours are scoped.
       className={cn(PANEL, phase === "closed" ? "hidden" : "flex")}
     >
-      <a href={profileHref ?? platformAccountUrl(api.origin)} onClick={onPick} className={ENTRY}>
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate font-semibold">{identity.label}</span>
-          {identity.email && <span className="truncate text-ink-soft">{identity.email}</span>}
-        </span>
-        <span className="flex shrink-0 items-center gap-0.5 text-xs text-ink-soft">
-          {t("ui.profile", "Profile")}
-          <ChevronRight className="size-4" aria-hidden />
-        </span>
-      </a>
+      {/* Google's account card: the identity opens its settings, the chevron beside it the account chooser. */}
+      <div className="flex items-stretch gap-1">
+        <a href={profileHref ?? platformAccountUrl(api.origin)} onClick={onPick} className={cn(ENTRY, "min-w-0 flex-1 flex-col items-start! justify-center gap-0")}>
+          <span className="w-full truncate font-semibold">{identity.label}</span>
+          {identity.email && <span className="w-full truncate text-ink-soft">{identity.email}</span>}
+        </a>
+        {switchAccount && (
+          <a
+            href={switchAccount}
+            onClick={onPick}
+            aria-label={t("auth.switchAccount", "Switch account")}
+            title={t("auth.switchAccount", "Switch account")}
+            className={cn(ENTRY, "w-11 shrink-0 justify-center px-0! text-ink-soft!")}
+          >
+            <ChevronRight className="size-4" aria-hidden />
+          </a>
+        )}
+      </div>
       {groups.map((group, i) => {
         const labelId = `${id}-group-${i}`;
         return (
@@ -104,18 +111,6 @@ export function MenuPanel({ id, panelRef, phase, identity, profileHref, switchAc
         );
       })}
       <hr role="separator" className={RULE} />
-      {switchAccount && (
-        <a
-          href={switchAccount}
-          onClick={() => {
-            onSwitchAccount?.();
-            onPick();
-          }}
-          className={ENTRY}
-        >
-          {t("auth.switchAccount", "Switch account")}
-        </a>
-      )}
       <button
         type="button"
         onClick={() => {
