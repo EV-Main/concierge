@@ -74,7 +74,7 @@ provider_unavailable`.
   transaction. On the callback the browser's session must still be that account's, live
   and gated (else `auth_error=session`); a GitHub identity of another account is
   `identity_taken` (identities never move), another GitHub identity on this account is
-  `provider_taken`. It lands on `/account?section=security`. The account's address is
+  `provider_taken`. It lands on `/account?section=connections`. The account's address is
   never touched on this path.
 - **Remove** is refused `409 last_method` when nothing else signs the account in (no
   verified address, no password, no passkey, no other identity), and `404 not_connected`

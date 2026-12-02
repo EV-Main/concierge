@@ -875,6 +875,10 @@
     "en": "What you follow",
     "t": "Wem Sie folgen"
   },
+  "settings.connectionsSub": {
+    "en": "Accounts elsewhere that platform apps act through on your behalf",
+    "t": "Konten bei anderen Diensten, über die Plattform-Apps in deinem Namen handeln"
+  },
   "settings.device.browser": {
     "en": "Browser",
     "t": "Browser"
@@ -954,6 +958,10 @@
   "ui.close": {
     "en": "Close",
     "t": "Schließen"
+  },
+  "ui.connections": {
+    "en": "Connections",
+    "t": "Verbindungen"
   },
   "ui.email": {
     "en": "Email",

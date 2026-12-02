@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// Where a connect trip lands, failed or not.
-pub(super) const LANDING: &str = "/account?section=security";
+pub(super) const LANDING: &str = "/account?section=connections";
 
 /// What `connections` the web surface is given: absent ⇒ GitHub is not configured.
 pub struct ConnectionDeps {

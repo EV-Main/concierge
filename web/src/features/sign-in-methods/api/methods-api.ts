@@ -83,7 +83,7 @@ export const setPassword = (api: AuthApi, password: string, code: string) => api
 
 export const setUsername = (api: AuthApi, username: string) => api.send("POST", "/username", { username }, anyBody, true);
 
-/** The GitHub page the browser is sent to; it returns to `/account?section=security`. */
+/** The GitHub page the browser is sent to; it returns to `/account?section=connections`. */
 export const connectGithub = (api: AuthApi) =>
   api.send("POST", "/connections/connect", { provider: "github" }, (raw) => (isRecord(raw) ? str(raw, "url") : null), true);
 

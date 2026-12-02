@@ -57,8 +57,10 @@ export function GithubConnection({ methods, onChanged }: { methods: SignInMethod
 
   return (
     <>
-      <ListRow label="GitHub" description={description}>
+      <ListRow label="GitHub" description={description} className="border-b-0!">
         {connection && <Badge variant="outline">{states[connection.state]}</Badge>}
+      </ListRow>
+      <li className="flex list-none flex-wrap gap-2 pb-3">
         <Button variant="outline" size="sm" disabled={locked} onClick={connect}>
           {connection ? t("auth.github.reconnect", "Reconnect") : t("auth.github.connect", "Connect")}
         </Button>
@@ -79,7 +81,7 @@ export function GithubConnection({ methods, onChanged }: { methods: SignInMethod
             {t("auth.github.remove", "Remove")}
           </Button>
         )}
-      </ListRow>
+      </li>
       {removing && (
         <li className="flex list-none flex-col gap-3 pb-3">
           <p className="m-0 text-xs text-ink-soft">{t("auth.github.removeSub", "Remove GitHub from this account? Apps using it lose access.")}</p>

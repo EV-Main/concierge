@@ -10,16 +10,17 @@ import { useElement } from "../../../shared/element/element-context";
 import { offerLinkToHost } from "../../../shared/element/offer-link";
 import { useSession } from "../../../shared/model/use-session";
 import { ManageOnPlatform } from "../../../shared/ui/manage-on-platform";
+import { ConnectionsTab } from "./connections-tab";
 import { SecurityTab } from "./security-tab";
 
-const SECTIONS: readonly AccountSection[] = ["profile", "security", "notifications"];
+const SECTIONS: readonly AccountSection[] = ["profile", "security", "connections", "notifications"];
 
 export function sectionOf(raw: string | null): AccountSection {
   return SECTIONS.find((s) => s === raw) ?? "profile";
 }
 
 /**
- * The account page a host mounts on its own `/account`: profile, security, notifications.
+ * The account page a host mounts on its own `/account`: profile, security, connections, notifications.
  * It never redirects: signed out, it says so and leaves sign-in to the host.
  */
 export function AccountView({ section, onSection }: { section: AccountSection; onSection: (next: AccountSection) => void }) {
@@ -39,7 +40,7 @@ export function AccountView({ section, onSection }: { section: AccountSection; o
     return <p className="m-0 text-sm text-ink-soft">{text}</p>;
   }
 
-  const labels: Record<AccountSection, string> = { profile: t("ui.profile", "Profile"), security: t("ui.security", "Security"), notifications: t("ui.notifications", "Notifications") };
+  const labels: Record<AccountSection, string> = { profile: t("ui.profile", "Profile"), security: t("ui.security", "Security"), connections: t("ui.connections", "Connections"), notifications: t("ui.notifications", "Notifications") };
   return (
     <div className="flex w-full min-w-0 flex-col gap-4" onClick={(e) => offerLinkToHost(e, host)}>
       <Tabs value={section} onValueChange={(v) => onSection(sectionOf(v))}>
@@ -55,6 +56,9 @@ export function AccountView({ section, onSection }: { section: AccountSection; o
         </TabsContent>
         <TabsContent value="security">
           <SecurityTab onChanged={() => void refresh()} />
+        </TabsContent>
+        <TabsContent value="connections">
+          <ConnectionsTab title={labels.connections} />
         </TabsContent>
         <TabsContent value="notifications">{platform ? <NotificationSettingsCard /> : <ManageOnPlatform section="notifications" title={labels.notifications} />}</TabsContent>
       </Tabs>

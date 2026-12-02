@@ -35,7 +35,7 @@ export function isPlatformPage(origin: string): boolean {
   return typeof location !== "undefined" && location.origin === origin;
 }
 
-export type AccountSection = "profile" | "security" | "notifications";
+export type AccountSection = "profile" | "security" | "connections" | "notifications";
 
 /** The platform's own account page, where a scope host sends every account action. */
 export function platformAccountUrl(origin: string, section?: AccountSection): string {

@@ -411,7 +411,7 @@ async fn the_account_page_connects_github_to_the_signed_in_account() {
 	assert_eq!(asked.status, StatusCode::OK, "{}", asked.body);
 	let url = asked.body["url"].as_str().unwrap().to_owned();
 	assert!(url.starts_with("https://github.com/login/oauth/authorize?"), "{url}");
-	assert_eq!(fx.come_back(&url, &mine, &mut browser).await, "/account?section=security");
+	assert_eq!(fx.come_back(&url, &mine, &mut browser).await, "/account?section=connections");
 	assert_eq!(fx.account_of(&mine).await, Some(account), "on the signed-in account, whatever GitHub's address");
 	let email_now: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
 		.bind(account.raw())
@@ -430,19 +430,19 @@ async fn the_account_page_connects_github_to_the_signed_in_account() {
 
 	let another = person("another", true);
 	let url = fx.connect(&mut browser).await.body["url"].as_str().unwrap().to_owned();
-	assert_eq!(fx.come_back(&url, &another, &mut browser).await, "/account?section=security&auth_error=provider_taken");
+	assert_eq!(fx.come_back(&url, &another, &mut browser).await, "/account?section=connections&auth_error=provider_taken");
 	assert_eq!(fx.account_of(&another).await, None);
 
 	let mut stranger = Browser::default();
 	fx.surface.sign_in_with_code(&address("stranger"), &mut stranger).await;
 	let url = fx.connect(&mut stranger).await.body["url"].as_str().unwrap().to_owned();
-	assert_eq!(fx.come_back(&url, &mine, &mut stranger).await, "/account?section=security&auth_error=identity_taken");
+	assert_eq!(fx.come_back(&url, &mine, &mut stranger).await, "/account?section=connections&auth_error=identity_taken");
 	assert_eq!(fx.account_of(&mine).await, Some(account), "an identity never moves between accounts");
 
 	let switched = person("switched", true);
 	let url = fx.connect(&mut stranger).await.body["url"].as_str().unwrap().to_owned();
 	fx.surface.sign_in_with_code(&address("someone-else"), &mut stranger).await;
-	assert_eq!(fx.come_back(&url, &switched, &mut stranger).await, "/account?section=security&auth_error=session");
+	assert_eq!(fx.come_back(&url, &switched, &mut stranger).await, "/account?section=connections&auth_error=session");
 	assert_eq!(fx.account_of(&switched).await, None, "the browser is someone else's now");
 
 	let same_mailbox = Person {

@@ -53,7 +53,7 @@ Passkey add/remove on a session older than five minutes is answered `403 reauth_
 retries the act once; a second `reauth_required` is shown as an error, not asked again.
 The GitHub connection row (`ui/github-connection.tsx`, `/auth/connections/*`, concierge
 `docs/CONNECTIONS.md`) goes through the same step for Connect, Reconnect and Remove;
-Connect navigates to GitHub and comes back to `/account?section=security`, with
+It sits on its own Connections tab. Connect navigates to GitHub and comes back to `/account?section=connections`, with
 `auth_error` on failure, which the row shows.
 
 The second-factor card (`features/second-factor`, `/auth/second-factor/*`) does the same
