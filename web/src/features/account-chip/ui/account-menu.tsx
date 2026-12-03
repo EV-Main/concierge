@@ -31,7 +31,7 @@ const ENTRIES = "a[href], button:not(:disabled)";
 
 /**
  * Avatar + name + chevron, and the panel it discloses: identity (the way to the account
- * page) with the account chooser beside it, the service groups, Sign out. Presentational — it fetches nothing and knows
+ * page) with the accounts it unfolds in place, the service groups, Sign out. Presentational — it fetches nothing and knows
  * no session; both wrappers (`AccountChip`, `HostAccountChip`) feed it.
  *
  * The skeleton is this same component with no identity, so its box is the final chip's box

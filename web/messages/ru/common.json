@@ -35,6 +35,14 @@
     "en": "This could not be loaded. Try again in a moment.",
     "t": "Не удалось загрузить. Попробуйте чуть позже."
   },
+  "auth.accounts": {
+    "en": "Accounts",
+    "t": "Аккаунты"
+  },
+  "auth.addAccount": {
+    "en": "Add an existing account",
+    "t": "Добавить существующий аккаунт"
+  },
   "auth.code.back": {
     "en": "Use a different email",
     "t": "Другой адрес"
@@ -70,6 +78,10 @@
   "auth.createAccount": {
     "en": "Create an account",
     "t": "Создать аккаунт"
+  },
+  "auth.currentAccount": {
+    "en": "Signed in",
+    "t": "Вход выполнен"
   },
   "auth.dialog.heading": {
     "en": "Sign in or create an account",
@@ -702,6 +714,10 @@
   "auth.signOut": {
     "en": "Sign out",
     "t": "Выйти"
+  },
+  "auth.signOutOf": {
+    "en": "Log out {who}",
+    "t": "Выйти из {who}"
   },
   "auth.signup.create": {
     "en": "Create account",

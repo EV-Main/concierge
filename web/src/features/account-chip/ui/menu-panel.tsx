@@ -1,8 +1,8 @@
 import { useT } from "@evinvest/i18n/react";
 import type { MenuGroup } from "@evinvest/mfe";
 import { cn } from "@evinvest/uikit";
-import { ChevronRight } from "lucide-react";
-import { Fragment, type KeyboardEvent, type Ref } from "react";
+import { Check, ChevronDown } from "lucide-react";
+import { Fragment, useId, useState, type KeyboardEvent, type Ref } from "react";
 
 import { platformAccountUrl } from "../../../shared/config/origin";
 import { offerLinkToHost } from "../../../shared/element/offer-link";
@@ -48,6 +48,9 @@ export type MenuPanelProps = {
 export function MenuPanel({ id, panelRef, phase, identity, profileHref, switchAccount, groups, onKeyDown, onPick, onSignOut }: MenuPanelProps) {
   const t = useT();
   const { api, host } = useElement();
+  const accountsId = useId();
+  const [accounts, setAccounts] = useState(false);
+  if (phase === "closed" && accounts) setAccounts(false); // each opening starts on the card
   const shown = phase === "open";
   return (
     <div
@@ -64,24 +67,59 @@ export function MenuPanel({ id, panelRef, phase, identity, profileHref, switchAc
       // while closed. A host's own `.flex` no longer reaches the panel: ours are scoped.
       className={cn(PANEL, phase === "closed" ? "hidden" : "flex")}
     >
-      {/* Google's account card: the identity opens its settings, the chevron beside it the account chooser. */}
+      {/* The identity opens its settings; the chevron beside it unfolds the accounts in place, as X's switcher. */}
       <div className="flex items-stretch gap-1">
         <a href={profileHref ?? platformAccountUrl(api.origin)} onClick={onPick} className={cn(ENTRY, "min-w-0 flex-1 flex-col items-start! justify-center gap-0")}>
           <span className="w-full truncate font-semibold">{identity.label}</span>
           {identity.email && <span className="w-full truncate text-ink-soft">{identity.email}</span>}
         </a>
         {switchAccount && (
-          <a
-            href={switchAccount}
-            onClick={onPick}
+          <button
+            type="button"
+            onClick={() => setAccounts(!accounts)}
+            aria-expanded={accounts}
+            aria-controls={accountsId}
             aria-label={t("auth.switchAccount", "Switch account")}
             title={t("auth.switchAccount", "Switch account")}
-            className={cn(ENTRY, "w-11 shrink-0 justify-center px-0! text-ink-soft!")}
+            className={cn(ENTRY, "group w-11 shrink-0 justify-center px-0! text-ink-soft!")}
           >
-            <ChevronRight className="size-4" aria-hidden />
-          </a>
+            <ChevronDown
+              className="size-4 group-aria-expanded:rotate-180 motion-safe:transition-transform motion-safe:duration-(--ev-dur-fast) motion-safe:ease-(--ev-ease-out)"
+              aria-hidden
+            />
+          </button>
         )}
       </div>
+      {switchAccount && accounts && (
+        <div id={accountsId} role="group" aria-label={t("auth.accounts", "Accounts")} className="flex flex-col">
+          <hr role="separator" className={RULE} />
+          <div aria-current="true" className="box-border flex min-h-14 items-center gap-3 px-2! py-1.5! text-sm">
+            <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-primary-ink/15 text-sm font-semibold text-primary-ink" aria-hidden>
+              {identity.initials}
+            </span>
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span className="truncate font-semibold text-ink">{identity.label}</span>
+              {identity.email && <span className="truncate text-ink-soft">{identity.email}</span>}
+            </span>
+            <Check className="size-4 shrink-0 text-primary-ink" aria-hidden />
+            <span className="sr-only">{t("auth.currentAccount", "Signed in")}</span>
+          </div>
+          <hr role="separator" className={RULE} />
+          <a href={switchAccount} onClick={onPick} className={ENTRY}>
+            {t("auth.addAccount", "Add an existing account")}
+          </a>
+          <button
+            type="button"
+            onClick={() => {
+              onPick();
+              onSignOut();
+            }}
+            className={cn(ENTRY, "min-w-0")}
+          >
+            <span className="truncate">{t("auth.signOutOf", "Log out {who}", { who: identity.label })}</span>
+          </button>
+        </div>
+      )}
       {groups.map((group, i) => {
         const labelId = `${id}-group-${i}`;
         return (

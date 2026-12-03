@@ -35,6 +35,14 @@
     "en": "This could not be loaded. Try again in a moment.",
     "t": "Chargement impossible. Réessayez dans un instant."
   },
+  "auth.accounts": {
+    "en": "Accounts",
+    "t": "Comptes"
+  },
+  "auth.addAccount": {
+    "en": "Add an existing account",
+    "t": "Ajouter un compte existant"
+  },
   "auth.code.back": {
     "en": "Use a different email",
     "t": "Utiliser une autre adresse"
@@ -70,6 +78,10 @@
   "auth.createAccount": {
     "en": "Create an account",
     "t": "Créer un compte"
+  },
+  "auth.currentAccount": {
+    "en": "Signed in",
+    "t": "Connecté"
   },
   "auth.dialog.heading": {
     "en": "Sign in or create an account",
@@ -702,6 +714,10 @@
   "auth.signOut": {
     "en": "Sign out",
     "t": "Se déconnecter"
+  },
+  "auth.signOutOf": {
+    "en": "Log out {who}",
+    "t": "Se déconnecter de {who}"
   },
   "auth.signup.create": {
     "en": "Create account",

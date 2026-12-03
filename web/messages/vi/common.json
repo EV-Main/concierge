@@ -35,6 +35,14 @@
     "en": "This could not be loaded. Try again in a moment.",
     "t": "Không thể tải. Vui lòng thử lại sau giây lát."
   },
+  "auth.accounts": {
+    "en": "Accounts",
+    "t": "Tài khoản"
+  },
+  "auth.addAccount": {
+    "en": "Add an existing account",
+    "t": "Thêm tài khoản hiện có"
+  },
   "auth.code.back": {
     "en": "Use a different email",
     "t": "Dùng email khác"
@@ -70,6 +78,10 @@
   "auth.createAccount": {
     "en": "Create an account",
     "t": "Tạo tài khoản"
+  },
+  "auth.currentAccount": {
+    "en": "Signed in",
+    "t": "Đã đăng nhập"
   },
   "auth.dialog.heading": {
     "en": "Sign in or create an account",
@@ -702,6 +714,10 @@
   "auth.signOut": {
     "en": "Sign out",
     "t": "Đăng xuất"
+  },
+  "auth.signOutOf": {
+    "en": "Log out {who}",
+    "t": "Đăng xuất {who}"
   },
   "auth.signup.create": {
     "en": "Create account",
