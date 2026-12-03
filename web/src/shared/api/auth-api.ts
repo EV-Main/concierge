@@ -59,6 +59,8 @@ export const AUTH_ERRORS = [
   "provider_unavailable",
   "last_method",
   "not_connected",
+  "accounts_full",
+  "unknown_account",
   "internal",
 ] as const;
 

@@ -107,6 +107,10 @@
     "en": "Verify",
     "t": "Подтвердить"
   },
+  "auth.err.accountsFull": {
+    "en": "This browser is signed in to 5 accounts already. Log out of one first.",
+    "t": "В этом браузере уже открыто 5 аккаунтов. Сначала выйдите из одного."
+  },
   "auth.err.attemptsExceeded": {
     "en": "Too many tries. Send yourself a new code.",
     "t": "Слишком много попыток. Запросите новый код."
@@ -218,6 +222,10 @@
   "auth.err.signOut": {
     "en": "We couldn't sign you out. Please try again.",
     "t": "Не удалось выйти. Попробуйте ещё раз."
+  },
+  "auth.err.switch": {
+    "en": "We couldn't switch accounts. Please try again.",
+    "t": "Не удалось сменить аккаунт. Попробуйте ещё раз."
   },
   "auth.err.throttled": {
     "en": "Too many codes went to this address. Try again in a few minutes.",

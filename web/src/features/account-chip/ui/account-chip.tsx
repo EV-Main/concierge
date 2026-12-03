@@ -1,17 +1,17 @@
 import { useT } from "@evinvest/i18n/react";
 import type { MenuGroup } from "@evinvest/mfe";
-import { useState } from "react";
+import { type MouseEvent, useState } from "react";
 
-import type { SessionUser } from "../../../shared/api/session";
+import { anyBody } from "../../../shared/api/auth-api";
+import type { SessionAccount, SessionUser } from "../../../shared/api/session";
 import { BUILD } from "../../../shared/config/build";
 import { platformAccountUrl } from "../../../shared/config/origin";
 import { useElement } from "../../../shared/element/element-context";
-import { displayName, initialsOfName, truncateName } from "../../../shared/lib/identity";
 import { useSession } from "../../../shared/model/use-session";
-import type { MenuIdentity } from "../lib/chip-parts";
+import { type ChipAccount, menuIdentity } from "../lib/chip-parts";
+import { openSignIn } from "../lib/open-sign-in";
 import { signOut } from "../model/sign-out";
 import { AccountMenu } from "./account-menu";
-import { MAX_LABEL } from "./host-account-chip";
 import { SignInCta } from "./sign-in-cta";
 
 // The chip in default mode — on the platform's own pages, where it reads the platform
@@ -23,38 +23,60 @@ import { SignInCta } from "./sign-in-cta";
 export function AccountChip({ intent, returnTo, profileHref }: { intent: string | null; returnTo: string | null; profileHref: string | null }) {
   const { api } = useElement();
   const { session, refresh } = useSession(api);
-  if (session.kind === "loading") return <AccountMenu identity={null} profileHref={null} switchAccount={null} groups={[]} onSignOut={() => undefined} />;
+  if (session.kind === "loading")
+    return <AccountMenu identity={null} profileHref={null} switchAccount={null} accounts={[]} groups={[]} onSignOutAccount={() => undefined} onSignOut={() => undefined} />;
   if (session.kind !== "signedIn") return <SignInCta intent={intent} returnTo={returnTo} onSignedIn={() => void refresh()} />;
-  return <SignedInChip user={session.user} profileHref={profileHref} />;
+  return <SignedInChip user={session.user} others={session.accounts} profileHref={profileHref} />;
 }
 
-function SignedInChip({ user, profileHref }: { user: SessionUser; profileHref: string | null }) {
+function SignedInChip({ user, others, profileHref }: { user: SessionUser; others: SessionAccount[]; profileHref: string | null }) {
   const t = useT();
   const { api, platform } = useElement();
-  const [failed, setFailed] = useState(false);
-  const identity: MenuIdentity = {
-    email: user.email,
-    initials: initialsOfName(user.username ?? "", user.email),
-    label: truncateName(user.username ?? displayName(user.email, t), MAX_LABEL),
-  };
+  const [failed, setFailed] = useState<string | null>(null);
+  const couldNot = t("auth.err.signOut", "We couldn't sign you out. Please try again.");
 
+  // Off the platform an open session cannot be acted on from here (§3.9 F): its account page can.
+  const act = async (path: string, body: unknown, error: string) => {
+    setFailed(null);
+    if (!platform) return location.assign(platformAccountUrl(api.origin, "security"));
+    if ((await api.send("POST", path, body, anyBody, true)).ok) location.reload();
+    else setFailed(error);
+  };
   const onSignOut = async () => {
-    setFailed(false);
-    // Off the platform the session cannot be ended from here (§3.9 F): its account page can.
+    setFailed(null);
     if (!platform) return location.assign(platformAccountUrl(api.origin, "security"));
     if (await signOut(api)) location.reload();
-    else setFailed(true);
+    else setFailed(couldNot);
   };
+  const addAccount = `${api.origin}/api/auth/login?returnTo=${encodeURIComponent(location.pathname + location.search)}`;
+  // The sign-in dialog over the page, as the signed-out CTA opens it; the link when it cannot load.
+  const onAddAccount = (e: MouseEvent<HTMLAnchorElement>) => {
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    void openSignIn({ intent: null, returnTo: null, onSignedIn: () => location.reload() }).then((opened) => {
+      if (!opened) location.assign(addAccount);
+    });
+  };
+  const accounts: ChipAccount[] = platform
+    ? others.map((a) => ({
+        userId: a.userId,
+        identity: menuIdentity(a.username, a.email, t),
+        switchTo: () => void act("/accounts/switch", { userId: a.userId }, t("auth.err.switch", "We couldn't switch accounts. Please try again.")),
+      }))
+    : [];
 
   return (
     <AccountMenu
-      identity={identity}
+      identity={menuIdentity(user.username, user.email, t)}
       profileHref={profileHref}
-      // Google's chooser is on every sign-in, and the new session closes this one. A platform
-      // route; a scope host switches accounts through its own RP login instead.
-      switchAccount={platform ? `${api.origin}/api/auth/login?returnTo=${encodeURIComponent(location.pathname + location.search)}` : null}
+      // A sign-in adds an account beside this one (concierge docs/SESSIONS.md). A platform
+      // route; a scope host adds accounts through its own RP login instead.
+      switchAccount={platform ? addAccount : null}
+      onAddAccount={onAddAccount}
+      accounts={accounts}
       groups={serviceGroups(t("ui.services", "Services"))}
-      error={failed ? t("auth.err.signOut", "We couldn't sign you out. Please try again.") : null}
+      error={failed}
+      onSignOutAccount={() => void act("/accounts/sign-out", {}, couldNot)}
       onSignOut={() => void onSignOut()}
     />
   );

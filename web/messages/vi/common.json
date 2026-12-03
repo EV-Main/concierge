@@ -107,6 +107,10 @@
     "en": "Verify",
     "t": "Xác minh"
   },
+  "auth.err.accountsFull": {
+    "en": "This browser is signed in to 5 accounts already. Log out of one first.",
+    "t": "Trình duyệt này đã đăng nhập 5 tài khoản. Hãy đăng xuất một tài khoản trước."
+  },
   "auth.err.attemptsExceeded": {
     "en": "Too many tries. Send yourself a new code.",
     "t": "Quá nhiều lần thử. Hãy yêu cầu mã mới."
@@ -218,6 +222,10 @@
   "auth.err.signOut": {
     "en": "We couldn't sign you out. Please try again.",
     "t": "Không thể đăng xuất. Vui lòng thử lại."
+  },
+  "auth.err.switch": {
+    "en": "We couldn't switch accounts. Please try again.",
+    "t": "Không thể chuyển tài khoản. Vui lòng thử lại."
   },
   "auth.err.throttled": {
     "en": "Too many codes went to this address. Try again in a few minutes.",

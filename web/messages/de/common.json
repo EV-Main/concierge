@@ -107,6 +107,10 @@
     "en": "Verify",
     "t": "Bestätigen"
   },
+  "auth.err.accountsFull": {
+    "en": "This browser is signed in to 5 accounts already. Log out of one first.",
+    "t": "Dieser Browser ist bereits bei 5 Konten angemeldet. Melden Sie zuerst eines ab."
+  },
   "auth.err.attemptsExceeded": {
     "en": "Too many tries. Send yourself a new code.",
     "t": "Zu viele Versuche. Fordere einen neuen Code an."
@@ -218,6 +222,10 @@
   "auth.err.signOut": {
     "en": "We couldn't sign you out. Please try again.",
     "t": "Abmelden fehlgeschlagen. Bitte versuchen Sie es erneut."
+  },
+  "auth.err.switch": {
+    "en": "We couldn't switch accounts. Please try again.",
+    "t": "Das Konto konnte nicht gewechselt werden. Bitte versuchen Sie es erneut."
   },
   "auth.err.throttled": {
     "en": "Too many codes went to this address. Try again in a few minutes.",

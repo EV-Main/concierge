@@ -39,7 +39,15 @@ through `ScopeInboxService`, and the host renders them itself.
 Sign-out on a scope host (the account page's Security tab, the chip in host mode) first
 fires `signout` for the host to end its own session, then navigates to
 `<EV_PUBLIC_ORIGIN>/api/auth/logout/confirm?return_to=<this host's origin>/` so the
-platform session ends too (`src/shared/element/host-sign-out.ts`). That page
+platform session ends too (`src/shared/element/host-sign-out.ts`); the chip's "Log out"
+adds `&account=<user id>` so only that account's ends.
+
+The chip's chevron unfolds the browser's signed-in accounts (concierge `docs/SESSIONS.md`).
+On the platform a row switches in place (`/auth/accounts/switch`) and "Add an existing
+account" opens the sign-in dialog. In host mode the list comes from `/api/auth/session`,
+and a row goes to the host's `data-switch-href` with `prompt` dropped and
+`login_hint=<user id>` added, so the host's login route must pass `login_hint` on to
+authorize. That page
 (`runner/src/web/logout.rs`) asks for one click, ends the platform session and returns to
 `return_to` once it passes the scope allowlist (so every scope host needs `/` among its
 `return_paths`, or sign-out there stops at a 400); it does not sign out on the GET, so a

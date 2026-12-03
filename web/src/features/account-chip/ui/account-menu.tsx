@@ -4,7 +4,7 @@ import { cn } from "@evinvest/uikit";
 import { ChevronDown } from "lucide-react";
 import { useEffect, useId, useRef, type KeyboardEvent, type MouseEvent } from "react";
 
-import { CHIP_FOCUS, CHIP_PRESS, type MenuIdentity } from "../lib/chip-parts";
+import { CHIP_FOCUS, CHIP_PRESS, type ChipAccount, type MenuIdentity } from "../lib/chip-parts";
 import { MenuPanel } from "./menu-panel";
 import { useDisclosure } from "./use-disclosure";
 
@@ -21,9 +21,12 @@ export type AccountMenuProps = {
    */
   locked?: boolean;
   switchAccount: string | null;
+  onAddAccount?: (e: MouseEvent<HTMLAnchorElement>) => void;
+  accounts: readonly ChipAccount[];
   groups: readonly MenuGroup[];
   /** An action from the panel failed after it closed (sign out); shown under the chip. */
   error?: string | null;
+  onSignOutAccount: () => void;
   onSignOut: () => void;
 };
 
@@ -42,7 +45,7 @@ const ENTRIES = "a[href], button:not(:disabled)";
  * Home and End are a shortcut on top of Tab, not a replacement for it; Escape, Tab out and
  * a click elsewhere close it.
  */
-export function AccountMenu({ className, identity, profileHref, locked = false, switchAccount, groups, error = null, onSignOut }: AccountMenuProps) {
+export function AccountMenu({ className, identity, profileHref, locked = false, switchAccount, onAddAccount, accounts, groups, error = null, onSignOutAccount, onSignOut }: AccountMenuProps) {
   const t = useT();
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -170,9 +173,12 @@ export function AccountMenu({ className, identity, profileHref, locked = false, 
           identity={identity}
           profileHref={profileHref}
           switchAccount={switchAccount}
+          onAddAccount={onAddAccount}
+          accounts={accounts}
           groups={groups}
           onKeyDown={onPanelKey}
           onPick={close}
+          onSignOutAccount={onSignOutAccount}
           onSignOut={onSignOut}
         />
       )}

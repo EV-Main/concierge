@@ -2,12 +2,12 @@ import { useT } from "@evinvest/i18n/react";
 import type { MenuGroup } from "@evinvest/mfe";
 import { cn } from "@evinvest/uikit";
 import { Check, ChevronDown } from "lucide-react";
-import { Fragment, useId, useState, type KeyboardEvent, type Ref } from "react";
+import { Fragment, useId, useState, type KeyboardEvent, type MouseEvent, type Ref } from "react";
 
 import { platformAccountUrl } from "../../../shared/config/origin";
 import { offerLinkToHost } from "../../../shared/element/offer-link";
 import { useElement } from "../../../shared/element/element-context";
-import { CHIP_FOCUS, CHIP_PRESS, type MenuIdentity } from "../lib/chip-parts";
+import { CHIP_FOCUS, CHIP_PRESS, type ChipAccount, type MenuIdentity } from "../lib/chip-parts";
 import type { DisclosurePhase } from "./use-disclosure";
 
 // Spelled out to the reset: the host page's base styles are not this bundle's to rely on.
@@ -19,6 +19,22 @@ const ENTRY = cn(
   CHIP_FOCUS,
 );
 const RULE = "my-1! border-0! border-t! border-solid! border-border!";
+const ACCOUNT = "box-border flex min-h-14 items-center gap-3 px-2! py-1.5! text-left text-sm";
+
+/** Avatar, name and address, as X's switcher lists an account. */
+function AccountRow({ identity }: { identity: MenuIdentity }) {
+  return (
+    <>
+      <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-primary-ink/15 text-sm font-semibold text-primary-ink" aria-hidden>
+        {identity.initials}
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate font-semibold text-ink">{identity.label}</span>
+        {identity.email && <span className="truncate text-ink-soft">{identity.email}</span>}
+      </span>
+    </>
+  );
+}
 
 // Open is the default look and closed the variant, never the reverse: a host whose own
 // `utilities` layer has the zero-opacity or 97 % scale utility would outrank an open-state variant of
@@ -37,20 +53,28 @@ export type MenuPanelProps = {
   identity: MenuIdentity;
   /** The host's own account route; absent, the platform's account page. */
   profileHref: string | null;
+  /** Where an account is added: a sign-in that keeps this one. */
   switchAccount: string | null;
+  /** Adds the account in place rather than following `switchAccount`; it may fall back to the link. */
+  onAddAccount?: (e: MouseEvent<HTMLAnchorElement>) => void;
+  /** The browser's other signed-in accounts. */
+  accounts: readonly ChipAccount[];
   groups: readonly MenuGroup[];
   onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => void;
   /** Any entry activated: the panel closes behind the navigation or the action. */
   onPick: () => void;
+  /** Log out of the current account alone. */
+  onSignOutAccount: () => void;
+  /** Sign out of every account. */
   onSignOut: () => void;
 };
 
-export function MenuPanel({ id, panelRef, phase, identity, profileHref, switchAccount, groups, onKeyDown, onPick, onSignOut }: MenuPanelProps) {
+export function MenuPanel({ id, panelRef, phase, identity, profileHref, switchAccount, onAddAccount, accounts, groups, onKeyDown, onPick, onSignOutAccount, onSignOut }: MenuPanelProps) {
   const t = useT();
   const { api, host } = useElement();
   const accountsId = useId();
-  const [accounts, setAccounts] = useState(false);
-  if (phase === "closed" && accounts) setAccounts(false); // each opening starts on the card
+  const [unfolded, setUnfolded] = useState(false);
+  if (phase === "closed" && unfolded) setUnfolded(false); // each opening starts on the card
   const shown = phase === "open";
   return (
     <div
@@ -76,8 +100,8 @@ export function MenuPanel({ id, panelRef, phase, identity, profileHref, switchAc
         {switchAccount && (
           <button
             type="button"
-            onClick={() => setAccounts(!accounts)}
-            aria-expanded={accounts}
+            onClick={() => setUnfolded(!unfolded)}
+            aria-expanded={unfolded}
             aria-controls={accountsId}
             aria-label={t("auth.switchAccount", "Switch account")}
             title={t("auth.switchAccount", "Switch account")}
@@ -90,29 +114,49 @@ export function MenuPanel({ id, panelRef, phase, identity, profileHref, switchAc
           </button>
         )}
       </div>
-      {switchAccount && accounts && (
+      {switchAccount && unfolded && (
         <div id={accountsId} role="group" aria-label={t("auth.accounts", "Accounts")} className="flex flex-col">
           <hr role="separator" className={RULE} />
-          <div aria-current="true" className="box-border flex min-h-14 items-center gap-3 px-2! py-1.5! text-sm">
-            <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-primary-ink/15 text-sm font-semibold text-primary-ink" aria-hidden>
-              {identity.initials}
-            </span>
-            <span className="flex min-w-0 flex-1 flex-col">
-              <span className="truncate font-semibold text-ink">{identity.label}</span>
-              {identity.email && <span className="truncate text-ink-soft">{identity.email}</span>}
-            </span>
+          <div aria-current="true" className={ACCOUNT}>
+            <AccountRow identity={identity} />
             <Check className="size-4 shrink-0 text-primary-ink" aria-hidden />
             <span className="sr-only">{t("auth.currentAccount", "Signed in")}</span>
           </div>
+          {accounts.map(({ userId, identity: other, switchTo }) =>
+            typeof switchTo === "string" ? (
+              <a key={userId} href={switchTo} onClick={onPick} className={cn(ENTRY, ACCOUNT)}>
+                <AccountRow identity={other} />
+              </a>
+            ) : (
+              <button
+                key={userId}
+                type="button"
+                onClick={() => {
+                  onPick();
+                  switchTo();
+                }}
+                className={cn(ENTRY, ACCOUNT)}
+              >
+                <AccountRow identity={other} />
+              </button>
+            ),
+          )}
           <hr role="separator" className={RULE} />
-          <a href={switchAccount} onClick={onPick} className={ENTRY}>
+          <a
+            href={switchAccount}
+            onClick={(e) => {
+              onPick();
+              onAddAccount?.(e);
+            }}
+            className={ENTRY}
+          >
             {t("auth.addAccount", "Add an existing account")}
           </a>
           <button
             type="button"
             onClick={() => {
               onPick();
-              onSignOut();
+              onSignOutAccount();
             }}
             className={cn(ENTRY, "min-w-0")}
           >

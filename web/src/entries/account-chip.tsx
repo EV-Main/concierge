@@ -6,9 +6,10 @@
 //   • default — reads the platform session itself; signed out, a CTA that opens the
 //     platform's sign-in dialog (`data-intent`, `data-return-to` are passed on to it).
 //   • host (`data-mode="host"`) — a host with its own session writes name, email, links and
-//     service groups (`hostAttributes`); the chip fetches nothing and turns Sign out into a
-//     `signout` event — then, off the platform origin, navigates to the platform's sign-out
-//     confirmation (shared/element/host-sign-out.ts).
+//     service groups (`hostAttributes`); the chip reads the platform session only for the
+//     browser's other accounts, and turns Sign out into a `signout` event — then, off the
+//     platform origin, navigates to the platform's sign-out confirmation
+//     (shared/element/host-sign-out.ts).
 // Either mode: `data-profile-href` is the host's own account route for the profile row.
 // Events (bubbling, composed): `signout` (host mode), `ev:navigate` (cancelable, `{ href }`,
 // a plain same-origin menu-link click offered to the host's router). `[data-ready]` is set
@@ -28,7 +29,7 @@ defineElement({
   render(host) {
     const read = (name: string) => host.getAttribute(name);
     return isHostMode(read) ? (
-      <HostAccountChip {...readHostProps(read)} onSignOut={() => signOutOnHost(host, apiOriginOf(host))} />
+      <HostAccountChip {...readHostProps(read)} onSignOut={(account) => signOutOnHost(host, apiOriginOf(host), account)} />
     ) : (
       <AccountChip intent={read(HOST_ATTRS.intent)} returnTo={read(HOST_ATTRS.returnTo)} profileHref={safeHref(read(HOST_ATTRS.profileHref))} />
     );

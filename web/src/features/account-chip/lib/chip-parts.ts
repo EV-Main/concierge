@@ -1,4 +1,7 @@
+import type { Translate } from "@evinvest/i18n";
 import { cn } from "@evinvest/uikit";
+
+import { displayName, initialsOfName, truncateName } from "../../../shared/lib/identity";
 
 // The chip's controls are hand-written (it predates the kit's AccountMenu and keeps the
 // apiVersion-2 look hosts were built around), so the keyboard focus ring is written out too.
@@ -37,3 +40,18 @@ export const CHIP_PRESS = cn(
 );
 
 export type MenuIdentity = { label: string; email: string | null; initials: string };
+
+/** Keeps the label from pushing the host's central nav off-centre. */
+const MAX_LABEL = 28;
+
+/** A name, else one made from the email. */
+export function menuIdentity(name: string | null, email: string | null, t: Translate): MenuIdentity {
+  return {
+    email,
+    initials: initialsOfName(name ?? "", email),
+    label: truncateName(name ?? displayName(email, t), MAX_LABEL),
+  };
+}
+
+/** Another account of the browser: a link where switching is a navigation (a host's own login), else an action. */
+export type ChipAccount = { userId: string; identity: MenuIdentity; switchTo: string | (() => void) };

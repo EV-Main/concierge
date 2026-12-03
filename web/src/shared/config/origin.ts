@@ -50,7 +50,8 @@ export function platformAccountUrl(origin: string, section?: AccountSection): st
  * registered; the root is the one path every scope host must register for this to work —
  * the same target `@evinvest/concierge` (`sdk/`) sends.
  */
-export function platformLogoutUrl(origin: string): string {
+export function platformLogoutUrl(origin: string, account?: string): string {
   const back = `${location.origin}/`;
-  return `${origin}/api/auth/logout/confirm?return_to=${encodeURIComponent(back)}`;
+  const one = account ? `&account=${encodeURIComponent(account)}` : "";
+  return `${origin}/api/auth/logout/confirm?return_to=${encodeURIComponent(back)}${one}`;
 }

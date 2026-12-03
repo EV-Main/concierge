@@ -39,6 +39,8 @@ export function errorText(t: Translate, error: AuthError | "captcha_load"): stri
       return t("auth.err.invalidTicket", "This confirmation has expired. You are signed in — verify your email later from your account.");
     case "passkey_expired":
       return t("auth.err.passkeyExpired", "That took too long. Try the passkey again.");
+    case "accounts_full":
+      return t("auth.err.accountsFull", "This browser is signed in to 5 accounts already. Log out of one first.");
     default:
       return t("auth.err.generic", "Sign-in failed. Please try again.");
   }
@@ -54,7 +56,8 @@ export function oauthErrorText(t: Translate, reason: string): string {
     case "exchange":
       return t("auth.err.exchange", "We couldn't complete sign-in. Please try again.");
     case "disabled":
-      return errorText(t, "disabled");
+    case "accounts_full":
+      return errorText(t, reason);
     default:
       return errorText(t, "internal");
   }
