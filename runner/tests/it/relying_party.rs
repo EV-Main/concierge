@@ -871,6 +871,37 @@ async fn select_account_goes_past_a_live_session_to_the_sign_in_page() {
 	}
 }
 
+/// A client switches accounts by authorizing again with `login_hint`: another account this
+/// browser is signed in to becomes the active one and the code is for it (docs/SESSIONS.md).
+#[tokio::test]
+async fn login_hint_authorizes_another_account_of_the_browser_and_makes_it_active() {
+	let fx = fixture!();
+	let router = router(&fx).await;
+	let (active, other) = (fx.user().await, fx.user().await);
+	let Some(active_cookie) = session_cookie(&fx, active).await else {
+		eprintln!("skipped: REDIS_URL unset — the router's session store would not see a session opened here");
+		return;
+	};
+	let other_cookie = session_cookie(&fx, other).await.unwrap();
+	let other_session = session_id(&other_cookie).to_owned();
+	let cookie = format!("{active_cookie}; ev_accounts={other_session}");
+
+	let verifier = random(48);
+	let uri = format!("{}&login_hint={other}", authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256_challenge(&verifier)));
+	let answer = get(&router, &uri, Some(&cookie)).await;
+	let back = params(answer.location.as_deref().unwrap());
+	let tokens = fx.exchange(&back["code"], &verifier).await.expect("the issued code redeems with its verifier");
+	assert_eq!(tokens.user_id, other.to_string());
+	let set: Vec<&str> = answer.headers.get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap()).collect();
+	assert!(set.iter().any(|c| c.starts_with(&format!("ev_session={other_session};"))), "{set:?}");
+
+	// An account the browser holds no session of is signed in first.
+	let stranger = fx.user().await;
+	let uri = format!("{}&login_hint={stranger}", authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256_challenge(&verifier)));
+	let location = get(&router, &uri, Some(&cookie)).await.location.unwrap();
+	sign_in_return(&location);
+}
+
 #[tokio::test]
 async fn a_bad_pkce_challenge_goes_back_to_the_client_as_invalid_request() {
 	let fx = fixture!();

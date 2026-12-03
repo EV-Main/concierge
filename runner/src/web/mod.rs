@@ -24,6 +24,7 @@
 //! minted zone-side from the verified access token.
 
 mod account;
+mod accounts;
 pub mod allowlist;
 mod authorize;
 mod cli;
@@ -49,6 +50,8 @@ mod turnstile;
 // The one session-store name tests exercise the persistence invariant through.
 use std::sync::Arc;
 
+/// Re-exported for the same reason: the suite signs in up to this many accounts.
+pub use accounts::MAX_ACCOUNTS;
 use axum::{
 	Router,
 	http::Method,
@@ -87,6 +90,8 @@ use crate::{
 /// bare in http dev, since the prefix requires `Secure`.
 pub struct CookieNames {
 	pub session: String,
+	/// The browser's other signed-in accounts' session ids (`web::accounts`).
+	pub accounts: String,
 	pub csrf: String,
 	pub access: String,
 	pub oauth_tx: String,
@@ -97,6 +102,7 @@ impl CookieNames {
 		let prefix = if secure { "__Host-" } else { "" };
 		Self {
 			session: format!("{prefix}ev_session"),
+			accounts: format!("{prefix}ev_accounts"),
 			csrf: format!("{prefix}ev_csrf"),
 			access: format!("{prefix}ev_access"),
 			oauth_tx: format!("{prefix}ev_oauth_tx"),
@@ -293,6 +299,9 @@ pub fn router(state: WebState) -> Router {
 		.route("/auth/login", get(routes::login))
 		.route("/callback/auth/{provider}", get(routes::callback))
 		.route("/auth/logout", post(routes::logout))
+		// The browser's other accounts (docs/SESSIONS.md): CSRF, `PUBLIC_ORIGIN` only.
+		.route("/auth/accounts/switch", post(accounts::switch))
+		.route("/auth/accounts/sign-out", post(accounts::sign_out))
 		// The sign-out a scope's host sends the browser to, so that leaving the scope
 		// leaves this origin's session too. A page, not a call: a script on a scope host
 		// must never be able to end the session by itself, so a person presses the button.

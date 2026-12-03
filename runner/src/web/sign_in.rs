@@ -563,6 +563,7 @@ pub(super) async fn signed_in_as(st: &super::Inner, jar: CookieJar, headers: &He
 	match open_session(st, jar, headers, ip, user).await {
 		Ok(jar) => Ok((jar, ok())),
 		Err((_, "disabled")) => Err(Refusal(StatusCode::FORBIDDEN, "disabled")),
+		Err((_, "accounts_full")) => Err(Refusal(StatusCode::CONFLICT, "accounts_full")),
 		Err(_) => Err(INTERNAL),
 	}
 }

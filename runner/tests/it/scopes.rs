@@ -465,7 +465,7 @@ async fn the_session_read_from_a_scope_host_carries_no_token() {
 	assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], INVEST);
 	assert_eq!(body["authenticated"], false);
 	let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
-	assert!(keys.iter().all(|k| ["authenticated", "user", "permissions"].contains(k)), "{keys:?}");
+	assert!(keys.iter().all(|k| ["authenticated", "user", "accounts", "permissions"].contains(k)), "{keys:?}");
 }
 
 // ── the micro-frontend bundles ─────────────────────────────────────────────────────

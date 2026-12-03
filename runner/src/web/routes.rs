@@ -27,7 +27,7 @@ use uuid::Uuid;
 use crate::{
 	ports::LinkOutcome,
 	web::{
-		WebState, cli, connections, now_secs,
+		WebState, accounts, cli, connections, now_secs,
 		oauth::{Challenge, OAUTH_TX_TTL, safe_return_to},
 		session::Fresh,
 		sign_in::{Answered, Denied, Refusal, Signed, end_session, gate, internal, signed_in_read},
@@ -53,17 +53,21 @@ pub struct SessionInfo {
 	authenticated: bool,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	user: Option<SessionUser>,
+	/// The browser's other signed-in accounts (docs/SESSIONS.md).
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	accounts: Vec<accounts::OtherAccount>,
 	/// What the caller's seat holds, concrete — a guest's when nobody is signed in. What a
 	/// zone shows or walls off is decided from this; its backend still decides what runs.
 	permissions: &'static [&'static str],
 }
 impl SessionInfo {
-	fn authenticated(user: cc::UserSummary) -> Self {
+	fn authenticated(user: cc::UserSummary, accounts: Vec<accounts::OtherAccount>) -> Self {
 		let is_admin = !user.role.is_empty() && user.role != "investor";
 		let seat = Role::parse(&user.role).expect("the directory reports only Role strings");
 		Self {
 			permissions: seat.permissions(),
 			authenticated: true,
+			accounts,
 			user: Some(SessionUser {
 				user_id: user.user_id,
 				email: user.email,
@@ -81,6 +85,7 @@ impl SessionInfo {
 		Self {
 			authenticated: false,
 			user: None,
+			accounts: Vec::new(),
 			permissions: SEAT_GUEST.members,
 		}
 	}
@@ -201,34 +206,44 @@ pub async fn callback(State(st): State<WebState>, Path(name): Path<String>, jar:
 /// zone asks must not answer a refusal: a blocked account or a session minted before the
 /// account's `token_version` moved reads as nobody signed in, and the session is ended
 /// as a sign-out ends it (#132).
+///
+/// An active session found over gives way to the browser's next account (docs/SESSIONS.md).
 pub async fn session(State(st): State<WebState>, jar: CookieJar) -> Result<(CookieJar, Json<SessionInfo>), (StatusCode, &'static str)> {
 	let st = &st.inner;
-	let fresh = match jar.get(&st.cookies.session).map(|c| c.value().to_string()) {
-		// A store failure means the session's fate is UNKNOWN — 500 and keep the
-		// cookies, never sign the user out over a Redis blip.
-		Some(id) => st.sessions.fresh(&id, &st.auth).await.map_err(store_err)?,
-		None => None,
-	};
-	let Some(fresh) = fresh else {
-		// The session is gone but the browser may still hold the cookies — clear them
-		// so zone middlewares stop treating requests as signed-in.
-		return Ok((clear_session(st, jar), Json(SessionInfo::anonymous())));
-	};
-	let live = match Caller::of(&fresh) {
-		Some(caller) => match gate(st, &caller).await {
-			Ok(_) => true,
-			Err(Denied::SessionOver(_)) => false,
-			// The directory could not be read: the stored copy answers, as it does when
-			// `fresh` cannot reach it. Every route that acts still refuses.
-			Err(Denied::Other(refusal)) => refusal.is_internal(),
-		},
-		None => false,
-	};
-	if !live {
-		return Ok((end_session(st, jar).await, Json(SessionInfo::anonymous())));
+	let mut jar = jar;
+	loop {
+		let fresh = match accounts::active(st, &jar) {
+			// A store failure means the session's fate is UNKNOWN — 500 and keep the
+			// cookies, never sign the user out over a Redis blip.
+			Some(id) => st.sessions.fresh(&id, &st.auth).await.map_err(store_err)?,
+			None => None,
+		};
+		let live = match fresh.as_ref().and_then(Caller::of) {
+			Some(caller) => match gate(st, &caller).await {
+				Ok(_) => true,
+				Err(Denied::SessionOver(_)) => false,
+				// The directory could not be read: the stored copy answers, as it does when
+				// `fresh` cannot reach it. Every route that acts still refuses.
+				Err(Denied::Other(refusal)) => refusal.is_internal(),
+			},
+			None => false,
+		};
+		match fresh {
+			Some(fresh) if live => {
+				let (jar, others) = accounts::listed(st, jar).await.map_err(store_err)?;
+				let jar = jar.add(st.cookies.server_cookie(st.cookies.access.clone(), fresh.access_token, fresh.remaining_secs));
+				return Ok((jar, Json(SessionInfo::authenticated(fresh.user, others))));
+			}
+			Some(_) => jar = end_session(st, jar).await,
+			// The session is gone but the browser may still hold the cookies — clear them
+			// so zone middlewares stop treating requests as signed-in.
+			None => jar = clear_session(st, jar),
+		}
+		jar = match accounts::promote(st, jar).await.map_err(store_err)? {
+			Ok(promoted) => promoted,
+			Err(jar) => return Ok((jar, Json(SessionInfo::anonymous()))),
+		};
 	}
-	let jar = jar.add(st.cookies.server_cookie(st.cookies.access.clone(), fresh.access_token, fresh.remaining_secs));
-	Ok((jar, Json(SessionInfo::authenticated(fresh.user))))
 }
 /// `GET /auth/gate` — Traefik's ForwardAuth target for a staff-only page on this origin: 204
 /// with `X-Auth-User` (the account id) for an Operator, Admin or Owner, 403 for an investor,
@@ -265,16 +280,20 @@ pub async fn open_gate(State(st): State<WebState>, jar: CookieJar, headers: Head
 	}
 }
 
-/// `POST /auth/logout` — CSRF-checked: drop the session, revoke the refresh family
-/// upstream (best-effort), and clear the cookies. Without a session it only clears the
-/// cookies and answers 200; a session with a bad token is still refused.
+/// `POST /auth/logout` — CSRF-checked: drop every account's session of the browser, revoke
+/// their refresh families upstream (best-effort), and clear the cookies. Without a session
+/// it only clears the active one's cookies and answers 200; a session with a bad token is
+/// still refused.
 pub async fn logout(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap) -> Result<(CookieJar, Json<Value>), (StatusCode, &'static str)> {
 	let st = &st.inner;
 	match csrf_outcome(st, &jar, &headers).await? {
-		CsrfOutcome::Ok =>
-			if let Some(id) = jar.get(&st.cookies.session).map(|c| c.value().to_string()) {
+		CsrfOutcome::Ok => {
+			for id in accounts::active(st, &jar).into_iter().chain(accounts::others(st, &jar)) {
 				close(st, &id).await.map_err(store_err)?;
-			},
+			}
+			let jar = jar.add(st.cookies.removal(st.cookies.accounts.clone(), true));
+			return Ok((clear_session(st, jar), Json(json!({ "ok": true }))));
+		}
 		// Nothing to end and nothing for a forged request to protect; a retried or
 		// second-tab sign-out must succeed so the client can drop its stale cookies.
 		CsrfOutcome::NoSession => {}
@@ -399,10 +418,28 @@ async fn linked(st: &super::Inner, jar: CookieJar, provider: Provider, link: con
 	}
 }
 
-/// Sign the browser in as `user`: close whatever session it held, open a new one, and
-/// set the session, CSRF and zone-shared access cookies. The one place every sign-in
-/// method ends. Errs with the jar untouched and a machine-readable reason.
+/// Sign the browser in as `user`: open a new session, make it the active account and set
+/// the session, CSRF and zone-shared access cookies. The account that was active joins the
+/// browser's others; a session of `user` the browser already held is closed
+/// (docs/SESSIONS.md). The one place every sign-in method ends. Errs with the jar untouched
+/// and a machine-readable reason.
 pub(super) async fn open_session(st: &super::Inner, jar: CookieJar, headers: &HeaderMap, ip: &ClientIp, user: UserId) -> Result<CookieJar, (CookieJar, &'static str)> {
+	let mut kept = Vec::new();
+	let mut replaced = Vec::new();
+	for id in accounts::active(st, &jar).into_iter().chain(accounts::others(st, &jar)) {
+		match st.sessions.holder(&id).await {
+			Ok(Some(held)) if held.user_id == user.to_string() => replaced.push(id),
+			Ok(Some(_)) => kept.push(id),
+			Ok(None) => {}
+			Err(e) => {
+				tracing::error!(error = ?e, "sign-in: the browser's accounts unreadable");
+				return Err((jar, "session"));
+			}
+		}
+	}
+	if kept.len() >= accounts::MAX_ACCOUNTS {
+		return Err((jar, "accounts_full"));
+	}
 	let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
 	let tokens = match st.auth.open_session(&user.to_string(), user_agent, ip.0.clone()).await {
 		Ok(tokens) => tokens,
@@ -412,12 +449,11 @@ pub(super) async fn open_session(st: &super::Inner, jar: CookieJar, headers: &He
 			return Err((jar, "session"));
 		}
 	};
-	// Signed in again, perhaps as another account: the browser's previous session ends here.
-	if let Some(previous) = jar.get(&st.cookies.session).map(|c| c.value().to_string())
-		&& let Err(e) = close(st, &previous).await
-	{
-		tracing::error!(error = ?e, "sign-in: previous session not closed");
-		return Err((jar, "session"));
+	for id in replaced {
+		if let Err(e) = close(st, &id).await {
+			tracing::error!(error = ?e, "sign-in: the account's previous session not closed");
+			return Err((jar, "session"));
+		}
 	}
 	let access_token = tokens.access_token.clone();
 	let (id, csrf, max_age) = match st.sessions.put(tokens).await {
@@ -428,13 +464,17 @@ pub(super) async fn open_session(st: &super::Inner, jar: CookieJar, headers: &He
 			return Err((jar, "session"));
 		}
 	};
-	Ok(jar
+	let jar = jar
 		.add(st.cookies.server_cookie(st.cookies.session.clone(), id, max_age))
 		.add(st.cookies.readable_cookie(st.cookies.csrf.clone(), csrf, max_age))
 		// The zone-shared credential: every same-origin request carries it, and a zone
 		// backend verifies it locally against this plane's JWKS. The JWT inside expires
 		// on its own short TTL; `/auth/session` re-sets it.
-		.add(st.cookies.server_cookie(st.cookies.access.clone(), access_token, max_age)))
+		.add(st.cookies.server_cookie(st.cookies.access.clone(), access_token, max_age));
+	accounts::keep(st, jar.clone(), kept).await.map_err(|e| {
+		tracing::error!(error = ?e, "sign-in: the browser's accounts not kept");
+		(jar, "session")
+	})
 }
 
 /// Why a browser is not a staff member's, with the cookies it is left holding.
@@ -707,7 +747,7 @@ pub(super) struct Caller {
 impl Caller {
 	/// A cookie whose stored pair no longer carries a parsable user is the same answer as
 	/// no cookie at all: there is nobody to act for.
-	fn of(fresh: &Fresh) -> Option<Self> {
+	pub(super) fn of(fresh: &Fresh) -> Option<Self> {
 		let id = Uuid::parse_str(&fresh.user.user_id).map(UserId::from_raw).ok()?;
 		Some(Self {
 			id,

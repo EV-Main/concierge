@@ -93,6 +93,12 @@ impl Trip {
 	}
 }
 
+/// A stored session's account and remaining life ([`WebSessions::holder`]).
+pub struct Held {
+	pub user_id: String,
+	pub remaining_secs: i64,
+}
+
 /// A session whose `auth_time` just moved: what the route sets in the browser.
 pub struct Reauthed {
 	pub access_token: String,
@@ -408,6 +414,14 @@ impl WebSessions {
 				}))
 			})
 			.await?
+	}
+
+	/// Whose the session is and how long it has left, as stored: no refresh, no directory read.
+	pub async fn holder(&self, id: &str) -> color_eyre::Result<Option<Held>> {
+		Ok(self.store.load(id).await?.map(|s| Held {
+			user_id: s.user.user_id,
+			remaining_secs: (s.refresh_expires_at - now_secs()).max(0),
+		}))
 	}
 
 	/// The session's CSRF token (double-submit check).

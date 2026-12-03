@@ -20,7 +20,7 @@ use axum_extra::extract::cookie::CookieJar;
 use serde::Deserialize;
 
 use crate::web::{
-	WebState,
+	WebState, accounts,
 	oauth::safe_return_to,
 	routes::{CsrfOutcome, clear_session, close, csrf_outcome_of, is_web_url, same_origin_path},
 };
@@ -34,6 +34,7 @@ const WORDS: [Words; 5] = [
 		lang: "en",
 		title: "Sign out of EV Investment",
 		note: "You will be signed out on every EV Investment site in this browser.",
+		note_one: "This account will be signed out on every EV Investment site in this browser. Your other accounts stay signed in.",
 		button: "Sign out",
 		cancel: "Cancel",
 	},
@@ -41,6 +42,7 @@ const WORDS: [Words; 5] = [
 		lang: "ru",
 		title: "Выход из EV Investment",
 		note: "Вы выйдете на всех сайтах EV Investment в этом браузере.",
+		note_one: "Этот аккаунт выйдет на всех сайтах EV Investment в этом браузере. Остальные аккаунты останутся в системе.",
 		button: "Выйти",
 		cancel: "Отмена",
 	},
@@ -48,6 +50,7 @@ const WORDS: [Words; 5] = [
 		lang: "de",
 		title: "Von EV Investment abmelden",
 		note: "Sie werden auf allen EV-Investment-Seiten in diesem Browser abgemeldet.",
+		note_one: "Dieses Konto wird auf allen EV-Investment-Seiten in diesem Browser abgemeldet. Ihre anderen Konten bleiben angemeldet.",
 		button: "Abmelden",
 		cancel: "Abbrechen",
 	},
@@ -55,6 +58,7 @@ const WORDS: [Words; 5] = [
 		lang: "fr",
 		title: "Se déconnecter d'EV Investment",
 		note: "Vous serez déconnecté de tous les sites EV Investment dans ce navigateur.",
+		note_one: "Ce compte sera déconnecté de tous les sites EV Investment dans ce navigateur. Vos autres comptes restent connectés.",
 		button: "Se déconnecter",
 		cancel: "Annuler",
 	},
@@ -62,6 +66,7 @@ const WORDS: [Words; 5] = [
 		lang: "vi",
 		title: "Đăng xuất khỏi EV Investment",
 		note: "Bạn sẽ được đăng xuất khỏi mọi trang EV Investment trong trình duyệt này.",
+		note_one: "Tài khoản này sẽ được đăng xuất khỏi mọi trang EV Investment trong trình duyệt này. Các tài khoản khác của bạn vẫn đăng nhập.",
 		button: "Đăng xuất",
 		cancel: "Hủy",
 	},
@@ -89,12 +94,15 @@ a:hover{text-decoration:underline}";
 #[derive(Deserialize)]
 pub struct PageQuery {
 	return_to: Option<String>,
+	/// The user id of the one account to sign out; absent, every account of the browser.
+	account: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct ConfirmForm {
 	csrf: String,
 	return_to: String,
+	account: Option<String>,
 }
 
 /// `GET /auth/logout/confirm?return_to=` — the button, or straight back when there is no
@@ -116,7 +124,7 @@ pub async fn page(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap
 			return refused(StatusCode::SERVICE_UNAVAILABLE, "Signing out is not available right now. Please try again.");
 		}
 	};
-	let body = confirm_page(Words::negotiate(&headers), &escape(&csrf), &escape(&target));
+	let body = confirm_page(Words::negotiate(&headers), &escape(&csrf), &escape(&target), q.account.as_deref().map(escape).as_deref());
 	(
 		StatusCode::OK,
 		guarded(origin_of(&target)),
@@ -143,15 +151,40 @@ pub async fn confirm(State(st): State<WebState>, jar: CookieJar, Form(form): For
 			),
 		Err(_) => return refused(StatusCode::SERVICE_UNAVAILABLE, "Signing out is not available right now. Please try again."),
 	}
-	if let Some(id) = jar.get(&st.cookies.session).map(|c| c.value().to_owned())
-		&& let Err(e) = close(st, &id).await
-	{
-		// Unlike a gate that found the session over, the person asked to sign out and
-		// would be told they had while the session lived on: say it did not happen.
+	// Unlike a gate that found the session over, the person asked to sign out and would be
+	// told they had while a session lived on: say it did not happen.
+	let unavailable = |e: color_eyre::Report| {
 		tracing::error!(error = ?e, "sign-out page: session not closed");
-		return refused(StatusCode::SERVICE_UNAVAILABLE, "Signing out is not available right now. Please try again.");
+		refused(StatusCode::SERVICE_UNAVAILABLE, "Signing out is not available right now. Please try again.")
+	};
+	let Some(account) = form.account else {
+		for id in accounts::active(st, &jar).into_iter().chain(accounts::others(st, &jar)) {
+			if let Err(e) = close(st, &id).await {
+				return unavailable(e);
+			}
+		}
+		let jar = jar.add(st.cookies.removal(st.cookies.accounts.clone(), true));
+		return (clear_session(st, jar), see_other(&target)).into_response();
+	};
+	// One account: the active one gives way to the next, another one only leaves the list.
+	let jar = match accounts::switch_to(st, jar.clone(), &account).await {
+		Ok(Some(switched)) => switched,
+		Ok(None) => jar,
+		Err(e) => return unavailable(e),
+	};
+	let active = accounts::active(st, &jar).expect("the CSRF check found the active session");
+	match st.sessions.holder(&active).await {
+		Ok(Some(held)) if held.user_id == account => {}
+		Ok(_) => return see_other(&target).into_response(),
+		Err(e) => return unavailable(e),
 	}
-	(clear_session(st, jar), see_other(&target)).into_response()
+	if let Err(e) = close(st, &active).await {
+		return unavailable(e);
+	}
+	match accounts::promote(st, clear_session(st, jar)).await {
+		Ok(Ok(jar) | Err(jar)) => (jar, see_other(&target)).into_response(),
+		Err(e) => unavailable(e),
+	}
 }
 
 /// The words of the confirmation page in one language.
@@ -159,6 +192,8 @@ struct Words {
 	lang: &'static str,
 	title: &'static str,
 	note: &'static str,
+	/// [`Self::note`] when one account is signed out and the others stay.
+	note_one: &'static str,
 	button: &'static str,
 	cancel: &'static str,
 }
@@ -175,19 +210,22 @@ impl Words {
 	}
 }
 
-/// The confirmation page. `csrf` and `target` arrive already escaped; `target` has passed
-/// [`return_target`], so it is as safe a Cancel link as it is a redirect.
-fn confirm_page(w: &Words, csrf: &str, target: &str) -> String {
+/// The confirmation page. `csrf`, `target` and `account` arrive already escaped; `target` has
+/// passed [`return_target`], so it is as safe a Cancel link as it is a redirect.
+fn confirm_page(w: &Words, csrf: &str, target: &str, account: Option<&str>) -> String {
+	let (note, account) = match account {
+		Some(account) => (w.note_one, format!("<input type=\"hidden\" name=\"account\" value=\"{account}\">")),
+		None => (w.note, String::new()),
+	};
 	format!(
 		"<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
 		 <meta name=\"color-scheme\" content=\"dark light\"><title>{title}</title><style>{STYLE}</style></head>\n\
 		 <body><main><p class=\"brand\">EV Investment</p><h1>{title}</h1><p>{note}</p>\n\
-		 <form method=\"post\" action=\"{PUBLIC_PATH}\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"return_to\" value=\"{target}\">\n\
+		 <form method=\"post\" action=\"{PUBLIC_PATH}\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"return_to\" value=\"{target}\">{account}\n\
 		 <button type=\"submit\">{button}</button></form>\n\
 		 <a href=\"{target}\">{cancel}</a></main></body></html>",
 		lang = w.lang,
 		title = w.title,
-		note = w.note,
 		button = w.button,
 		cancel = w.cancel,
 	)

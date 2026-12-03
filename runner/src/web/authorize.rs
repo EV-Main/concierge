@@ -13,7 +13,8 @@
 //! sign-in page ([`SIGN_IN_PATH`]), which offers every ordinary sign-in method and then
 //! sends the browser to its `return_to` — a path back here, built here. The Google client
 //! never learns a relying party exists. `prompt=select_account` sends a signed-in browser
-//! the same way, to switch accounts: every sign-in ends the browser's previous session. A
+//! the same way, to add an account: a sign-in keeps the browser's other accounts, and
+//! `login_hint` switches to one of them (docs/SESSIONS.md). A
 //! session minted before the account's `token_version` is ended and sent there too, so
 //! the person signs in again instead of meeting a dead end. A sign-in that failed or was
 //! cancelled comes back with `auth_error` (any value), and that is `access_denied` to the
@@ -21,8 +22,8 @@
 //! was trying to leave.
 //!
 //! `max_age=N` (OIDC) asks for a session whose `auth_time` is at most N seconds old;
-//! `max_age=0` always asks. An older one is not signed in again — a new sign-in would end
-//! the browser's session and every client session with it — but sent to the confirmation
+//! `max_age=0` always asks. An older one is not signed in again — a new sign-in would
+//! open another session, not confirm this one — but sent to the confirmation
 //! page ([`CONFIRM_PATH`]), which runs the ordinary re-authentication (`/auth/reauth/*`,
 //! `PUBLIC_ORIGIN` only) and comes back here. This route remembers the trip it started
 //! (session, client, PKCE challenge) with the session's re-authentication count, and
@@ -47,7 +48,7 @@ use uuid::Uuid;
 use crate::{
 	relying_party::{Admission, Requester, is_s256_challenge},
 	web::{
-		WebState, now_secs,
+		WebState, accounts, now_secs,
 		routes::{ClientIp, live_family_of, minted_auth_time, minted_token_version},
 		session::{Fresh, Trip},
 		sign_in::end_session,
@@ -92,6 +93,9 @@ pub struct AuthorizeQuery {
 	/// OIDC `max_age`, in seconds. A string, so a malformed one goes back to the client as
 	/// `invalid_request` instead of failing the whole request here.
 	max_age: Option<String>,
+	/// OIDC `login_hint`: the user id of the account to authorize, when the browser is signed in
+	/// to several (docs/SESSIONS.md).
+	login_hint: Option<String>,
 	/// Set by the login callback (`denied`, …) or the sign-in page (`cancelled`) when the
 	/// sign-in failed or was given up. Its value is not read.
 	auth_error: Option<String>,
@@ -167,6 +171,32 @@ pub async fn authorize(State(st): State<WebState>, jar: CookieJar, headers: Head
 		Some("select_account") => return redirect(&asked.sign_in_url()),
 		Some(_) => return back.error("invalid_request"),
 	}
+	// A client switching accounts names the one it wants: the browser's session of it becomes
+	// the active one, and without one the person signs in.
+	let jar = match q.login_hint.as_deref() {
+		Some(hint) => {
+			let active = match accounts::active(st, &jar) {
+				Some(id) => st.sessions.holder(&id).await,
+				None => Ok(None),
+			};
+			match active {
+				Ok(Some(held)) if held.user_id == hint => jar,
+				Ok(_) => match accounts::switch_to(st, jar, hint).await {
+					Ok(Some(switched)) => switched,
+					Ok(None) => return redirect(&asked.sign_in_url()),
+					Err(err) => {
+						tracing::error!(error = ?err, "relying party: the browser's accounts unreadable at authorize");
+						return back.error("temporarily_unavailable");
+					}
+				},
+				Err(err) => {
+					tracing::error!(error = ?err, "relying party: session unreadable at authorize");
+					return back.error("temporarily_unavailable");
+				}
+			}
+		}
+		None => jar,
+	};
 
 	let session_id = jar.get(&st.cookies.session).map(|c| c.value().to_string());
 	let live = match session_id.as_deref() {

@@ -1,5 +1,6 @@
 mod account_resolution;
 mod account_routes;
+mod accounts;
 mod approvals;
 mod auth_choke_point;
 mod authz_gate;
