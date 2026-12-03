@@ -201,7 +201,7 @@ under an older `token_version` (that one is ended first, cookies cleared) — an
 query carries `return_to` alone; `return_to` is `/api/auth/authorize?client_id&redirect_uri
 &response_type=code[&state]&code_challenge&code_challenge_method=S256[&max_age]` — never
 `prompt`, never `auth_error`. The page signs the person in by any ordinary method (each
-one ends the browser's previous session) and navigates to `return_to`; when the person
+one adds the account to the browser's, `docs/SESSIONS.md`) and navigates to `return_to`; when the person
 gives up it navigates to `return_to` with `&auth_error=cancelled`. A request with
 `auth_error` (any value; the Google callback adds `denied`, …) answers `error=access_denied`
 to the client before the session is read, so a cancelled account switch never authorizes
