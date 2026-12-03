@@ -3,8 +3,9 @@ import { useT } from "@evinvest/i18n/react";
 import { Badge, Button, ListRow } from "@evinvest/uikit";
 import { useState } from "react";
 
+import type { AuthError } from "../../../shared/api/auth-api";
 import { useElement } from "../../../shared/element/element-context";
-import { connectGithub, removeGithub, type SignInMethods } from "../api/methods-api";
+import { connectGithub, removeGithub, withdrawConsent, type ConsentSummary, type SignInMethods } from "../api/methods-api";
 import { passkeysSupported } from "../../../shared/lib/webauthn";
 import { reauthMethods } from "../model/reauth";
 import { useReauthGate } from "../model/use-reauth-gate";
@@ -33,6 +34,17 @@ export function GithubConnection({ methods, onChanged }: { methods: SignInMethod
   const { api } = useElement();
   const gate = useReauthGate(onChanged);
   const [removing, setRemoving] = useState(false);
+  const [withdrawing, setWithdrawing] = useState(false);
+  const [withdrawError, setWithdrawError] = useState<AuthError | null>(null);
+  const consents = methods.consents.filter((c) => c.provider === "github");
+  const withdraw = async (consent: ConsentSummary) => {
+    setWithdrawing(true);
+    setWithdrawError(null);
+    const answer = await withdrawConsent(api, consent);
+    setWithdrawing(false);
+    if (answer.ok) onChanged();
+    else setWithdrawError(answer.error);
+  };
   const locked = gate.busy || gate.stage !== "idle";
   const connection = methods.github;
 
@@ -82,6 +94,13 @@ export function GithubConnection({ methods, onChanged }: { methods: SignInMethod
           </Button>
         )}
       </li>
+      {consents.map((consent) => (
+        <ListRow key={consent.clientId} label={consent.name} description={t("auth.github.consented", "You let this app use your GitHub account")}>
+          <Button variant="outline" size="sm" disabled={withdrawing} onClick={() => void withdraw(consent)}>
+            {t("auth.github.withdraw", "Withdraw")}
+          </Button>
+        </ListRow>
+      ))}
       {removing && (
         <li className="flex list-none flex-col gap-3 pb-3">
           <p className="m-0 text-xs text-ink-soft">{t("auth.github.removeSub", "Remove GitHub from this account? Apps using it lose access.")}</p>
@@ -107,9 +126,9 @@ export function GithubConnection({ methods, onChanged }: { methods: SignInMethod
           <ReauthMethods methods={confirmWith} onConfirmed={gate.confirmed} />
         </ReauthStep>
       )}
-      {(gate.error || returned) && (
+      {(gate.error || withdrawError || returned) && (
         <li role="alert" className="list-none py-3 text-xs text-accent-error">
-          {gate.error ? refusal(t, gate.error) : returned && returnedMessage(t, returned)}
+          {gate.error ? refusal(t, gate.error) : withdrawError ? refusal(t, withdrawError) : returned && returnedMessage(t, returned)}
         </li>
       )}
     </>

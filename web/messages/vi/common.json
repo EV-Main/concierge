@@ -247,6 +247,10 @@
     "en": "Connect",
     "t": "Kết nối"
   },
+  "auth.github.consented": {
+    "en": "You let this app use your GitHub account",
+    "t": "Bạn đã cho phép ứng dụng này dùng tài khoản GitHub của bạn"
+  },
   "auth.github.err.failed": {
     "en": "Connecting GitHub failed. Try again.",
     "t": "Kết nối GitHub không thành công. Hãy thử lại."
@@ -302,6 +306,10 @@
   "auth.github.usedBy": {
     "en": "Used by: {apps}",
     "t": "Được dùng bởi: {apps}"
+  },
+  "auth.github.withdraw": {
+    "en": "Withdraw",
+    "t": "Thu hồi"
   },
   "auth.method.code": {
     "en": "Email code",

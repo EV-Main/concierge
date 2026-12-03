@@ -247,6 +247,10 @@
     "en": "Connect",
     "t": "Verbinden"
   },
+  "auth.github.consented": {
+    "en": "You let this app use your GitHub account",
+    "t": "Sie haben dieser App erlaubt, Ihr GitHub-Konto zu nutzen"
+  },
   "auth.github.err.failed": {
     "en": "Connecting GitHub failed. Try again.",
     "t": "Die Verbindung zu GitHub ist fehlgeschlagen. Versuchen Sie es erneut."
@@ -302,6 +306,10 @@
   "auth.github.usedBy": {
     "en": "Used by: {apps}",
     "t": "Verwendet von: {apps}"
+  },
+  "auth.github.withdraw": {
+    "en": "Withdraw",
+    "t": "Widerrufen"
   },
   "auth.method.code": {
     "en": "Email code",

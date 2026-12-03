@@ -20,6 +20,13 @@ export interface Connection {
   usedBy: string[];
 }
 
+/** An app the person let use a connection of theirs (concierge's consent page). */
+export interface ConsentSummary {
+  provider: string;
+  clientId: string;
+  name: string;
+}
+
 export interface SignInMethods {
   email: string;
   emailVerified: boolean;
@@ -28,6 +35,7 @@ export interface SignInMethods {
   providers: string[];
   passkeys: PasskeySummary[];
   github: Connection | null;
+  consents: ConsentSummary[];
   githubInstallUrl: string | null;
 }
 
@@ -43,6 +51,14 @@ function parseConnection(raw: unknown): (Connection & { provider: string }) | nu
   if (state !== "linked" && state !== "active" && state !== "broken") return null;
   if (reason !== null && reason !== "revoked" && reason !== "expired") return null;
   return { provider, login, displayName, state, brokenReason: reason, usedBy };
+}
+
+function parseConsent(raw: unknown): ConsentSummary | null {
+  if (!isRecord(raw)) return null;
+  const provider = str(raw, "provider");
+  const clientId = str(raw, "clientId");
+  const name = str(raw, "name");
+  return provider !== null && clientId !== null && name !== null ? { provider, clientId, name } : null;
 }
 
 function parsePasskey(raw: unknown): PasskeySummary | null {
@@ -61,10 +77,11 @@ function parseMethods(raw: unknown): SignInMethods | null {
   const providers = listOf(raw["providers"], (p) => (typeof p === "string" ? p : null));
   const passkeys = listOf(raw["passkeys"], parsePasskey);
   const connections = listOf(raw["connections"], parseConnection);
+  const consents = listOf(raw["consents"], parseConsent);
   const githubInstallUrl = optionalStr(raw, "githubInstallUrl");
-  if (email === null || emailVerified === null || username === undefined || password === null || !providers || !passkeys || !connections || githubInstallUrl === undefined) return null;
+  if (email === null || emailVerified === null || username === undefined || password === null || !providers || !passkeys || !connections || !consents || githubInstallUrl === undefined) return null;
   const github = connections.find((c) => c.provider === "github") ?? null;
-  return { email, emailVerified, username, password, providers, passkeys, github, githubInstallUrl };
+  return { email, emailVerified, username, password, providers, passkeys, github, consents, githubInstallUrl };
 }
 
 export const readMethods = (api: AuthApi) => api.get("/methods", parseMethods);
@@ -88,6 +105,10 @@ export const connectGithub = (api: AuthApi) =>
   api.send("POST", "/connections/connect", { provider: "github" }, (raw) => (isRecord(raw) ? str(raw, "url") : null), true);
 
 export const removeGithub = (api: AuthApi) => api.send("POST", "/connections/remove", { provider: "github" }, anyBody, true);
+
+/** The app loses the connection at once. */
+export const withdrawConsent = (api: AuthApi, consent: ConsentSummary) =>
+  api.send("POST", "/connections/consent/withdraw", { clientId: consent.clientId, provider: consent.provider }, anyBody, true);
 
 export const removePasskey = (api: AuthApi, credentialId: string) => api.send("POST", "/passkey/remove", { credentialId }, anyBody, true);
 
