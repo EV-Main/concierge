@@ -29,8 +29,9 @@ service ConnectionService {
   rpc ListConnections(ListConnectionsRequest) returns (ListConnectionsResponse);
 
   // A fresh access token to act on the provider AS the user. Never a refresh token.
-  // FAILED_PRECONDITION `not_consented: <url>`: an account not served, through a client that
-  //   may ask its consent. Send the person to <url> + `&return_to=<absolute url>`.
+  // FAILED_PRECONDITION `not_consented: URL`: an account not served, through a client that
+  //   may ask its consent. Send the person to that URL with `&return_to=` and an absolute URL
+  //   appended.
   // NOT_FOUND `not_connected`: no connection (or a user the service does not serve).
   // FAILED_PRECONDITION `not_authorized`: the identity signs in but carries no grant yet.
   // FAILED_PRECONDITION `connection_broken: <revoked|expired>`: the grant is gone.
