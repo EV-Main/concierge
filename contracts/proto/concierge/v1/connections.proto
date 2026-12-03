@@ -10,13 +10,15 @@ package concierge.v1;
 // CALLER. A relying party's client credential, as on ScopeEvents: metadata
 // `x-ev-client-id: <client_id>` + `authorization: Bearer <client_secret>`. An unknown,
 // disabled or secretless client and a wrong secret are one UNAUTHENTICATED. The bridge
-// token, and a client whose registry row does not list the provider
-// (`rp_clients.staff_connection_providers`), are PERMISSION_DENIED. Mounted outside the
-// user auth layer, on BIND and on the bridge TLS listener.
+// token, and a client whose registry row lists the provider neither for staff
+// (`rp_clients.staff_connection_providers`) nor with consent (`consent_connection_providers`),
+// are PERMISSION_DENIED. Mounted outside the user auth layer, on BIND and on the bridge TLS
+// listener.
 //
-// WHOSE. Only an account whose PERSISTED seat is operator, admin or owner (never emergency
-// access) and whose status is active is served: for anyone else the reads answer empty and
-// GetConnectionToken NOT_FOUND, so the service tells a client nothing about other accounts.
+// WHOSE. An active account whose PERSISTED seat is operator, admin or owner (never emergency
+// access), for the staff providers; an active account that consented to this client on the
+// consent page, for the consent providers. For anyone else the reads answer empty and
+// GetConnectionToken refuses alike, so the service tells a client nothing about other accounts.
 //
 // STALENESS. Nothing here listens to GitHub. A grant revoked on GitHub is found when a
 // token is next refreshed (or on `force_refresh`); a refresh token past its lapse reads
@@ -27,17 +29,20 @@ service ConnectionService {
   rpc ListConnections(ListConnectionsRequest) returns (ListConnectionsResponse);
 
   // A fresh access token to act on the provider AS the user. Never a refresh token.
+  // FAILED_PRECONDITION `not_consented: <url>`: an account not served, through a client that
+  //   may ask its consent. Send the person to <url> + `&return_to=<absolute url>`.
   // NOT_FOUND `not_connected`: no connection (or a user the service does not serve).
   // FAILED_PRECONDITION `not_authorized`: the identity signs in but carries no grant yet.
   // FAILED_PRECONDITION `connection_broken: <revoked|expired>`: the grant is gone.
   // UNAVAILABLE: the provider could not be reached; nothing changed.
-  // Each refusal means the same thing to the person: reconnect on the account page.
+  // Every other refusal means the same thing to the person: reconnect on the account page.
   rpc GetConnectionToken(GetConnectionTokenRequest) returns (ConnectionToken);
 
   // Every change of a connection the client could list, as a full snapshot. Same
   // mechanics as PullScopeEvents: rows with `position > after_position`, oldest first,
   // `limit` 0 ⇒ 100, clamped to 500; nothing is ever deleted; `next_position` is the
-  // maximum position scanned. Filtered by provider and by the user's seat AT READ TIME.
+  // maximum position scanned. Filtered by provider, the user's seat and their consent AT READ
+  // TIME. Consenting delivers the connection as it stands; withdrawing delivers REMOVED.
   rpc PullConnectionEvents(PullConnectionEventsRequest) returns (PullConnectionEventsResponse);
 }
 
@@ -53,7 +58,7 @@ enum ConnectionState {
   CONNECTION_STATE_ACTIVE = 2;
   // The grant was revoked or lapsed: `broken_reason` says which.
   CONNECTION_STATE_BROKEN = 3;
-  // Only on an event: the person removed the connection.
+  // Only on an event: the person removed the connection, or withdrew this client's consent.
   CONNECTION_STATE_REMOVED = 4;
 }
 

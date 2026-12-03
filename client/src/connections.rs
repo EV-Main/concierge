@@ -1,7 +1,8 @@
 //! An account's connections to outside platforms, brokered by concierge to this client's
 //! backend (`ConnectionService`; docs/CONNECTIONS.md of concierge). The client's registry
-//! row must list the provider, and only accounts in a staff seat are served: anyone else
-//! reads as having no connection.
+//! row must list the provider; an account in a staff seat is served by the staff rule, any
+//! other only once it consented to this client on concierge's consent page
+//! ([`ConnectionUnusable::NotConsented`]). An account not served reads as having no connection.
 //!
 //! - [`connection_token`](ConciergeClient::connection_token) — an access token to act on
 //!   the provider AS the user. On the provider refusing it, ask again once with
@@ -39,10 +40,14 @@ impl std::fmt::Debug for ConnectionToken {
 	}
 }
 
-/// Why there is no token to act with. Every arm means the same to the person: connect (or
-/// reconnect) the provider on their concierge account page.
+/// Why there is no token to act with. Every arm but [`Self::NotConsented`] means the same to
+/// the person: connect (or reconnect) the provider on their concierge account page.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConnectionUnusable {
+	/// The account has not consented to this client using the connection (or is not served at
+	/// all). Send the person to `consent_url` with `&return_to=<absolute URL to come back to>`
+	/// appended; the page signs them in first when needed.
+	NotConsented { consent_url: String },
 	/// No connection, or an account this client is not brokered.
 	NotConnected,
 	/// The identity signs in but grants nothing yet.
@@ -71,6 +76,9 @@ impl ConciergeClient {
 			Err(status) => {
 				return match (status.code(), status.message()) {
 					(Code::NotFound, "not_connected") => Ok(Err(ConnectionUnusable::NotConnected)),
+					(Code::FailedPrecondition, message) if message.starts_with("not_consented: ") => Ok(Err(ConnectionUnusable::NotConsented {
+						consent_url: message.trim_start_matches("not_consented: ").to_owned(),
+					})),
 					(Code::FailedPrecondition, "not_authorized") => Ok(Err(ConnectionUnusable::NotAuthorized)),
 					(Code::FailedPrecondition, message) if message.starts_with("connection_broken: ") => Ok(Err(ConnectionUnusable::Broken {
 						reason: message.trim_start_matches("connection_broken: ").to_owned(),
