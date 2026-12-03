@@ -8,7 +8,7 @@
 //!
 //! The service is a seam like `ScopeInboxService`: outside the user auth layer, opened by a
 //! client credential (`service_caller`) whose registry row lists the provider, and only for
-//! accounts in a staff seat (`ConnectionRepository::serves`).
+//! accounts in a staff seat or that consented to the client (`ConnectionRepository::served`).
 //!
 //! `Result<_, Status>` is tonic's mandated handler signature; `Status` is a large type
 //! we don't control, so the large-err lint does not apply in this module.
@@ -29,7 +29,7 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use crate::{
-	ports::{BrokenReason, ConnectionEventRow, ConnectionRepository, ConnectionRow, ConnectionState, LinkOutcome, NewGrant, Removal, SealedGrant},
+	ports::{BrokenReason, ClientProviders, ConnectionEventRow, ConnectionRepository, ConnectionRow, ConnectionState, LinkOutcome, NewGrant, Removal, SealedGrant},
 	seal::SealKey,
 	service_caller::{ServiceCaller, ServiceCallers},
 	support::{domain_to_status, filtered_page},
@@ -243,14 +243,21 @@ pub struct Connections {
 	store: Arc<dyn ConnectionRepository>,
 	/// `None` ⇒ GitHub is not configured: listing works, no token is handed out.
 	custody: Option<Arc<Custody>>,
+	/// Where the consent page is (`PUBLIC_ORIGIN`).
+	public_origin: String,
 }
 impl Connections {
-	pub fn new(callers: ServiceCallers, store: Arc<dyn ConnectionRepository>, custody: Option<Arc<Custody>>) -> Self {
-		Self { callers, store, custody }
+	pub fn new(callers: ServiceCallers, store: Arc<dyn ConnectionRepository>, custody: Option<Arc<Custody>>, public_origin: String) -> Self {
+		Self {
+			callers,
+			store,
+			custody,
+			public_origin,
+		}
 	}
 
-	/// The providers the calling client may be brokered; refused when none.
-	async fn providers<T>(&self, request: &Request<T>) -> Result<Vec<String>, Status> {
+	/// The calling client and what it may be brokered; refused when nothing.
+	async fn client<T>(&self, request: &Request<T>) -> Result<(String, ClientProviders), Status> {
 		let client = match self.callers.authenticate(request, SEAM).await? {
 			ServiceCaller::Client(client) => client,
 			ServiceCaller::Bridge => return Err(Status::permission_denied("the money plane is brokered no connection")),
@@ -259,16 +266,16 @@ impl Connections {
 			return Err(Status::failed_precondition("the scope is closed"));
 		}
 		let providers = self.store.client_providers(&client.client_id).await.map_err(domain_to_status)?;
-		if providers.is_empty() {
+		if providers.staff.is_empty() && providers.consent.is_empty() {
 			return Err(Status::permission_denied("this client is brokered no connection"));
 		}
-		Ok(providers)
+		Ok((client.client_id, providers))
 	}
 
-	/// The account, when the service serves it.
-	async fn served(&self, user_id: &str) -> Result<Option<UserId>, Status> {
+	/// The account and the providers `client_id` is brokered for it now.
+	async fn served(&self, user_id: &str, client_id: &str) -> Result<(UserId, Vec<String>), Status> {
 		let user = UserId::from_raw(Uuid::parse_str(user_id).map_err(|_| Status::invalid_argument("user_id must be a concierge user id"))?);
-		Ok(self.store.serves(user).await.map_err(domain_to_status)?.then_some(user))
+		Ok((user, self.store.served(user, client_id).await.map_err(domain_to_status)?))
 	}
 }
 
@@ -294,7 +301,7 @@ fn binding(provider: Provider, subject: &str, user: UserId, slot: &str) -> Vec<u
 fn wire_provider(provider: Provider) -> proto::ConnectionProvider {
 	match provider {
 		Provider::Github => proto::ConnectionProvider::Github,
-		Provider::Google => unreachable!("no client is brokered google (rp_clients_staff_connection_providers)"),
+		Provider::Google => unreachable!("no client is brokered google (rp_clients_staff_connection_providers, rp_clients_consent_connection_providers)"),
 	}
 }
 
@@ -353,10 +360,8 @@ fn wire_event(e: ConnectionEventRow) -> proto::ConnectionEvent {
 #[tonic::async_trait]
 impl ConnectionService for Connections {
 	async fn list_connections(&self, request: Request<ListConnectionsRequest>) -> Result<Response<ListConnectionsResponse>, Status> {
-		let providers = self.providers(&request).await?;
-		let Some(user) = self.served(&request.get_ref().user_id).await? else {
-			return Ok(Response::new(ListConnectionsResponse::default()));
-		};
+		let (client_id, _) = self.client(&request).await?;
+		let (user, providers) = self.served(&request.get_ref().user_id, &client_id).await?;
 		let now = now_secs();
 		let connections = self
 			.store
@@ -371,18 +376,28 @@ impl ConnectionService for Connections {
 	}
 
 	async fn get_connection_token(&self, request: Request<GetConnectionTokenRequest>) -> Result<Response<ConnectionToken>, Status> {
-		let providers = self.providers(&request).await?;
+		let (client_id, may) = self.client(&request).await?;
 		let req = request.get_ref();
 		let provider = match proto::ConnectionProvider::try_from(req.provider) {
 			Ok(proto::ConnectionProvider::Github) => Provider::Github,
 			_ => return Err(Status::invalid_argument("provider must be named")),
 		};
-		if !providers.iter().any(|p| p == provider.as_str()) {
+		let listed = |list: &[String]| list.iter().any(|p| p == provider.as_str());
+		if !listed(&may.staff) && !listed(&may.consent) {
 			return Err(Status::permission_denied("this client is not brokered that provider"));
 		}
-		let Some(user) = self.served(&req.user_id).await? else {
-			return Err(Status::not_found("not_connected"));
-		};
+		let (user, served) = self.served(&req.user_id, &client_id).await?;
+		if !listed(&served) {
+			// The same answer for every account not served, so it tells nothing about them.
+			return Err(match listed(&may.consent) {
+				true => Status::failed_precondition(format!(
+					"not_consented: {}/api/auth/connections/consent?client_id={client_id}&provider={}",
+					self.public_origin,
+					provider.as_str()
+				)),
+				false => Status::not_found("not_connected"),
+			});
+		}
 		let Some(custody) = &self.custody else {
 			return Err(Status::unavailable("the provider is not configured"));
 		};
@@ -400,13 +415,13 @@ impl ConnectionService for Connections {
 	}
 
 	async fn pull_connection_events(&self, request: Request<PullConnectionEventsRequest>) -> Result<Response<PullConnectionEventsResponse>, Status> {
-		let providers = self.providers(&request).await?;
+		let (client_id, _) = self.client(&request).await?;
 		let req = request.into_inner();
 		let limit = match req.limit {
 			0 => DEFAULT_LIMIT,
 			n => i64::from(n).min(MAX_LIMIT),
 		};
-		let scanned = self.store.events(req.after_position, MAX_SCAN, &providers).await.map_err(domain_to_status)?;
+		let scanned = self.store.events(req.after_position, MAX_SCAN, &client_id).await.map_err(domain_to_status)?;
 		let (events, next_position) = filtered_page(scanned.into_iter().map(|e| (e.position, e.visible, e)), req.after_position, limit as usize);
 		Ok(Response::new(PullConnectionEventsResponse {
 			events: events.into_iter().map(wire_event).collect(),

@@ -1,6 +1,7 @@
 //! Postgres adapter for connections: the grant columns of `user_identities` (migration
-//! 0052), `rp_clients.staff_connection_providers` and the `connection_events` stream the
-//! table's trigger writes. Tokens arrive and leave sealed; nothing here can read one.
+//! 0052), the registry's `rp_clients.{staff,consent}_connection_providers`, the accounts'
+//! `connection_consents` (0053) and the `connection_events` stream their triggers write.
+//! Tokens arrive and leave sealed; nothing here can read one.
 
 use async_trait::async_trait;
 use domain::{auth::Provider, error::DomainError, users::UserId};
@@ -9,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{
 	infrastructure::users::lock,
-	ports::{BrokenReason, ConnectionEventRow, ConnectionRepository, ConnectionRow, ConnectionState, LinkOutcome, NewGrant, Removal, SealedGrant},
+	ports::{BrokenReason, ClientProviders, ConnectionEventRow, ConnectionRepository, ConnectionRow, ConnectionState, Consent, LinkOutcome, NewGrant, Removal, SealedGrant},
 };
 
 const COLUMNS: &str = "user_id, provider, subject, login, display_name, state, broken_reason, linked_at, verified_at, access_sealed, access_expires_at, refresh_sealed, refresh_expires_at";
@@ -260,12 +261,13 @@ impl ConnectionRepository for PgConnections {
 		Ok(Removal::Removed(Box::new(row)))
 	}
 
-	async fn client_providers(&self, client_id: &str) -> Result<Vec<String>, DomainError> {
-		sqlx::query_scalar::<_, Vec<String>>("SELECT staff_connection_providers FROM rp_clients WHERE client_id = $1")
+	async fn client_providers(&self, client_id: &str) -> Result<ClientProviders, DomainError> {
+		let (staff, consent) = sqlx::query_as::<_, (Vec<String>, Vec<String>)>("SELECT staff_connection_providers, consent_connection_providers FROM rp_clients WHERE client_id = $1")
 			.bind(client_id)
 			.fetch_one(&self.pool)
 			.await
-			.map_err(repo_err)
+			.map_err(repo_err)?;
+		Ok(ClientProviders { staff, consent })
 	}
 
 	async fn used_by(&self, provider: Provider) -> Result<Vec<String>, DomainError> {
@@ -280,15 +282,71 @@ impl ConnectionRepository for PgConnections {
 		.map_err(repo_err)
 	}
 
-	async fn serves(&self, user: UserId) -> Result<bool, DomainError> {
-		sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND status = 'active' AND role <> 'investor')")
-			.bind(user.raw())
-			.fetch_one(&self.pool)
-			.await
-			.map_err(repo_err)
+	async fn served(&self, user: UserId, client_id: &str) -> Result<Vec<String>, DomainError> {
+		sqlx::query_scalar(
+			"SELECT DISTINCT p FROM users u JOIN rp_clients c ON c.client_id = $2,
+			     LATERAL (SELECT unnest(c.staff_connection_providers) WHERE u.role <> 'investor'
+			              UNION ALL
+			              SELECT k.provider FROM connection_consents k WHERE k.user_id = u.id AND k.client_id = c.client_id AND k.provider = ANY (c.consent_connection_providers)) AS s (p)
+			 WHERE u.id = $1 AND u.status = 'active'
+			 ORDER BY p",
+		)
+		.bind(user.raw())
+		.bind(client_id)
+		.fetch_all(&self.pool)
+		.await
+		.map_err(repo_err)
 	}
 
-	async fn events(&self, after: i64, scan: i64, providers: &[String]) -> Result<Vec<ConnectionEventRow>, DomainError> {
+	async fn consentable(&self, client_id: &str, provider: Provider) -> Result<Option<String>, DomainError> {
+		sqlx::query_scalar(
+			"SELECT t.display_name FROM rp_clients c JOIN tenants t ON t.id = c.tenant_id
+			 WHERE c.client_id = $1 AND $2 = ANY (c.consent_connection_providers) AND c.disabled_at IS NULL AND t.state <> 'closed'",
+		)
+		.bind(client_id)
+		.bind(provider.as_str())
+		.fetch_optional(&self.pool)
+		.await
+		.map_err(repo_err)
+	}
+
+	async fn consents(&self, user: UserId) -> Result<Vec<Consent>, DomainError> {
+		let rows = sqlx::query_as::<_, (String, String, String)>(
+			"SELECT k.provider, k.client_id, t.display_name FROM connection_consents k
+			 JOIN rp_clients c ON c.client_id = k.client_id JOIN tenants t ON t.id = c.tenant_id
+			 WHERE k.user_id = $1 ORDER BY t.display_name, k.provider",
+		)
+		.bind(user.raw())
+		.fetch_all(&self.pool)
+		.await
+		.map_err(repo_err)?;
+		Ok(rows.into_iter().map(|(provider, client_id, name)| Consent { provider, client_id, name }).collect())
+	}
+
+	async fn consent(&self, user: UserId, client_id: &str, provider: Provider, now: i64) -> Result<(), DomainError> {
+		sqlx::query("INSERT INTO connection_consents (user_id, client_id, provider, granted_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING")
+			.bind(user.raw())
+			.bind(client_id)
+			.bind(provider.as_str())
+			.bind(now)
+			.execute(&self.pool)
+			.await
+			.map_err(repo_err)?;
+		Ok(())
+	}
+
+	async fn withdraw(&self, user: UserId, client_id: &str, provider: Provider) -> Result<bool, DomainError> {
+		let gone = sqlx::query("DELETE FROM connection_consents WHERE user_id = $1 AND client_id = $2 AND provider = $3")
+			.bind(user.raw())
+			.bind(client_id)
+			.bind(provider.as_str())
+			.execute(&self.pool)
+			.await
+			.map_err(repo_err)?;
+		Ok(gone.rows_affected() == 1)
+	}
+
+	async fn events(&self, after: i64, scan: i64, client_id: &str) -> Result<Vec<ConnectionEventRow>, DomainError> {
 		#[derive(sqlx::FromRow)]
 		struct EventRow {
 			position: i64,
@@ -307,14 +365,23 @@ impl ConnectionRepository for PgConnections {
 			lapses_at: Option<i64>,
 			occurred_at: i64,
 		}
+		// A row meant for one client is hidden where the staff rule serves the account anyway: a
+		// withdrawn consent does not take away what the seat gives.
 		let rows = sqlx::query_as::<_, EventRow>(
-			"SELECT e.position, (e.provider = ANY ($2) AND u.role <> 'investor') AS visible, e.event_id, e.user_id, e.auth_subject, e.provider, e.subject,
+			"SELECT e.position,
+			        CASE WHEN e.client_id IS NULL
+			             THEN by_seat OR (e.provider = ANY (c.consent_connection_providers)
+			                  AND EXISTS (SELECT 1 FROM connection_consents k WHERE k.user_id = e.user_id AND k.client_id = c.client_id AND k.provider = e.provider))
+			             ELSE e.client_id = c.client_id AND NOT by_seat
+			        END AS visible,
+			        e.event_id, e.user_id, e.auth_subject, e.provider, e.subject,
 			        e.login, e.display_name, e.state, e.broken_reason, e.linked_at, e.verified_at, e.lapses_at, e.occurred_at
-			 FROM connection_events e JOIN users u ON u.id = e.user_id
+			 FROM connection_events e JOIN users u ON u.id = e.user_id JOIN rp_clients c ON c.client_id = $2,
+			      LATERAL (SELECT e.provider = ANY (c.staff_connection_providers) AND u.role <> 'investor') AS s (by_seat)
 			 WHERE e.position > $1 ORDER BY e.position LIMIT $3",
 		)
 		.bind(after)
-		.bind(providers)
+		.bind(client_id)
 		.bind(scan)
 		.fetch_all(&self.pool)
 		.await

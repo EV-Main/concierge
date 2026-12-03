@@ -4,7 +4,10 @@
 
 use std::sync::Arc;
 
-use axum::http::{Method, StatusCode, header};
+use axum::{
+	body::Body,
+	http::{Method, Request, StatusCode, header},
+};
 use concierge::{
 	connections::Connections,
 	infrastructure::{connections::PgConnections, relying_parties::PgRelyingParties, users::PgUsers},
@@ -22,7 +25,8 @@ use evconcierge_contracts::concierge::v1::{
 	connection_service_server::ConnectionService,
 };
 use serde_json::{Value, json};
-use tonic::{Code, Request, Status};
+use tonic::{Code, Status};
+use tower::ServiceExt;
 use uuid::Uuid;
 
 use crate::common::{
@@ -35,6 +39,8 @@ const TEDI_SECRET: &str = "tedi-secret-0123456789-0123456789-0123";
 const SA_SECRET: &str = "sa-secret-0123456789-0123456789-012345";
 const BRIDGE: &str = "connections-bridge-token";
 
+const CONSENT: &str = "/auth/connections/consent";
+
 #[derive(Clone, Copy)]
 enum As {
 	Tedi,
@@ -43,8 +49,8 @@ enum As {
 	WrongSecret,
 }
 
-fn request<T>(message: T, caller: As) -> Request<T> {
-	let mut request = Request::new(message);
+fn request<T>(message: T, caller: As) -> tonic::Request<T> {
+	let mut request = tonic::Request::new(message);
 	let (client, secret) = match caller {
 		As::Tedi => (Some("tedi"), TEDI_SECRET),
 		As::Sa => (Some("sa"), SA_SECRET),
@@ -171,7 +177,7 @@ async fn setup() -> Option<Fx> {
 	Some(Fx {
 		surface,
 		github,
-		service: Connections::new(callers, Arc::new(PgConnections::new(pool.clone())), Some(custody)),
+		service: Connections::new(callers, Arc::new(PgConnections::new(pool.clone())), Some(custody), ORIGIN.to_owned()),
 		users: Arc::new(PgUsers::new(pool)),
 	})
 }
@@ -278,7 +284,7 @@ async fn the_broker_serves_staff_through_a_client_listing_the_provider_only() {
 	let token = fx.token(staff, false, As::Tedi).await.expect("a staff account through tedi");
 	assert!(fx.github.honours(&token.access_token));
 
-	assert_eq!(fx.token(investor, false, As::Tedi).await.unwrap_err().code(), Code::NotFound);
+	assert_eq!(fx.token(investor, false, As::Tedi).await.unwrap_err().message(), not_consented(), "an investor has not consented");
 	assert!(fx.list(investor, As::Tedi).await.unwrap().is_empty(), "an investor reads as nobody");
 	for (caller, code) in [(As::Sa, Code::PermissionDenied), (As::Bridge, Code::PermissionDenied), (As::WrongSecret, Code::Unauthenticated)] {
 		assert_eq!(fx.token(staff, false, caller).await.unwrap_err().code(), code);
@@ -292,8 +298,8 @@ async fn the_broker_serves_staff_through_a_client_listing_the_provider_only() {
 		.await
 		.unwrap();
 	assert_eq!(
-		fx.token(staff, false, As::Tedi).await.unwrap_err().code(),
-		Code::NotFound,
+		fx.token(staff, false, As::Tedi).await.unwrap_err().message(),
+		not_consented(),
 		"a held account loses brokered access at once"
 	);
 	assert!(fx.list(staff, As::Tedi).await.unwrap().is_empty());
@@ -518,4 +524,168 @@ async fn the_stream_carries_what_the_client_may_see_at_read_time() {
 	fx.users.set_role(investor_id, Role::Operator).await.unwrap();
 	let page = fx.pull(0, 0, As::Tedi).await.unwrap();
 	assert!(page.events.iter().any(|e| e.user_id == investor_id.to_string()), "the seat is read at read time");
+}
+
+fn consent_query(client: &str, return_to: &str) -> String {
+	form_urlencoded::Serializer::new(String::new())
+		.append_pair("client_id", client)
+		.append_pair("provider", "github")
+		.append_pair("return_to", return_to)
+		.finish()
+}
+
+/// `(status, Location, html)` of a page request as the browser makes it.
+async fn page(fx: &Fx, request: axum::http::request::Builder, body: Body, browser: &mut Browser) -> (StatusCode, Option<String>, String) {
+	let request = match browser.cookies.is_empty() {
+		true => request,
+		false => request.header(header::COOKIE, browser.header()),
+	};
+	let response = fx.surface.router.clone().oneshot(request.body(body).unwrap()).await.unwrap();
+	browser.absorb(response.headers());
+	let status = response.status();
+	let location = response.headers().get(header::LOCATION).map(|v| v.to_str().unwrap().to_owned());
+	let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+	(status, location, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+async fn consent_page(fx: &Fx, client: &str, return_to: &str, browser: &mut Browser) -> (StatusCode, Option<String>, String) {
+	page(fx, Request::builder().uri(format!("{CONSENT}?{}", consent_query(client, return_to))), Body::empty(), browser).await
+}
+
+fn hidden(html: &str, name: &str) -> String {
+	let marker = format!("name=\"{name}\" value=\"");
+	let start = html.find(&marker).unwrap_or_else(|| panic!("no hidden {name} in {html}")) + marker.len();
+	html[start..].split('"').next().unwrap().to_owned()
+}
+
+/// Open the consent page and press its button.
+async fn consent(fx: &Fx, return_to: &str, browser: &mut Browser) -> (StatusCode, Option<String>, String) {
+	let (status, _, html) = consent_page(fx, "tedi", return_to, browser).await;
+	assert_eq!(status, StatusCode::OK, "{html}");
+	let form = form_urlencoded::Serializer::new(String::new())
+		.append_pair("csrf", &hidden(&html, "csrf"))
+		.append_pair("client_id", &hidden(&html, "client_id"))
+		.append_pair("provider", &hidden(&html, "provider"))
+		.append_pair("return_to", &hidden(&html, "return_to"))
+		.finish();
+	let request = Request::builder()
+		.method(Method::POST)
+		.uri(CONSENT)
+		.header(header::ORIGIN, ORIGIN)
+		.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+	page(fx, request, Body::from(form), browser).await
+}
+
+fn tasks() -> String {
+	format!("{ORIGIN}/team/tasks")
+}
+
+fn not_consented() -> String {
+	format!("not_consented: {ORIGIN}/api/auth/connections/consent?client_id=tedi&provider=github")
+}
+
+#[tokio::test]
+async fn an_investor_is_brokered_once_they_consent_to_the_client_and_no_longer_once_they_withdraw() {
+	let fx = fixture!();
+	let person = person("consenting", true);
+	let mut browser = Browser::default();
+	fx.github_sign_in(&person, &mut browser).await;
+	let investor = fx.account_of(&person).await.unwrap();
+
+	let refused = fx.token(investor, false, As::Tedi).await.unwrap_err();
+	assert_eq!((refused.code(), refused.message()), (Code::FailedPrecondition, not_consented().as_str()));
+	assert!(fx.list(investor, As::Tedi).await.unwrap().is_empty());
+	let stranger = fx.token(UserId::from_raw(Uuid::new_v4()), false, As::Tedi).await.unwrap_err();
+	assert_eq!(stranger.message(), not_consented(), "an unknown account reads as any unserved one");
+	let before = fx.pull(0, 0, As::Tedi).await.unwrap().next_position;
+
+	let (status, location, _) = consent(&fx, &tasks(), &mut browser).await;
+	assert_eq!((status, location.as_deref()), (StatusCode::SEE_OTHER, Some(format!("{ORIGIN}/team/tasks").as_str())));
+	let token = fx.token(investor, false, As::Tedi).await.expect("consented");
+	assert!(fx.github.honours(&token.access_token));
+	assert_eq!(fx.list(investor, As::Tedi).await.unwrap().len(), 1);
+	assert_eq!(fx.token(investor, false, As::Sa).await.unwrap_err().code(), Code::PermissionDenied, "consent is per client");
+	let granted = fx.pull(before, 0, As::Tedi).await.unwrap();
+	let snapshot = granted.events.iter().find(|e| e.user_id == investor.to_string()).expect("the grant is on the stream");
+	assert_eq!(state(snapshot.connection.as_ref().unwrap()), ConnectionState::Active);
+
+	let methods = fx.methods(&mut browser).await;
+	assert_eq!(methods["consents"], json!([{ "provider": "github", "clientId": "tedi", "name": "Team tasks" }]));
+	let again = consent_page(&fx, "tedi", &tasks(), &mut browser).await;
+	assert_eq!(
+		(again.0, again.1.as_deref()),
+		(StatusCode::SEE_OTHER, Some(format!("{ORIGIN}/team/tasks").as_str())),
+		"already given: straight back"
+	);
+
+	let withdrawn = fx
+		.surface
+		.post("/auth/connections/consent/withdraw", ORIGIN, json!({ "clientId": "tedi", "provider": "github" }), &mut browser)
+		.await;
+	assert_eq!(withdrawn.status, StatusCode::OK, "{}", withdrawn.body);
+	assert_eq!(fx.token(investor, false, As::Tedi).await.unwrap_err().message(), not_consented(), "at once");
+	assert!(fx.list(investor, As::Tedi).await.unwrap().is_empty());
+	let page = fx.pull(granted.next_position, 0, As::Tedi).await.unwrap();
+	let last = page.events.iter().rfind(|e| e.user_id == investor.to_string()).expect("the withdrawal is on the stream");
+	assert_eq!(state(last.connection.as_ref().unwrap()), ConnectionState::Removed);
+	assert_eq!(fx.methods(&mut browser).await["consents"], json!([]));
+	let twice = fx
+		.surface
+		.post("/auth/connections/consent/withdraw", ORIGIN, json!({ "clientId": "tedi", "provider": "github" }), &mut browser)
+		.await;
+	assert_eq!((twice.status, twice.body["error"].as_str()), (StatusCode::NOT_FOUND, Some("not_consented")));
+}
+
+#[tokio::test]
+async fn the_consent_page_signs_in_first_and_asks_only_for_what_the_registry_allows() {
+	let fx = fixture!();
+	let mut anonymous = Browser::default();
+	let (status, location, _) = consent_page(&fx, "tedi", &tasks(), &mut anonymous).await;
+	assert!(status.is_redirection(), "{status}");
+	let back = form_urlencoded::Serializer::new(String::new())
+		.append_pair("returnTo", &format!("/api{CONSENT}?{}", consent_query("tedi", &tasks())))
+		.finish();
+	assert_eq!(location.unwrap(), format!("{ORIGIN}/api/auth/login?{back}"));
+
+	let mut browser = Browser::default();
+	fx.surface.sign_in_with_code(&address("asked"), &mut browser).await;
+	for (client, return_to) in [
+		("sa", tasks()),
+		("nobody", tasks()),
+		("tedi", "https://evil.example/".to_owned()),
+		("tedi", "/team/tasks".to_owned()),
+	] {
+		let (status, location, _) = consent_page(&fx, client, &return_to, &mut browser).await;
+		assert_eq!((status, location), (StatusCode::BAD_REQUEST, None), "{client} {return_to}");
+	}
+	let (status, _, html) = consent_page(&fx, "tedi", &tasks(), &mut browser).await;
+	assert_eq!(status, StatusCode::OK);
+	assert!(html.contains("Team tasks"), "{html}");
+
+	let forged = Request::builder()
+		.method(Method::POST)
+		.uri(CONSENT)
+		.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+	let body = format!("csrf=forged&{}", consent_query("tedi", &tasks()));
+	assert_eq!(page(&fx, forged, Body::from(body), &mut browser).await.0, StatusCode::FORBIDDEN);
+	let mine: i64 = sqlx::query_scalar("SELECT count(*) FROM connection_consents").fetch_one(fx.pool()).await.unwrap();
+	assert_eq!(mine, 0, "a forged press consents to nothing");
+}
+
+#[tokio::test]
+async fn staff_need_no_consent_and_a_staff_withdrawal_removes_nothing_from_the_stream() {
+	let fx = fixture!();
+	let person = person("staff-consent", true);
+	let mut browser = Browser::default();
+	fx.github_sign_in(&person, &mut browser).await;
+	let staff = fx.account_of(&person).await.unwrap();
+	fx.users.set_role(staff, Role::Operator).await.unwrap();
+	fx.token(staff, false, As::Tedi).await.expect("no click");
+	consent(&fx, &tasks(), &mut browser).await;
+	let before = fx.pull(0, 0, As::Tedi).await.unwrap().next_position;
+	fx.surface
+		.post("/auth/connections/consent/withdraw", ORIGIN, json!({ "clientId": "tedi", "provider": "github" }), &mut browser)
+		.await;
+	assert!(fx.pull(before, 0, As::Tedi).await.unwrap().events.is_empty(), "still served by the seat");
+	fx.token(staff, false, As::Tedi).await.expect("the seat still serves");
 }

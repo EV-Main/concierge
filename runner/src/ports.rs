@@ -921,15 +921,23 @@ pub trait ConnectionRepository: Send + Sync {
 	async fn mark_broken(&self, user: UserId, provider: Provider, reason: BrokenReason) -> Result<(), DomainError>;
 	/// Delete the connection unless nothing else would sign the account in.
 	async fn remove(&self, user: UserId, provider: Provider) -> Result<Removal, DomainError>;
-	/// `rp_clients.staff_connection_providers` of the client.
-	async fn client_providers(&self, client_id: &str) -> Result<Vec<String>, DomainError>;
-	/// The scopes whose clients may use `provider`'s connections, by display name.
+	/// What the registry lets the client be brokered.
+	async fn client_providers(&self, client_id: &str) -> Result<ClientProviders, DomainError>;
+	/// The scopes whose clients may use `provider`'s connections by the staff rule, by display name.
 	async fn used_by(&self, provider: Provider) -> Result<Vec<String>, DomainError>;
-	/// Whether the account is served by brokering: an active account in a staff seat.
-	async fn serves(&self, user: UserId) -> Result<bool, DomainError>;
-	/// At most `scan` stream rows past `after`, each marked visible when its provider is in
-	/// `providers` and its account holds a staff seat now.
-	async fn events(&self, after: i64, scan: i64, providers: &[String]) -> Result<Vec<ConnectionEventRow>, DomainError>;
+	/// The providers `client_id` is brokered for the account now: none unless it is active; the
+	/// client's staff providers for a staff seat, and its consent providers the account consented to.
+	async fn served(&self, user: UserId, client_id: &str) -> Result<Vec<String>, DomainError>;
+	/// At most `scan` stream rows past `after`, each marked visible when `client_id` may see it now.
+	async fn events(&self, after: i64, scan: i64, client_id: &str) -> Result<Vec<ConnectionEventRow>, DomainError>;
+	/// The display name of the scope whose client may ask the account's consent for `provider`:
+	/// `None` for a client that is unknown, disabled, of a closed scope or not listing it.
+	async fn consentable(&self, client_id: &str, provider: Provider) -> Result<Option<String>, DomainError>;
+	async fn consents(&self, user: UserId) -> Result<Vec<Consent>, DomainError>;
+	/// Idempotent.
+	async fn consent(&self, user: UserId, client_id: &str, provider: Provider, now: i64) -> Result<(), DomainError>;
+	/// `false`: there was nothing to withdraw.
+	async fn withdraw(&self, user: UserId, client_id: &str, provider: Provider) -> Result<bool, DomainError>;
 }
 
 /// The verdict of [`UserDirectoryRepository::set_role_outside_ownership`]. A refusal is
@@ -2017,6 +2025,20 @@ pub enum Removal {
 	NotConnected,
 	/// Nothing else signs the account in.
 	LastMethod,
+}
+
+/// `rp_clients.staff_connection_providers` and `consent_connection_providers`.
+pub struct ClientProviders {
+	pub staff: Vec<String>,
+	pub consent: Vec<String>,
+}
+
+/// An account's consent to a client using its connection of `provider`.
+pub struct Consent {
+	pub provider: String,
+	pub client_id: String,
+	/// The client's scope, by display name.
+	pub name: String,
 }
 
 /// One row of the connection stream, with whether the reading client may see it.

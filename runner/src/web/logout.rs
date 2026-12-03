@@ -195,7 +195,7 @@ fn confirm_page(w: &Words, csrf: &str, target: &str) -> String {
 
 /// `raw` as an absolute landing: a scope origin followed by one of that scope's return
 /// paths, byte for byte, or this origin followed by a path `safe_return_to` keeps.
-fn return_target(st: &super::Inner, raw: &str) -> Option<String> {
+pub(super) fn return_target(st: &super::Inner, raw: &str) -> Option<String> {
 	if !is_web_url(raw) {
 		return None;
 	}
@@ -206,7 +206,7 @@ fn return_target(st: &super::Inner, raw: &str) -> Option<String> {
 }
 
 /// The origin of a target [`return_target`] produced.
-fn origin_of(target: &str) -> &str {
+pub(super) fn origin_of(target: &str) -> &str {
 	let after_scheme = target.find("://").map_or(0, |i| i + 3);
 	target[after_scheme..].find('/').map_or(target, |i| &target[..after_scheme + i])
 }

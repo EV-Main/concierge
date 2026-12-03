@@ -343,6 +343,13 @@ pub async fn methods(State(st): State<WebState>, jar: CookieJar) -> Answered {
 		Ok(connections) => connections,
 		Err(refusal) => return Ok((jar, Err(refusal))),
 	};
+	let consents = match &st.connections {
+		Some(deps) => match deps.custody.store().consents(user.id()).await {
+			Ok(consents) => consents.into_iter().map(|c| json!({ "provider": c.provider, "clientId": c.client_id, "name": c.name })).collect(),
+			Err(e) => return Ok((jar, Err(internal("consents not read", e)))),
+		},
+		None => Vec::new(),
+	};
 	let answer = match st.credentials.methods(user.id()).await {
 		Ok(methods) => Ok(Json(json!({
 			"email": user.email().as_str(),
@@ -353,6 +360,7 @@ pub async fn methods(State(st): State<WebState>, jar: CookieJar) -> Answered {
 			"passkeys": methods.passkeys.iter().map(|p| json!({ "id": p.credential_id, "name": p.name, "createdAt": p.created_at, "lastUsedAt": p.last_used_at })).collect::<Vec<_>>(),
 			"secondFactor": second_factor,
 			"connections": connections,
+			"consents": consents,
 			"githubInstallUrl": st.connections.as_ref().and_then(|c| c.github_app_slug.as_ref()).map(|slug| format!("https://github.com/apps/{slug}/installations/new")),
 		}))),
 		Err(e) => Err(internal("sign-in methods not read", e)),

@@ -386,7 +386,7 @@ async fn run(config: config::AppConfig) -> Result<()> {
 	// A direction's own inbox, read by its backend with its client credential (D21).
 	let scope_inbox = concierge::scope_inbox::ScopeInbox::new(service_callers.clone(), notification_repo.clone(), users.clone(), client_tokens, notice_links.clone());
 	// An account's provider grants, brokered to staff tools by client credential.
-	let connections = concierge::connections::Connections::new(service_callers, connection_store, custody.clone());
+	let connections = concierge::connections::Connections::new(service_callers, connection_store, custody.clone(), config.public_origin.clone());
 
 	// Real SMTP when configured, else a logging no-op — the same "unconfigured ⇒
 	// silent no-op" contract the analytics/Sentry seams use. The whole emit → queue →
