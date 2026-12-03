@@ -1,6 +1,6 @@
 //! `GET /auth/gate`: Traefik's ForwardAuth asks it about every request to a staff-only
 //! page on the apex, and relays its answer — a pass naming the account, a sign-in, or a
-//! refusal.
+//! refusal. `GET /auth/gate/open` lets everyone through and names only a signed-in account.
 
 use axum::{
 	body::Body,
@@ -25,15 +25,26 @@ const PAGE: &str = "/team/tasks?view=mine";
 /// The request Traefik makes for `method uri` on the apex: the browser's cookies, the
 /// original request in `X-Forwarded-*`.
 async fn ask(fx: &Surface, method: &str, uri: &str, browser: &mut Browser) -> (StatusCode, HeaderMap) {
+	ask_at(fx, "/auth/gate", method, uri, None, browser).await
+}
+
+async fn ask_open(fx: &Surface, browser: &mut Browser) -> (StatusCode, HeaderMap) {
+	ask_at(fx, "/auth/gate/open", "GET", PAGE, None, browser).await
+}
+
+async fn ask_at(fx: &Surface, gate: &str, method: &str, uri: &str, authorization: Option<&str>, browser: &mut Browser) -> (StatusCode, HeaderMap) {
 	let mut request = Request::builder()
 		.method(Method::GET)
-		.uri("/auth/gate")
+		.uri(gate)
 		.header("x-forwarded-method", method)
 		.header("x-forwarded-proto", "https")
 		.header("x-forwarded-host", "evinvest.ltd")
 		.header("x-forwarded-uri", uri);
 	if !browser.cookies.is_empty() {
 		request = request.header(header::COOKIE, browser.header());
+	}
+	if let Some(authorization) = authorization {
+		request = request.header(header::AUTHORIZATION, authorization);
 	}
 	let response = fx.router.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
 	browser.absorb(response.headers());
@@ -117,4 +128,67 @@ async fn an_ended_session_is_closed_and_sent_to_sign_in() {
 		!ask(&fx, "GET", PAGE, &mut kept.clone()).await.0.is_success(),
 		"closed server-side, not only forgotten by this browser"
 	);
+}
+
+#[tokio::test]
+async fn the_open_gate_names_an_account_of_every_seat() {
+	let fx = fixture!();
+	for role in ["investor", "operator", "admin", "owner"] {
+		let (mut browser, id) = signed_in_as(&fx, role).await;
+		let (status, headers) = ask_open(&fx, &mut browser).await;
+		assert_eq!(status, StatusCode::NO_CONTENT, "{role}");
+		assert_eq!(headers["x-auth-user"], id.as_str(), "{role}");
+	}
+}
+
+#[tokio::test]
+async fn the_open_gate_lets_nobody_through_unnamed() {
+	let fx = fixture!();
+	let (status, headers) = ask_open(&fx, &mut Browser::default()).await;
+	assert_eq!(status, StatusCode::NO_CONTENT, "never a sign-in");
+	assert!(!headers.contains_key("x-auth-user"));
+	assert!(!headers.contains_key(header::LOCATION));
+
+	let (mut browser, id) = signed_in_as(&fx, "investor").await;
+	sqlx::query("UPDATE users SET token_version = token_version + 1 WHERE id = $1::uuid")
+		.bind(&id)
+		.execute(&fx.db.pool)
+		.await
+		.unwrap();
+	let (status, headers) = ask_open(&fx, &mut browser).await;
+	assert_eq!(status, StatusCode::NO_CONTENT);
+	assert!(!headers.contains_key("x-auth-user"), "an ended session names nobody");
+	assert!(clears_the_session(&headers));
+
+	let (mut browser, id) = signed_in_as(&fx, "investor").await;
+	sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1::uuid")
+		.bind(&id)
+		.execute(&fx.db.pool)
+		.await
+		.unwrap();
+	let (status, headers) = ask_open(&fx, &mut browser).await;
+	assert_eq!(status, StatusCode::NO_CONTENT);
+	assert!(!headers.contains_key("x-auth-user"), "a disabled account names nobody");
+}
+
+#[tokio::test]
+async fn the_open_gate_judges_a_bearer_as_the_staff_gate_does() {
+	let fx = fixture!();
+	let (mut investor, _) = signed_in_as(&fx, "investor").await;
+	let (status, headers) = ask_at(&fx, "/auth/gate/open", "GET", PAGE, Some("Bearer not.a-session"), &mut investor).await;
+	assert_eq!(status, StatusCode::UNAUTHORIZED, "a tool that is not signed in is told where to, whatever cookies ride along");
+	assert_eq!(headers[header::WWW_AUTHENTICATE], format!("Bearer authorization_uri=\"{ORIGIN}/api/auth/cli\"").as_str());
+	assert!(!headers.contains_key("x-auth-user"));
+}
+
+#[tokio::test]
+async fn the_open_gate_fails_rather_than_pass_a_session_it_cannot_judge_as_nobody() {
+	let fx = fixture!();
+	let (mut browser, _) = signed_in_as(&fx, "investor").await;
+	sqlx::query("ALTER TABLE users RENAME TO users_away").execute(&fx.db.pool).await.unwrap();
+	let (status, headers) = ask_open(&fx, &mut browser).await;
+	sqlx::query("ALTER TABLE users_away RENAME TO users").execute(&fx.db.pool).await.unwrap();
+	assert!(status.is_server_error(), "{status}");
+	assert!(!headers.contains_key("x-auth-user"));
+	assert!(!clears_the_session(&headers), "an outage signs nobody out");
 }

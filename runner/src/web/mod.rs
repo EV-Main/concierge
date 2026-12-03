@@ -12,7 +12,8 @@
 //!     no zone-side OAuth. A zone signs a user in by linking to
 //!     `/api/auth/login?returnTo=<path>`; that is the entire zone-side contract. A
 //!     staff-only page with no auth of its own sits behind Traefik's ForwardAuth on
-//!     `/auth/gate` instead (`routes::staff_gate`).
+//!     `/auth/gate` instead (`routes::staff_gate`); a page open to everyone that names
+//!     whoever is signed in, behind `/auth/gate/open` (`routes::open_gate`).
 //!
 //! Besides the sessions, it is the account-less notification edge: the subscribe form
 //! (`POST /auth/notifications/subscribe`, Turnstile, scope hosts allowed) and the confirm
@@ -303,6 +304,7 @@ pub fn router(state: WebState) -> Router {
 		.route("/auth/cli/token", post(cli::token))
 		// No CORS: the answer is for Traefik's ForwardAuth, never for a page's script.
 		.route("/auth/gate", get(routes::staff_gate))
+		.route("/auth/gate/open", get(routes::open_gate))
 		.route("/auth/sessions", get(routes::list_sessions).delete(routes::revoke_session))
 		.route("/auth/email/verify/request", post(sign_in::request_verification))
 		.route("/auth/email/verify/confirm", post(sign_in::confirm_verification))
@@ -325,6 +327,9 @@ pub fn router(state: WebState) -> Router {
 		// The account's provider grants (`web::connections`): `PUBLIC_ORIGIN` only, CSRF.
 		.route("/auth/connections/connect", post(connections::connect))
 		.route("/auth/connections/remove", post(connections::remove))
+		// A client's consent page, and taking a consent back from the account page.
+		.route("/auth/connections/consent", get(connections::consent_page).post(connections::consent))
+		.route("/auth/connections/consent/withdraw", post(connections::withdraw))
 		// Re-authentication: prove the signed-in account again and move the session's
 		// `auth_time`, without a new session. `PUBLIC_ORIGIN` only (no CORS), CSRF-checked
 		// (`web::reauth`).

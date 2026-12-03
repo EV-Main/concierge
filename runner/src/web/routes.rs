@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use axum::{
 	Json,
 	extract::{ConnectInfo, FromRequestParts, Path, Query, State},
-	http::{HeaderMap, StatusCode, header, request::Parts},
+	http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
 	response::{IntoResponse, Redirect, Response},
 };
 use axum_extra::extract::cookie::CookieJar;
@@ -237,27 +237,8 @@ pub async fn session(State(st): State<WebState>, jar: CookieJar) -> Result<(Cook
 /// one of a staff account is 401 naming where to sign in, never a redirect.
 pub async fn staff_gate(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap) -> Response {
 	let st = &st.inner;
-	let pass = |user_id: String| (StatusCode::NO_CONTENT, [("x-auth-user", user_id)]);
 	if let Some(authorization) = headers.get(header::AUTHORIZATION) {
-		let session = authorization
-			.to_str()
-			.ok()
-			.and_then(|v| v.split_once(' '))
-			.filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"));
-		let principal = match session {
-			Some((_, session)) => match st.auth.cli_principal(session, |user| is_staff(&user.role)).await {
-				Ok(principal) => principal,
-				Err(e) => return internal("staff gate: CLI session not read", e).into_response(),
-			},
-			None => None,
-		};
-		return match principal {
-			Some(user) => pass(user.user_id).into_response(),
-			None => {
-				let sign_in = format!("Bearer authorization_uri=\"{}{}\"", st.public_origin, cli::PUBLIC_PATH);
-				(StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, sign_in)]).into_response()
-			}
-		};
+		return tool_gate(st, authorization).await;
 	}
 	match staff(st, jar).await {
 		Ok((jar, user)) => (jar, pass(user.id().to_string())).into_response(),
@@ -266,6 +247,24 @@ pub async fn staff_gate(State(st): State<WebState>, jar: CookieJar, headers: Hea
 		Err(NotStaff::Unknown(refusal)) => refusal.into_response(),
 	}
 }
+
+/// `GET /auth/gate/open` — Traefik's ForwardAuth target for a page open to everyone: 204 to
+/// every request, with `X-Auth-User` only for a live session of an active account of any seat.
+/// A tool's `Authorization` is judged as at [`staff_gate`]; a session that cannot be judged is a
+/// 500, never a pass as nobody.
+pub async fn open_gate(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap) -> Response {
+	let st = &st.inner;
+	if let Some(authorization) = headers.get(header::AUTHORIZATION) {
+		return tool_gate(st, authorization).await;
+	}
+	match signed_in_browser(st, jar).await {
+		Ok((jar, user)) => (jar, pass(user.id().to_string())).into_response(),
+		Err(NotStaff::SignedOut(jar)) => (jar, StatusCode::NO_CONTENT).into_response(),
+		Err(NotStaff::Investor(_)) => unreachable!("signed_in_browser judges no seat"),
+		Err(NotStaff::Unknown(refusal)) => refusal.into_response(),
+	}
+}
+
 /// `POST /auth/logout` — CSRF-checked: drop the session, revoke the refresh family
 /// upstream (best-effort), and clear the cookies. Without a session it only clears the
 /// cookies and answers 200; a session with a bad token is still refused.
@@ -283,7 +282,6 @@ pub async fn logout(State(st): State<WebState>, jar: CookieJar, headers: HeaderM
 	}
 	Ok((clear_session(st, jar), Json(json!({ "ok": true }))))
 }
-
 /// `GET /auth/sessions` — the caller's active sessions (refresh-token families),
 /// proven by the server-side refresh token (never exposed to the browser). Gated as
 /// every signed-in read is (`sign_in::signed_in_read`); refusals are JSON as there.
@@ -319,6 +317,7 @@ pub async fn list_sessions(State(st): State<WebState>, jar: CookieJar) -> Answer
 	.await;
 	Ok((jar, answer))
 }
+
 /// `DELETE /auth/sessions` — CSRF-checked: revoke one session by id (must belong to
 /// the caller; revoking the current one acts like a sign-out of this device).
 pub async fn revoke_session(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap, body: Option<Json<Value>>) -> Result<Json<Value>, (StatusCode, &'static str)> {
@@ -346,6 +345,33 @@ pub async fn revoke_session(State(st): State<WebState>, jar: CookieJar, headers:
 /// `Cf-Connecting-IP` at its edge, overwriting whatever the client sent. Empty when neither
 /// is known (a test driving the router without a socket).
 pub struct ClientIp(pub String);
+fn pass(user_id: String) -> impl IntoResponse {
+	(StatusCode::NO_CONTENT, [("x-auth-user", user_id)])
+}
+
+/// A tool's request: its CLI session (`web::cli`) alone is read, and anything but a live one of
+/// a staff account is 401 naming where to sign in, never a redirect.
+async fn tool_gate(st: &super::Inner, authorization: &HeaderValue) -> Response {
+	let session = authorization
+		.to_str()
+		.ok()
+		.and_then(|v| v.split_once(' '))
+		.filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"));
+	let principal = match session {
+		Some((_, session)) => match st.auth.cli_principal(session, |user| is_staff(&user.role)).await {
+			Ok(principal) => principal,
+			Err(e) => return internal("gate: CLI session not read", e).into_response(),
+		},
+		None => None,
+	};
+	match principal {
+		Some(user) => pass(user.user_id).into_response(),
+		None => {
+			let sign_in = format!("Bearer authorization_uri=\"{}{}\"", st.public_origin, cli::PUBLIC_PATH);
+			(StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, sign_in)]).into_response()
+		}
+	}
+}
 
 /// The end of a connect trip (`web::connections`): the session that began it must still be
 /// this browser's, live and gated, and the identity is recorded on THAT account — never on
@@ -419,10 +445,19 @@ pub(super) enum NotStaff {
 	Unknown(Refusal),
 }
 
-/// The staff account this browser is signed in as. The session is read as `/auth/session`
-/// reads it, except that an unreadable directory refuses: a stored copy may describe a seat
-/// that has since been taken away.
+/// The staff account this browser is signed in as.
 pub(super) async fn staff(st: &super::Inner, jar: CookieJar) -> Result<(CookieJar, User), NotStaff> {
+	let (jar, user) = signed_in_browser(st, jar).await?;
+	match user.role() {
+		Role::Investor => Err(NotStaff::Investor(jar)),
+		_ => Ok((jar, user)),
+	}
+}
+
+/// The account this browser is signed in as, whatever its seat; never [`NotStaff::Investor`].
+/// The session is read as `/auth/session` reads it, except that an unreadable directory
+/// refuses: a stored copy may describe an account that has since been closed.
+pub(super) async fn signed_in_browser(st: &super::Inner, jar: CookieJar) -> Result<(CookieJar, User), NotStaff> {
 	let fresh = match jar.get(&st.cookies.session).map(|c| c.value().to_string()) {
 		Some(id) => st
 			.sessions
@@ -442,9 +477,7 @@ pub(super) async fn staff(st: &super::Inner, jar: CookieJar) -> Result<(CookieJa
 		Err(Denied::Other(refusal)) if refusal.is_internal() => return Err(NotStaff::Unknown(refusal)),
 		Err(_) => return Err(NotStaff::SignedOut(end_session(st, jar).await)),
 	};
-	let staff = is_staff(&caller.role);
-	let jar = caller.refreshed(st, jar);
-	if staff { Ok((jar, user)) } else { Err(NotStaff::Investor(jar)) }
+	Ok((caller.refreshed(st, jar), user))
 }
 
 pub(super) fn is_staff(role: &str) -> bool {
