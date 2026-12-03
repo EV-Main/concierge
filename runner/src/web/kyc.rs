@@ -852,7 +852,7 @@ async fn alert_owners_if_contradicted(st: &super::Inner, case: &KycCase, redeliv
 	// at `PROVIDER_MAX_TIER`. Comparing against the request meant a legacy case with
 	// `requested_tier = 2` — approved, so the account holds 1 — could never contradict
 	// anything, because 1 < 2 returns here. That is exactly the #49 scenario, silently
-	// skipped for exactly the rows AGENTS.md warns are still standing.
+	// skipped for exactly the rows `0014` leaves standing.
 	let granted = KycStatus::Approved.grants_tier(case.requested_tier).unwrap_or(0);
 	if held == 0 || held < granted {
 		return;

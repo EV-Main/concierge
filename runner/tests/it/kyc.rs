@@ -2113,7 +2113,7 @@ async fn an_expiry_that_contradicts_a_held_level_reaches_the_owners() {
 /// capped at `PROVIDER_MAX_TIER`, which is 1 — and `0014_kyc_requested_tier_intent.sql`
 /// leaves the rows asking for 2 standing rather than rewriting them. Judging the verdict
 /// against the request meant those rows could never contradict anything (1 < 2 returns
-/// early), so the accounts AGENTS.md specifically warns are still in the table were the
+/// early), so exactly the accounts `0014` leaves in the table were the
 /// ones silently excluded from #49's whole point.
 #[tokio::test]
 async fn a_case_opened_at_a_tier_the_provider_cannot_grant_still_contradicts() {
