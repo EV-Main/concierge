@@ -3,12 +3,13 @@
 A concierge account carries its connections to outside platforms, and every platform app
 may use them: a person connects GitHub once and every app knows their GitHub account,
 acts on GitHub as them and reaches exactly what their GitHub access reaches. GitHub is
-the first and only provider. The first consumer is `tedi` (Team tasks), behind
-`/auth/gate`.
+the first and only provider. The first consumer is `tedi` (Team tasks), open to everyone
+behind `/auth/gate/open`.
 
 Wire: `contracts/proto/concierge/v1/connections.proto`. Code: `runner/src/connections.rs`
 (custody and `ConnectionService`), `runner/src/web/connections.rs` (the account page's
-routes), `evconcierge_auth::github` (the GitHub App flow), migration 0052.
+routes and the consent page), `evconcierge_auth::github` (the GitHub App flow), migrations
+0052 and 0053.
 
 ```
  sign-in (/auth/login?provider=github) ──┐
@@ -28,7 +29,8 @@ routes), `evconcierge_auth::github` (the GitHub App flow), migration 0052.
                                        ├ GetConnectionToken(user_id, provider, force_refresh)
                                        │                               → access token (refreshed under a single-flight lease)
                                        └ PullConnectionEvents(after, limit) → CONNECTION_CHANGED snapshots
- allowed iff provider ∈ rp_clients.staff_connection_providers ∧ persisted seat is staff ∧ account active
+ served iff account active ∧ ( provider ∈ rp_clients.staff_connection_providers ∧ persisted seat is staff
+                            ∨ provider ∈ rp_clients.consent_connection_providers ∧ consent (account, client, provider) )
 ```
 
 ## 1. A connection is the identity row
@@ -60,7 +62,8 @@ the same under the OAuth app and the GitHub App, so the person's next GitHub sig
 
 `GET /auth/methods` adds `connections: [{provider, login, displayName, state,
 brokenReason, lapsesAt, usedBy}]` (`usedBy`: the display names of the scopes whose clients
-may use it — empty for an account outside a staff seat) and `githubInstallUrl`
+may use it by the staff rule — empty for an account outside a staff seat), `consents:
+[{provider, clientId, name}]` (§4) and `githubInstallUrl`
 (`https://github.com/apps/<GITHUB_APP_SLUG>/installations/new`, or null).
 
 `POST /auth/connections/connect {provider}` answers `{url}` and the browser goes there.
@@ -85,6 +88,10 @@ provider_unavailable`.
 
 Linking or removing sends no security mail, as passkeys send none.
 
+`POST /auth/connections/consent/withdraw {clientId, provider}` (`PUBLIC_ORIGIN` only, CSRF,
+the refresh family first-hand; no fresh `auth_time`: it only narrows access) takes a consent
+back; `404 not_consented` when there is none. The client loses the connection at once.
+
 ## 3. The broker: `ConnectionService`
 
 Mounted like `ScopeInboxService`: outside the user auth layer, on `BIND` and the TLS
@@ -92,11 +99,14 @@ listener, authenticated by the client credential (`docs/SCOPES-AND-APPROVALS.md`
 The bridge token, and a client whose row lists no provider, are `PERMISSION_DENIED`; a
 client of a closed scope `FAILED_PRECONDITION`.
 
-- **Whom**: an account whose PERSISTED seat is operator, admin or owner (emergency access
-  seats nobody) and whose status is active. Anyone else reads empty and gets
-  `NOT_FOUND`, so a client learns nothing about other accounts; a held staff account
-  loses brokered access at once.
-- **`GetConnectionToken`**: `NOT_FOUND not_connected` · `FAILED_PRECONDITION
+- **Whom**: an active account, for a staff provider when its PERSISTED seat is operator,
+  admin or owner (emergency access seats nobody), for a consent provider when it consented
+  to the client (§4). Both are read on every call: a held account, a lost seat or a
+  withdrawn consent stops brokering at once. Anyone else reads empty and is refused alike
+  (`not_consented` through a client with consent providers, `not_connected` otherwise), so a
+  client learns nothing about other accounts.
+- **`GetConnectionToken`**: `FAILED_PRECONDITION not_consented: <PUBLIC_ORIGIN>/api/auth/connections/consent?client_id=<client>&provider=<provider>`
+  (send the person there with `&return_to=<absolute URL>` appended) · `NOT_FOUND not_connected` · `FAILED_PRECONDITION
   not_authorized` (linked) · `FAILED_PRECONDITION connection_broken: <reason>` ·
   `UNAVAILABLE` (GitHub unreachable; nothing changed) · else the access token, refreshed
   first when it has 10 minutes or less left or `force_refresh` is set. A refresh runs under
@@ -107,33 +117,44 @@ client of a closed scope `FAILED_PRECONDITION`.
   token never leaves this plane.
 - **`PullConnectionEvents`**: the pull contract of the other streams — exclusive
   `after_position`, `limit` 0 ⇒ 100, clamped to 500, at most 5 000 rows scanned per call,
-  `next_position` the maximum position scanned. Filtered by provider and by the account's
-  seat AT READ TIME. Each event is a full snapshot; `position` orders one (account,
+  `next_position` the maximum position scanned. Filtered by provider, the account's seat
+  and its consent AT READ TIME. Each event is a full snapshot; `position` orders one (account,
   provider)'s snapshots: upsert the newer one, delete on `REMOVED`. It is its own stream,
   not a `ScopeEvent` kind: banking halts on an unknown kind, and a connection is about an
   account × client, not a scope.
 
-The stream is written by a trigger on `user_identities`, so every writer is caught. An
+The stream is written by a trigger on `user_identities`, so every writer is caught; one on
+`connection_consents` adds rows for one client (`connection_events.client_id`): a consent
+given delivers the connection as it stands, a consent withdrawn delivers `REMOVED` — the
+consumer's "delete on `REMOVED`" covers both. A client that serves the account by the staff
+rule never sees those rows. An
 update emits only when `login`, `display_name`, `state`, `broken_reason` or the account
 moved: a token rotation emits nothing. A first GitHub sign-in emits two snapshots,
 `linked` (`resolve`'s link) then `active` (the grant).
 
 ## 4. Consent
 
-Two records, both required:
+Two records, both required, by either of two rules. The registry half is written only by a
+reviewed migration, as every registry write is.
 
-1. **The registry**: `rp_clients.staff_connection_providers`, written only by a reviewed
-   migration, as every registry write is — the platform consenting for a first-party
-   staff tool.
-2. **The persisted staff seat** of the account.
+| Rule | Registry | The account |
+| ---- | -------- | ----------- |
+| staff | `rp_clients.staff_connection_providers` — the platform consenting for a first-party staff tool | its persisted staff seat: a staff tool is part of the seat's work, and a click would be the friction the platform rules out |
+| consent | `rp_clients.consent_connection_providers` — the client may ask | a `connection_consents` row (account × client × provider, migration 0053) |
 
-A staff tool reached only through the staff gate is part of the seat's work, and a
-per-app consent click would be the friction the platform rules out. The person's own say
-is the account page: which apps use each connection, and Remove ends every use at once.
+The consent page: `GET /auth/connections/consent?client_id=&provider=&return_to=` (publicly
+`/api/auth/connections/consent`). `return_to` is held to the rules of an absolute `returnTo`
+(as `/auth/logout/confirm`'s). With no session it goes to the zone sign-in and back; with
+one, a page naming the scope, the GitHub login and the account, and one button whose form
+posts the session's CSRF token; a GET records nothing. The POST checks the refresh family
+first-hand, records the consent and answers 303 to `return_to`. Already given ⇒ straight
+back. A client that is unknown, disabled, of a closed scope or not listing the provider, or a
+foreign `return_to`, is a 400 page.
 
-**Not built**: consent per user and per client for a non-staff (investor-facing) app — a
-consent table and a confirmation page. The column says "staff" so that an investor-facing
-app has to build that first rather than reuse this rule by accident.
+A consent stands apart from the connection: it may be given before connecting, and removing
+the connection leaves it (it brokers nothing then; the account page lists it and Withdraw
+takes it back). The person's own say over both rules is the account page: which apps use
+each connection, Withdraw per consent, and Remove ending every use at once.
 
 ## 5. Revocation and staleness
 
@@ -183,6 +204,6 @@ and secret: no private key, no webhook secret; tedi keeps those and the webhook.
 2. `rpi5.nix`: `GITHUB_CLIENT_ID`/`GITHUB_CLIENT_SECRET` to the App's, `GITHUB_APP_SLUG`,
    `CONNECTION_SEAL_KEY_FILE` (a new Secret key, mounted as a file), `RP_CLIENT_SECRET_TEDI`.
 3. Deploy concierge (migration 0052 is expand-only).
-4. tedi adopts `evconcierge_client` 0.10 (`connection_token`, `connections`,
-   `pull_connection_events`).
+4. tedi adopts `evconcierge_client` 0.11 (`connection_token` with
+   `ConnectionUnusable::NotConsented`, `connections`, `pull_connection_events`).
 5. Retire the old OAuth app.

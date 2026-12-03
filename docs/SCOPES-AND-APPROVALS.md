@@ -32,7 +32,7 @@ says so and why.
 | `ScopeInboxService` | scope_inbox.proto | a relying party's client credential (§2); the bridge token on `EmitScopeNotification` only | outside the layer, `BIND` and the TLS listener | served (`runner/src/scope_inbox.rs`, §6) |
 | `ApprovalService` | approvals.proto | first-party session | inside the user auth layer | served (`runner/src/approvals.rs`) |
 | `ApprovalExecutionService` | approvals.proto | service credential (§2) | outside the layer, `BIND` and the TLS listener | served (`runner/src/approvals.rs`) |
-| `ConnectionService` | connections.proto | a relying party's client credential (§2) whose registry row lists the provider (`rp_clients.staff_connection_providers`); the bridge token is refused | outside the layer, `BIND` and the TLS listener | served (`runner/src/connections.rs`, `docs/CONNECTIONS.md`) |
+| `ConnectionService` | connections.proto | a relying party's client credential (§2) whose registry row lists the provider (`rp_clients.{staff,consent}_connection_providers`); the bridge token is refused | outside the layer, `BIND` and the TLS listener | served (`runner/src/connections.rs`, `docs/CONNECTIONS.md`) |
 | `UserEvents.PullUserLifecycle` | events.proto (unchanged wire) | bridge token, **and** a relying party's client credential | as today | served for both |
 
 A relying party's restricted access token still opens exactly one RPC,
@@ -82,9 +82,9 @@ Both are compared in constant time (a digest for the client secret, as
 secret are the same `UNAUTHENTICATED`. Credentials never ride in a request body on
 these services, so a logged request carries none.
 
-The client credential also opens `ConnectionService` (`docs/CONNECTIONS.md`): a staff
-user's GitHub identity and a token to act on GitHub as them, for a client the registry
-lists the provider for. It is a stream and a broker of its own, not a scope seam: a
+The client credential also opens `ConnectionService` (`docs/CONNECTIONS.md`): a user's
+GitHub identity and a token to act on GitHub as them, for a client the registry lists the
+provider for — a staff user's by their seat, anyone's by their consent to that client. It is a stream and a broker of its own, not a scope seam: a
 connection is about an account and a client, not a scope.
 
 Cost to weigh: the bridge token already opens `UserEvents`; it now also opens approval
