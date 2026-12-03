@@ -45,7 +45,7 @@
           # Public repo → public Cachix (`ev-invest`); pull deps + push built paths.
           cache = { cachix = "ev-invest"; };
           inherit oldestSupportedVersion;
-          containerRelease = { registry = "ghcr.io/ev-main"; };
+          containerRelease = { };
           gitignore.extra = ''
             ## Local Postgres
             .pg/
@@ -161,8 +161,33 @@
         # Topology literals are set directly as contract env vars (read by
         # ev::settings! from_env). deploy/config.nix is kept for reference only.
         containerStd = v_flakes.container.implement {
-          inherit pkgs pname;
+          inherit pkgs;
           containers."" = {
+            secretEnv = {
+              AUTH_JWKS_JSON = "required";
+              AUTH_SIGNING_KEY_PEM = "required";
+              BRIDGE_SERVICE_TOKEN = "required";
+              BRIDGE_TLS_CERT_PEM = "required";
+              BRIDGE_TLS_KEY_PEM = "required";
+              DATABASE_URL = "required";
+              GOOGLE_CLIENT_ID = "required";
+              GOOGLE_CLIENT_SECRET = "required";
+              REDIS_URL = "required";
+              SENTRY_DSN = "required";
+              SMTP_PASSWORD = "required";
+              TURNSTILE_SECRET = "required";
+              BRIDGE_TLS_CLIENT_CA_PEM = "optional";
+              CONNECTION_SEAL_KEY = "optional";
+              DIDIT_API_KEY = "optional";
+              DIDIT_WEBHOOK_SECRET = "optional";
+              GITHUB_CLIENT_SECRET = "optional";
+              KYC_IDENTITY_PEPPER = "optional";
+              RP_CLIENT_SECRET_INVEST = "optional";
+              RP_CLIENT_SECRET_SA = "optional";
+              RP_CLIENT_SECRET_TEDI = "optional";
+              SECOND_FACTOR_SEAL_KEY = "optional";
+              SERVICE_TOKEN = "optional";
+            };
             port = 55671;
             healthPath = "/health";
             criticality = "normal";
