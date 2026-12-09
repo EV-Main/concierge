@@ -607,7 +607,6 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx",
  "strum 0.27.2",
- "subtle",
  "time",
  "tokio",
  "tonic 0.14.9",
@@ -1647,25 +1646,35 @@ dependencies = [
 
 [[package]]
 name = "ev_lib"
-version = "0.36.0"
+version = "0.36.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "121898a74f8794049ca90f85568dd60d08a458c9e908e9a5e44315319af8f96a"
+checksum = "996c654ecd11522a33d9508c2b28784ad129dcb391783cf5292dcbe9dc8ed990"
 dependencies = [
  "async-trait",
+ "axum",
+ "axum-extra",
+ "base64 0.22.1",
+ "cookie",
  "dioxus",
+ "form_urlencoded",
  "jiff",
  "js-sys",
+ "jsonwebtoken",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
  "opentelemetry-semantic-conventions",
  "opentelemetry_sdk",
+ "redis",
  "reqwest 0.13.5",
+ "ring",
  "rustls",
  "sentry",
  "serde",
  "serde_json",
  "strum 0.28.0",
+ "subtle",
+ "thiserror 2.0.21",
  "tokio",
  "tonic 0.13.1",
  "tracing",
@@ -1685,15 +1694,11 @@ dependencies = [
  "color-eyre",
  "ev_lib",
  "evconcierge_contracts",
- "form_urlencoded",
  "http",
  "jsonwebtoken",
  "redis",
- "reqwest 0.13.5",
  "serde",
  "serde_json",
- "sha2 0.11.3",
- "subtle",
  "thiserror 2.0.21",
  "tokio",
  "tonic 0.14.9",
@@ -1703,13 +1708,11 @@ dependencies = [
 
 [[package]]
 name = "evconcierge_client"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "ev_lib",
  "evconcierge_contracts",
- "getrandom 0.4.4",
- "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
  "tonic 0.14.9",
