@@ -7,12 +7,13 @@ use axum::{
 	http::{HeaderMap, StatusCode},
 };
 use axum_extra::extract::cookie::CookieJar;
+use ev::accounts_server::CsrfOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::web::{
 	WebState,
-	routes::{Caller, CsrfOutcome, clear_session, close, csrf_outcome},
+	routes::{Caller, clear_session, close},
 	sign_in::{Body, Denied, Refusal, gate, internal},
 };
 
@@ -60,11 +61,11 @@ pub(super) struct OtherAccount {
 }
 
 pub(super) fn active(st: &super::Inner, jar: &CookieJar) -> Option<String> {
-	jar.get(&st.cookies.session).map(|c| c.value()).filter(|v| !v.is_empty()).map(str::to_owned)
+	jar.get(&st.sessions.cookies().session).map(|c| c.value()).filter(|v| !v.is_empty()).map(str::to_owned)
 }
 
 pub(super) fn others(st: &super::Inner, jar: &CookieJar) -> Vec<String> {
-	jar.get(&st.cookies.accounts)
+	jar.get(&st.sessions.cookies().name("accounts"))
 		.map(|c| c.value().split('.').filter(|id| !id.is_empty()).take(MAX_ACCOUNTS - 1).map(str::to_owned).collect())
 		.unwrap_or_default()
 }
@@ -81,8 +82,8 @@ pub(super) async fn keep(st: &super::Inner, jar: CookieJar, ids: Vec<String>) ->
 		}
 	}
 	Ok(match live.is_empty() {
-		true => jar.add(st.cookies.removal(st.cookies.accounts.clone(), true)),
-		false => jar.add(st.cookies.server_cookie(st.cookies.accounts.clone(), live.join("."), longest)),
+		true => jar.add(st.sessions.cookies().removal(st.sessions.cookies().name("accounts"), true)),
+		false => jar.add(st.sessions.cookies().server(st.sessions.cookies().name("accounts"), live.join("."), longest)),
 	})
 }
 
@@ -93,9 +94,9 @@ async fn activate(st: &super::Inner, jar: CookieJar, id: &str) -> color_eyre::Re
 	let Some(csrf) = st.sessions.csrf(id).await? else { return Ok(None) };
 	let ttl = fresh.remaining_secs;
 	Ok(Some(
-		jar.add(st.cookies.server_cookie(st.cookies.session.clone(), id.to_owned(), ttl))
-			.add(st.cookies.readable_cookie(st.cookies.csrf.clone(), csrf, ttl))
-			.add(st.cookies.server_cookie(st.cookies.access.clone(), fresh.access_token, ttl)),
+		jar.add(st.sessions.cookies().server(st.sessions.cookies().session.clone(), id.to_owned(), ttl))
+			.add(st.sessions.cookies().readable(st.sessions.cookies().csrf.clone(), csrf, ttl))
+			.add(st.sessions.access(fresh.access_token, ttl)),
 	))
 }
 
@@ -161,10 +162,10 @@ pub(super) async fn listed(st: &super::Inner, jar: CookieJar) -> color_eyre::Res
 }
 
 async fn signed_in(st: &super::Inner, jar: &CookieJar, headers: &HeaderMap) -> Result<(), Refusal> {
-	match csrf_outcome(st, jar, headers).await {
+	match st.sessions.sessions.csrf(jar, headers).await {
 		Ok(CsrfOutcome::Ok) => Ok(()),
 		Ok(CsrfOutcome::NoSession) => Err(Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated")),
 		Ok(CsrfOutcome::Mismatch) => Err(Refusal::new(StatusCode::FORBIDDEN, "csrf")),
-		Err(_) => Err(Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, "internal")),
+		Err(e) => Err(internal("web session store failed", e)),
 	}
 }

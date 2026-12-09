@@ -1,8 +1,8 @@
 //! `evconcierge_client` — what a relying party (a direction's backend: invest, admin, the
 //! Service-Arb panel) calls on concierge, the identity plane.
 //!
-//! - Sign-in is concierge's code flow with PKCE: [`PkceVerifier`] + [`random_state`] +
-//!   [`Authorize::url`] send the browser to `/api/auth/authorize`; the callback redeems the
+//! - Sign-in is concierge's code flow with PKCE: `ev_lib::accounts_server`'s `Verifier` and
+//!   `random` (the `state`) + [`Authorize::url`] send the browser to `/api/auth/authorize`; the callback redeems the
 //!   code with [`ConciergeClient::exchange_code`]; [`ConciergeClient::refresh_client_token`]
 //!   rotates the pair.
 //! - [`ConciergeClient::get_me`] — the one RPC a relying party's access token opens. It is
@@ -25,8 +25,8 @@
 //!
 //! ```ignore
 //! let concierge = ConciergeClient::connect_lazy(ClientConfig::new(grpc_addr, "sa", secret))?;
-//! let verifier = PkceVerifier::generate()?;
-//! let state = random_state()?;
+//! let verifier = Verifier::new();
+//! let state = random(32);
 //! let location = Authorize { concierge_origin, client_id: "sa", redirect_uri, state: &state, verifier: &verifier, prompt: None }.url();
 //! // … the browser comes back with `code` …
 //! let tokens = concierge.exchange_code(&code, redirect_uri, &verifier).await?;
@@ -44,7 +44,7 @@ pub use connections::{ConnectionToken, ConnectionUnusable};
 pub use error::ConciergeError;
 pub use evconcierge_contracts::concierge::v1 as proto;
 pub use inbox::{DEFAULT_INBOX_LIMIT, InboxQuery, MarkRead};
-pub use pkce::{Authorize, PkceVerifier, Prompt, random_state};
+pub use pkce::{Authorize, Prompt};
 use proto::{
 	CatalogAlias, ClientTokenResponse, ExchangeCodeRequest, GetMeRequest, PublishCatalogRequest, PublishScopeCatalogRequest, RefreshClientTokenRequest, UserProfile,
 	auth_service_client::AuthServiceClient, connection_service_client::ConnectionServiceClient, scope_catalog_service_client::ScopeCatalogServiceClient,
@@ -224,7 +224,7 @@ impl ConciergeClient {
 
 	/// Redeem the code the browser brought back to `redirect_uri`. The code is single-use and
 	/// lives 60 s; presenting it twice is refused and revokes every token issued off it.
-	pub async fn exchange_code(&self, code: &str, redirect_uri: &str, verifier: &PkceVerifier) -> Result<ClientTokens, ConciergeError> {
+	pub async fn exchange_code(&self, code: &str, redirect_uri: &str, verifier: &ev::accounts_server::Verifier) -> Result<ClientTokens, ConciergeError> {
 		let answer = self
 			.auth
 			.clone()

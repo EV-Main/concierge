@@ -12,17 +12,13 @@ test-support = []
 
 [dependencies]
 color-eyre.workspace = true
-ev = { workspace = true, features = ["error_monitoring"] }
+ev = { workspace = true, features = ["accounts_server", "error_monitoring"] }
 evconcierge_contracts.workspace = true
-form_urlencoded.workspace = true
 http.workspace = true
 jsonwebtoken.workspace = true
 redis.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "sync"] }
 tonic.workspace = true

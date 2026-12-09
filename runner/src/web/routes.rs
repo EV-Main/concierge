@@ -17,18 +17,17 @@ use domain::{
 	error::DomainError,
 	users::{Email, User, UserId},
 };
-use evconcierge_auth::oauth::{OAuthIdentity, OAuthProvider};
+use ev::accounts_server::{Callback, CsrfOutcome, Failed, Finished, Kept, Profile, Proven, cli::discovery, landing};
+use evconcierge_auth::AuthError;
 use evconcierge_contracts::concierge::v1::{self as cc, auth_service_server::AuthService as AuthRpc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::{
-	ports::LinkOutcome,
+	ports::{ConnectionRepository, LinkOutcome},
 	web::{
 		WebState, accounts, cli, connections, now_secs,
-		oauth::{Challenge, OAUTH_TX_TTL, safe_return_to},
 		session::Fresh,
 		sign_in::{Answered, Denied, Refusal, Signed, end_session, gate, internal, signed_in_read},
 	},
@@ -39,13 +38,6 @@ pub struct LoginQuery {
 	#[serde(rename = "returnTo")]
 	return_to: Option<String>,
 	provider: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct CallbackQuery {
-	code: Option<String>,
-	state: Option<String>,
-	error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -105,92 +97,78 @@ pub async fn login(State(st): State<WebState>, jar: CookieJar, Query(q): Query<L
 	let st = &st.inner;
 	let return_to = match q.return_to.as_deref() {
 		Some(raw) if is_web_url(raw) => match same_origin_path(raw, &st.public_origin) {
-			Some(path) => safe_return_to(Some(path)),
+			Some(path) => home_or(Some(path)),
 			None if st.allowlist.current().origins.is_return_target(raw) => raw.to_owned(),
 			None => return Err((StatusCode::BAD_REQUEST, "returnTo is not a registered landing")),
 		},
-		other => safe_return_to(other),
+		other => home_or(other),
 	};
+	let unconfigured = (StatusCode::SERVICE_UNAVAILABLE, "sign-in method not configured");
 	// A link that names no provider predates the choice, and meant Google.
-	let provider = st
-		.provider(q.provider.as_deref().unwrap_or("google"))
-		.ok_or((StatusCode::SERVICE_UNAVAILABLE, "sign-in method not configured"))?;
-	let ch = Challenge::new();
-	let tx_id = st.oauth.put(provider.name(), ch.state.clone(), ch.nonce.clone(), ch.code_verifier.clone(), return_to, None).await;
-	let url = provider.authorize_url(&st.redirect_uri(provider.name()), &ch.state, &ch.nonce, &ch.code_challenge);
-	let jar = jar.add(st.cookies.server_cookie(st.cookies.oauth_tx.clone(), tx_id, OAUTH_TX_TTL));
-	Ok((jar, Redirect::to(&url)))
+	let provider = q.provider.as_deref().unwrap_or("google").parse().map_err(|_| unconfigured)?;
+	match st.sign_in.begin(jar, st.sessions.cookies(), provider, return_to, None::<connections::Link>).await {
+		Ok(Some((jar, url))) => Ok((jar, Redirect::to(&url))),
+		Ok(None) => Err(unconfigured),
+		Err(e) => Err(store_err(e)),
+	}
 }
 /// `GET /callback/auth/{provider}` — validate the state against the stored transaction,
 /// redeem the code with the provider, resolve the account it opens, open a session, and
 /// redirect back to where the user came from.
-pub async fn callback(State(st): State<WebState>, Path(name): Path<String>, jar: CookieJar, headers: HeaderMap, ip: ClientIp, Query(q): Query<CallbackQuery>) -> (CookieJar, Redirect) {
+pub async fn callback(State(st): State<WebState>, Path(name): Path<String>, jar: CookieJar, headers: HeaderMap, ip: ClientIp, Query(q): Query<Callback>) -> (CookieJar, Redirect) {
 	let st = &st.inner;
-	// The transaction is keyed by the HttpOnly tx cookie, so only the browser that
-	// started the flow holds it; `state` must then match the stored tx.
-	let tx = match jar.get(&st.cookies.oauth_tx).map(|c| c.value().to_string()) {
-		Some(id) => st.oauth.take(&id).await,
-		None => None,
-	};
-	let return_to = tx.as_ref().map(|t| t.return_to.clone()).unwrap_or_else(|| "/".to_string());
-	if q.error.is_some() {
-		return fail(st, jar, &return_to, "denied");
-	}
-	let (Some(code), Some(state_param), Some(tx)) = (q.code, q.state, tx) else {
-		return fail(st, jar, &return_to, "invalid");
-	};
-	let Some(provider) = st.provider(&name).filter(|p| p.name() == tx.provider) else {
-		return fail(st, jar, &return_to, "invalid");
-	};
-	if tx.state != state_param {
-		return fail(st, jar, &return_to, "invalid");
-	}
-
-	let identity = match provider.exchange_code(&code, &tx.code_verifier, &st.redirect_uri(provider.name()), &tx.nonce).await {
-		Ok(identity) => identity,
+	let (jar, finished) = match st.sign_in.finish::<Option<connections::Link>>(jar.clone(), st.sessions.cookies(), &name, q).await {
+		Ok(finished) => finished,
 		Err(e) => {
-			// The callback is outside the reporting interceptor: an incident is reported here or never.
-			evconcierge_auth::telemetry::report_unexpected(&e);
-			tracing::warn!(provider = provider.name(), error = %e, "auth callback: provider exchange failed");
-			return fail(st, jar, &return_to, "exchange");
+			tracing::error!(error = ?e, "auth callback: the sign-in in flight was not read");
+			return fail(st, jar, "/", "session");
 		}
 	};
-	let provider_kind: Provider = provider.name().parse().expect("every OAuthProvider name is a domain Provider");
-	if let Some(link) = tx.link {
-		return linked(st, jar, provider_kind, link, &identity).await;
+	let (proven, tx) = match finished {
+		Finished::Proven(proven, tx) => (proven, tx),
+		Finished::Failed(failed, tx) => {
+			if let Failed::Exchange(e) = &failed {
+				// The callback is outside the reporting interceptor: an incident is reported here or never.
+				evconcierge_auth::telemetry::report_unexpected(&AuthError::Provider(e.clone()));
+				tracing::warn!(provider = name, error = %e, "auth callback: provider exchange failed");
+			}
+			return fail(st, jar, tx.as_ref().map_or("/", |tx| &tx.landing), failed.reason());
+		}
+	};
+	if let Some(link) = tx.extra {
+		return linked(st, jar, link, proven).await;
 	}
-	let Ok(email) = Email::parse(&identity.email) else {
-		tracing::warn!(provider = provider.name(), "auth callback: provider answered an unusable email");
-		return fail(st, jar, &return_to, "exchange");
+	let identity = proven.identity();
+	let Some((Ok(email), email_proven)) = identity.email.as_ref().map(|m| (Email::parse(&m.address), m.verified)) else {
+		tracing::warn!(provider = name, "auth callback: provider answered no usable email");
+		return fail(st, jar, &tx.landing, "exchange");
 	};
-	let proven = ProvenIdentity {
-		provider: Some((provider_kind, identity.subject.clone())),
+	let provider: Provider = identity.provider.as_str().parse().expect("every accounts provider is a domain Provider");
+	let resolved = ProvenIdentity {
+		provider: Some((provider, identity.subject.clone())),
 		email,
-		email_proven: identity.email_verified,
+		email_proven,
 	};
-	let user = match st.users.resolve(proven, now_secs()).await {
+	let user = match st.users.resolve(resolved, now_secs()).await {
 		Ok(user) => user,
 		// The mailbox opens an account already connected to another identity of this provider.
-		Err(DomainError::Conflict(_)) => return fail(st, jar, &return_to, "provider_taken"),
+		Err(DomainError::Conflict(_)) => return fail(st, jar, &tx.landing, "provider_taken"),
 		Err(e) => {
 			tracing::error!(error = %e, "auth callback: account resolution failed");
-			return fail(st, jar, &return_to, "session");
+			return fail(st, jar, &tx.landing, "session");
 		}
 	};
 	// The identity stays linked when this fails, and the next sign-in records the grant again.
-	if identity.delegation.is_some() {
-		let custody = &st.connections.as_ref().expect("a provider that delegates is configured with custody (main)").custody;
-		if let Err(e) = custody.record_sign_in(provider_kind, user.id(), &identity, now_secs()).await {
+	if let Proven::GitHub { identity, grant } = &proven {
+		let custody = &st.connections.as_ref().expect("GitHub is offered only with custody (main)").custody;
+		if let Err(e) = custody.keep(&user.id(), identity, grant).await {
 			tracing::error!(error = %e, "auth callback: the provider's grant was not recorded");
-			return fail(st, jar, &return_to, "session");
+			return fail(st, jar, &tx.landing, "session");
 		}
 	}
 	match open_session(st, jar, &headers, &ip, user.id()).await {
-		Ok(jar) => {
-			let landing = st.landing(&tx.return_to);
-			(clear_tx(st, jar), Redirect::to(&landing))
-		}
-		Err((jar, reason)) => fail(st, jar, &return_to, reason),
+		Ok(jar) => (jar, Redirect::to(&st.landing(&tx.landing))),
+		Err((jar, reason)) => fail(st, jar, &tx.landing, reason),
 	}
 }
 
@@ -231,7 +209,7 @@ pub async fn session(State(st): State<WebState>, jar: CookieJar) -> Result<(Cook
 		match fresh {
 			Some(fresh) if live => {
 				let (jar, others) = accounts::listed(st, jar).await.map_err(store_err)?;
-				let jar = jar.add(st.cookies.server_cookie(st.cookies.access.clone(), fresh.access_token, fresh.remaining_secs));
+				let jar = jar.add(st.sessions.access(fresh.access_token, fresh.remaining_secs));
 				return Ok((jar, Json(SessionInfo::authenticated(fresh.user, others))));
 			}
 			Some(_) => jar = end_session(st, jar).await,
@@ -286,12 +264,13 @@ pub async fn open_gate(State(st): State<WebState>, jar: CookieJar, headers: Head
 /// still refused.
 pub async fn logout(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap) -> Result<(CookieJar, Json<Value>), (StatusCode, &'static str)> {
 	let st = &st.inner;
-	match csrf_outcome(st, &jar, &headers).await? {
+	match st.sessions.sessions.csrf(&jar, &headers).await.map_err(store_err)? {
 		CsrfOutcome::Ok => {
 			for id in accounts::active(st, &jar).into_iter().chain(accounts::others(st, &jar)) {
 				close(st, &id).await.map_err(store_err)?;
 			}
-			let jar = jar.add(st.cookies.removal(st.cookies.accounts.clone(), true));
+			let cookies = st.sessions.cookies();
+			let jar = jar.add(cookies.removal(cookies.name("accounts"), true));
 			return Ok((clear_session(st, jar), Json(json!({ "ok": true }))));
 		}
 		// Nothing to end and nothing for a forged request to protect; a retried or
@@ -341,7 +320,7 @@ pub async fn list_sessions(State(st): State<WebState>, jar: CookieJar) -> Answer
 /// the caller; revoking the current one acts like a sign-out of this device).
 pub async fn revoke_session(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap, body: Option<Json<Value>>) -> Result<Json<Value>, (StatusCode, &'static str)> {
 	let st = &st.inner;
-	if !verify_csrf(st, &jar, &headers).await? {
+	if st.sessions.sessions.csrf(&jar, &headers).await.map_err(store_err)? != CsrfOutcome::Ok {
 		return Err((StatusCode::FORBIDDEN, "csrf check failed"));
 	}
 	let refresh = refresh_of(st, &jar).await?.ok_or((StatusCode::UNAUTHORIZED, "unauthenticated"))?;
@@ -385,30 +364,35 @@ async fn tool_gate(st: &super::Inner, authorization: &HeaderValue) -> Response {
 	};
 	match principal {
 		Some(user) => pass(user.user_id).into_response(),
-		None => {
-			let sign_in = format!("Bearer authorization_uri=\"{}{}\"", st.public_origin, cli::PUBLIC_PATH);
-			(StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, sign_in)]).into_response()
-		}
+		None => discovery(&format!("{}{}", st.public_origin, cli::PUBLIC_PATH)),
 	}
 }
 
 /// The end of a connect trip (`web::connections`): the session that began it must still be
 /// this browser's, live and gated, and the identity is recorded on THAT account — never on
 /// whoever the provider's address would resolve to.
-async fn linked(st: &super::Inner, jar: CookieJar, provider: Provider, link: connections::Link, identity: &OAuthIdentity) -> (CookieJar, Redirect) {
+async fn linked(st: &super::Inner, jar: CookieJar, link: connections::Link, proven: Proven) -> (CookieJar, Redirect) {
 	let landing = connections::LANDING;
+	let Proven::GitHub { identity, grant } = proven else {
+		unreachable!("a connect trip goes to GitHub alone (web::connections), and its callback is checked to be GitHub's")
+	};
 	let Ok(Some(caller)) = session_user(st, &jar).await else {
 		return fail(st, jar, landing, "session");
 	};
-	let session = jar.get(&st.cookies.session).map(|c| c.value().to_owned()).expect("session_user read this session");
+	let session = jar.get(&st.sessions.cookies().session).map(|c| c.value().to_owned()).expect("session_user read this session");
 	let same = caller.id == link.user && gate(st, &caller).await.is_ok() && matches!(live_family_of(st, &session).await, Ok(Some(family)) if family == link.family);
 	let jar = caller.refreshed(st, jar);
 	if !same {
 		return fail(st, jar, landing, "session");
 	}
 	let custody = &st.connections.as_ref().expect("a connect trip begins only with custody").custody;
-	match custody.link(provider, link.user, identity, now_secs()).await {
-		Ok(LinkOutcome::Linked) => (clear_tx(st, jar), Redirect::to(&st.landing(landing))),
+	let kept = Kept {
+		grant: custody.sealed(&link.user, &identity.subject, &grant),
+		profile: identity.login.clone().map(|login| Profile { login, name: identity.name.clone() }),
+		subject: identity.subject,
+	};
+	match custody.grants().link(link.user, kept, now_secs()).await {
+		Ok(LinkOutcome::Linked) => (jar, Redirect::to(&st.landing(landing))),
 		Ok(LinkOutcome::IdentityTaken) => fail(st, jar, landing, "identity_taken"),
 		Ok(LinkOutcome::ProviderTaken) => fail(st, jar, landing, "provider_taken"),
 		Err(e) => {
@@ -456,7 +440,7 @@ pub(super) async fn open_session(st: &super::Inner, jar: CookieJar, headers: &He
 		}
 	}
 	let access_token = tokens.access_token.clone();
-	let (id, csrf, max_age) = match st.sessions.put(tokens).await {
+	let opened = match st.sessions.put(tokens).await {
 		Ok(Some(opened)) => opened,
 		Ok(None) => return Err((jar, "session")),
 		Err(e) => {
@@ -464,13 +448,15 @@ pub(super) async fn open_session(st: &super::Inner, jar: CookieJar, headers: &He
 			return Err((jar, "session"));
 		}
 	};
-	let jar = jar
-		.add(st.cookies.server_cookie(st.cookies.session.clone(), id, max_age))
-		.add(st.cookies.readable_cookie(st.cookies.csrf.clone(), csrf, max_age))
+	let max_age = (opened.expires_at - now_secs()).max(0);
+	let jar = st
+		.sessions
+		.sessions
+		.issue(jar, &opened)
 		// The zone-shared credential: every same-origin request carries it, and a zone
 		// backend verifies it locally against this plane's JWKS. The JWT inside expires
 		// on its own short TTL; `/auth/session` re-sets it.
-		.add(st.cookies.server_cookie(st.cookies.access.clone(), access_token, max_age));
+		.add(st.sessions.access(access_token, max_age));
 	accounts::keep(st, jar.clone(), kept).await.map_err(|e| {
 		tracing::error!(error = ?e, "sign-in: the browser's accounts not kept");
 		(jar, "session")
@@ -498,7 +484,7 @@ pub(super) async fn staff(st: &super::Inner, jar: CookieJar) -> Result<(CookieJa
 /// The session is read as `/auth/session` reads it, except that an unreadable directory
 /// refuses: a stored copy may describe an account that has since been closed.
 pub(super) async fn signed_in_browser(st: &super::Inner, jar: CookieJar) -> Result<(CookieJar, User), NotStaff> {
-	let fresh = match jar.get(&st.cookies.session).map(|c| c.value().to_string()) {
+	let fresh = match jar.get(&st.sessions.cookies().session).map(|c| c.value().to_string()) {
 		Some(id) => st
 			.sessions
 			.fresh(&id, &st.auth)
@@ -526,7 +512,7 @@ pub(super) fn is_staff(role: &str) -> bool {
 
 /// The zone sign-in, coming back to the path `back`.
 pub(super) fn sign_in_at(st: &super::Inner, back: &str) -> Redirect {
-	let query = form_urlencoded::Serializer::new(String::new()).append_pair("returnTo", &safe_return_to(Some(back))).finish();
+	let query = form_urlencoded::Serializer::new(String::new()).append_pair("returnTo", &home_or(Some(back))).finish();
 	Redirect::to(&format!("{}/api/auth/login?{query}", st.public_origin))
 }
 
@@ -615,107 +601,29 @@ struct SessionEntry {
 }
 
 impl super::Inner {
-	/// The one redirect URI registered with a provider: its callback on the user-facing origin.
-	pub(super) fn redirect_uri(&self, provider: &str) -> String {
-		format!("{}/api/callback/auth/{provider}", self.public_origin)
-	}
-
-	pub(super) fn provider(&self, name: &str) -> Option<&OAuthProvider> {
-		self.providers.iter().find(|p| p.name() == name)
-	}
-
 	/// Where a finished (or failed) OAuth trip sends the browser. Re-checked although
 	/// `login` admitted it: the transaction is in-process state, and the redirect is the
 	/// one place an unchecked value would become an open redirect.
 	fn landing(&self, return_to: &str) -> String {
 		match self.allowlist.current().origins.is_return_target(return_to) {
 			true => return_to.to_owned(),
-			false => safe_return_to(Some(return_to)),
+			false => home_or(Some(return_to)),
 		}
 	}
 }
 
 /// A session-store failure is a 500, never an auth verdict: the session may well
 /// still exist, so neither cookies nor upstream state may be touched off it.
-pub(super) fn store_err(e: color_eyre::Report) -> (StatusCode, &'static str) {
-	tracing::error!(error = ?e, "web session store failed");
+pub(super) fn store_err(e: impl Into<color_eyre::Report>) -> (StatusCode, &'static str) {
+	tracing::error!(error = ?e.into(), "web session store failed");
 	(StatusCode::INTERNAL_SERVER_ERROR, "session store unavailable")
 }
 
 pub(super) async fn refresh_of(st: &super::Inner, jar: &CookieJar) -> Result<Option<String>, (StatusCode, &'static str)> {
-	let Some(id) = jar.get(&st.cookies.session).map(|c| c.value().to_string()) else {
+	let Some(id) = jar.get(&st.sessions.cookies().session).map(|c| c.value().to_string()) else {
 		return Ok(None);
 	};
 	st.sessions.refresh_token(&id).await.map_err(store_err)
-}
-
-/// CSRF double-submit, hardened with the server-side session copy: the `x-ev-csrf`
-/// header must equal the readable csrf cookie AND the value stored on the session.
-///
-/// Both comparisons are constant time. Neither is a plausible oracle on its own — a
-/// `memcmp` would have to be timed across the network and the whole token guessed anyway
-/// — but this plane compares the bridge token (`support::authenticate_service`) and the
-/// webhook signature (`infrastructure::kyc::didit`) that way, and a token check that quietly does not is
-/// the kind of exception a reader takes for the rule.
-///
-/// The order matters more than the timing does and is deliberate: the header is matched
-/// against the cookie and the SERVER-SIDE copy, and the whole check runs BEFORE the
-/// session is read, so a request that fails it never touches session state.
-pub(super) async fn verify_csrf(st: &super::Inner, jar: &CookieJar, headers: &HeaderMap) -> Result<bool, (StatusCode, &'static str)> {
-	Ok(matches!(csrf_outcome(st, jar, headers).await?, CsrfOutcome::Ok))
-}
-
-/// Why the double-submit check did not pass — for the routes that answer the two causes
-/// differently.
-///
-/// Every refusal here used to be one 403. That reads as "your token is stale, reload the
-/// page", and for a caller who is not signed in AT ALL it is simply wrong: they have no
-/// CSRF cookie because they have no session, so the check they failed is not the one
-/// they need told about. The cabinet keys its "reload" screen off that 403 and would
-/// send somebody whose session expired to reload a page that will expire again.
-pub(super) enum CsrfOutcome {
-	Ok,
-	/// There is nobody signed in to check a token against: no session cookie, or a
-	/// session the locker no longer holds (expired, revoked, signed out elsewhere).
-	NoSession,
-	/// Somebody IS signed in and the token does not match — the genuine CSRF refusal,
-	/// and the one a reload actually fixes.
-	Mismatch,
-}
-
-/// The check itself. Ordering is the invariant, not an implementation detail: the
-/// header is matched against the readable cookie and the SERVER-SIDE copy, and the
-/// locker is not read until both of those have passed, so a request that fails the
-/// double-submit never touches session state. The session COOKIE is read before that —
-/// its presence is not session state, and it is what separates "not signed in" from
-/// "signed in with the wrong token" without looking anything up.
-pub(super) async fn csrf_outcome(st: &super::Inner, jar: &CookieJar, headers: &HeaderMap) -> Result<CsrfOutcome, (StatusCode, &'static str)> {
-	csrf_outcome_of(st, jar, headers.get("x-ev-csrf").and_then(|v| v.to_str().ok())).await
-}
-
-/// [`csrf_outcome`] for a token presented some other way than the header — a form field,
-/// where the request is a plain HTML form and cannot set one.
-pub(super) async fn csrf_outcome_of(st: &super::Inner, jar: &CookieJar, presented: Option<&str>) -> Result<CsrfOutcome, (StatusCode, &'static str)> {
-	let Some(session_id) = jar.get(&st.cookies.session).map(|c| c.value().to_string()) else {
-		return Ok(CsrfOutcome::NoSession);
-	};
-	let Some(cookie) = jar.get(&st.cookies.csrf).map(|c| c.value().to_string()) else {
-		return Ok(CsrfOutcome::Mismatch);
-	};
-	let Some(header) = presented else {
-		return Ok(CsrfOutcome::Mismatch);
-	};
-	if !ct_str_eq(&cookie, header) {
-		return Ok(CsrfOutcome::Mismatch);
-	}
-	match st.sessions.csrf(&session_id).await.map_err(store_err)? {
-		Some(stored) if ct_str_eq(&stored, header) => Ok(CsrfOutcome::Ok),
-		// The cookie names a session the locker does not hold: it lapsed, it was revoked,
-		// or the user signed out in another tab. Nobody is signed in, and saying so is
-		// what sends them to a sign-in rather than to a reload.
-		None => Ok(CsrfOutcome::NoSession),
-		Some(_) => Ok(CsrfOutcome::Mismatch),
-	}
 }
 
 /// The session locker could not be read. The ONE failure [`session_user`] has that is
@@ -762,7 +670,7 @@ impl Caller {
 
 	/// Put the refreshed access token back in the browser, the way `/auth/session` does.
 	pub(super) fn refreshed(self, st: &super::Inner, jar: CookieJar) -> CookieJar {
-		jar.add(st.cookies.server_cookie(st.cookies.access.clone(), self.access_token, self.remaining_secs))
+		jar.add(st.sessions.access(self.access_token, self.remaining_secs))
 	}
 }
 
@@ -781,7 +689,7 @@ impl Caller {
 /// rotated pair and the browser holds a JWT that expires within the half-minute. On a
 /// polled route that is not a corner case; it is most polls that land in the window.
 pub(super) async fn session_user(st: &super::Inner, jar: &CookieJar) -> Result<Option<Caller>, SessionStoreDown> {
-	let Some(session_id) = jar.get(&st.cookies.session).map(|c| c.value().to_string()) else {
+	let Some(session_id) = jar.get(&st.sessions.cookies().session).map(|c| c.value().to_string()) else {
 		return Ok(None);
 	};
 	let fresh = st.sessions.fresh(&session_id, &st.auth).await.map_err(|e| {
@@ -812,20 +720,6 @@ fn minted_claims(token: &str) -> Option<evconcierge_auth::Claims> {
 	serde_json::from_slice(&payload).ok()
 }
 
-/// Constant-time string equality.
-///
-/// The length guard is what keeps `ct_eq` meaningful: `subtle` answers "not equal"
-/// immediately on a length mismatch, so without it a wrong-length token would be
-/// indistinguishable from a wrong one of the right length. Length is not the secret here
-/// — CSRF tokens are minted at one fixed width — so leaking it costs nothing.
-///
-/// Local rather than shared with the identical helpers in `evconcierge_auth` and the
-/// Didit adapter: it is two lines, and a crate-crossing home for it would be an
-/// abstraction layer bought to avoid typing them.
-fn ct_str_eq(a: &str, b: &str) -> bool {
-	a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
-}
-
 /// An absolute `http:`/`https:` URL. Only these name a page a browser would be sent to;
 /// any other scheme was never honoured and is not refused now either.
 pub(super) fn is_web_url(raw: &str) -> bool {
@@ -843,24 +737,22 @@ pub(super) fn same_origin_path<'a>(raw: &'a str, public_origin: &str) -> Option<
 	}
 }
 
-/// Clear the OAuth transaction cookie.
-fn clear_tx(st: &super::Inner, jar: CookieJar) -> CookieJar {
-	jar.add(st.cookies.removal(st.cookies.oauth_tx.clone(), true))
-}
-
 /// Clear the session + csrf + access cookies (sign-out / dead session).
 pub(super) fn clear_session(st: &super::Inner, jar: CookieJar) -> CookieJar {
-	jar.add(st.cookies.removal(st.cookies.session.clone(), true))
-		.add(st.cookies.removal(st.cookies.csrf.clone(), false))
-		.add(st.cookies.removal(st.cookies.access.clone(), true))
+	st.sessions.sessions.clear(jar).add(st.sessions.access(String::new(), 0))
 }
 
-/// Abort the callback: clear the tx cookie and land the user back where they came
-/// from, signed out, with a machine-readable reason.
+/// A path this origin keeps for a landing, or its home.
+pub(super) fn home_or(raw: Option<&str>) -> String {
+	raw.and_then(landing).unwrap_or("/").to_owned()
+}
+
+/// Abort the callback: land the user back where they came from, signed out, with a
+/// machine-readable reason.
 fn fail(st: &super::Inner, jar: CookieJar, return_to: &str, reason: &str) -> (CookieJar, Redirect) {
 	let base = st.landing(return_to);
 	let sep = if base.contains('?') { '&' } else { '?' };
-	(clear_tx(st, jar), Redirect::to(&format!("{base}{sep}auth_error={reason}")))
+	(jar, Redirect::to(&format!("{base}{sep}auth_error={reason}")))
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
@@ -891,9 +783,9 @@ mod tests {
 		let origin = "https://evinvest.ltd";
 		for raw in ["https://evinvest.ltd/\t/evil", "https://evinvest.ltd/\n/evil", "https://evinvest.ltd//evil"] {
 			let path = same_origin_path(raw, origin).expect("this origin followed by a path");
-			assert_eq!(safe_return_to(Some(path)), "/", "{raw:?}");
+			assert_eq!(home_or(Some(path)), "/", "{raw:?}");
 		}
-		assert_eq!(safe_return_to(same_origin_path("https://evinvest.ltd/cabinet", origin)), "/cabinet");
+		assert_eq!(home_or(same_origin_path("https://evinvest.ltd/cabinet", origin)), "/cabinet");
 		assert_eq!(same_origin_path("https://evinvest.ltd\t/evil", origin), None);
 	}
 }

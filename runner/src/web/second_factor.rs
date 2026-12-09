@@ -30,6 +30,7 @@ use axum::{
 use axum_extra::extract::cookie::CookieJar;
 use data_encoding::BASE32_NOPAD;
 use domain::{error::DomainError, users::UserId};
+use ev::accounts_server::{Seal, random};
 use evconcierge_auth::stepup::Aal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,7 +41,6 @@ use uuid::Uuid;
 use crate::{
 	infrastructure::email::templates::breaks_or_hides,
 	ports::{Attempt, Check, Enrolling, SealedFactor, SecondFactorRepository, Verdict},
-	seal::SealKey,
 	second_factor::{Binding, Checked, Corrupt, FactorKind},
 	web::{
 		Inner, WebState, now_secs,
@@ -64,7 +64,7 @@ pub(super) type Pending = (Uuid, FactorKind, Box<dyn Any + Send>);
 
 /// What the composition root hands the web surface; `None` there means "not mounted".
 pub struct SecondFactorDeps {
-	pub seal: SealKey,
+	pub seal: Seal,
 	pub store: Arc<dyn SecondFactorRepository>,
 }
 
@@ -94,7 +94,7 @@ pub async fn enrol_start(State(st): State<WebState>, jar: CookieJar, headers: He
 		}
 		let enrolment = kind.begin_enrol(user.email().as_str());
 		let id = Uuid::new_v4();
-		let material = sf.seal.seal(&Binding { factor: id, user: user.id(), kind }.aad(), &enrolment.enrolling);
+		let material = sf.seal.seal(&Binding { factor: id, user: user.id(), kind }, &enrolment.enrolling);
 		match sf
 			.store
 			.begin_enrolment(user.id(), SealedFactor { id, kind, material }, &label, now_secs())
@@ -307,7 +307,7 @@ struct Ceremony {
 }
 
 pub(super) struct SecondFactor {
-	seal: Arc<SealKey>,
+	seal: Arc<Seal>,
 	pub(super) store: Arc<dyn SecondFactorRepository>,
 	ceremonies: Mutex<HashMap<String, Ceremony>>,
 }
@@ -322,7 +322,7 @@ impl SecondFactor {
 	}
 
 	async fn begin(&self, ceremony: Ceremony) -> (String, i64) {
-		let id = super::random_token(24);
+		let id = random(24);
 		let mut open = self.ceremonies.lock().await;
 		open.retain(|_, c| c.born.elapsed() <= CEREMONY_TTL);
 		// One open ceremony per account: a newer options call supersedes the older.
@@ -355,11 +355,10 @@ impl SecondFactor {
 				factor: row.id,
 				user,
 				kind: row.kind,
-			}
-			.aad();
+			};
 			let opened = seal
 				.open(&binding, &row.material)
-				.ok_or_else(|| DomainError::Repository(format!("second factor {} does not open under its own binding", row.id)))?;
+				.map_err(|e| DomainError::Repository(format!("second factor {}: {e}", row.id)))?;
 			Ok(match judge(row.kind, &opened).map_err(|e| DomainError::Repository(format!("second factor {}: {e}", row.id)))? {
 				Checked::Right(material) => Verdict::Right(seal.seal(&binding, &material)),
 				Checked::Wrong => Verdict::Wrong,
@@ -378,7 +377,7 @@ fn invalid(code: &'static str) -> Refusal {
 }
 
 fn session_id(st: &Inner, jar: &CookieJar) -> Result<String, Refusal> {
-	jar.get(&st.cookies.session)
+	jar.get(&st.sessions.cookies().session)
 		.map(|c| c.value().to_owned())
 		.ok_or_else(|| Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated"))
 }
@@ -468,10 +467,7 @@ pub(super) async fn challenge(st: &Inner, user: UserId, min_aal: Aal) -> Result<
 			user,
 			kind: row.kind,
 		};
-		let material = sf
-			.seal
-			.open(&binding.aad(), &row.material)
-			.ok_or_else(|| internal("second factor: material does not open", row.id))?;
+		let material = sf.seal.open(&binding, &row.material).map_err(|e| internal("second factor: material does not open", e))?;
 		let challenged = row.kind.challenge(&material).map_err(|e| internal("second factor: not challenged", e))?;
 		let kind: &'static str = row.kind.into();
 		let label = labels.factors.iter().find(|f| f.id == row.id).map(|f| f.label.clone());

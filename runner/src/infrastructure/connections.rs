@@ -1,19 +1,22 @@
 //! Postgres adapter for connections: the grant columns of `user_identities` (migration
 //! 0052), the registry's `rp_clients.{staff,consent}_connection_providers`, the accounts'
 //! `connection_consents` (0053) and the `connection_events` stream their triggers write.
-//! Tokens arrive and leave sealed; nothing here can read one.
+//! Tokens arrive and leave sealed; nothing here can read one. A connection is GitHub's: no other
+//! provider's grant is kept.
 
 use async_trait::async_trait;
 use domain::{auth::Provider, error::DomainError, users::UserId};
+use ev::accounts_server::{Broken, GitHub, Grants, Held, Holding, Kept, Refresh, Sealed, SealedGrant, store::StoreError};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::{
 	infrastructure::users::lock,
-	ports::{BrokenReason, ClientProviders, ConnectionEventRow, ConnectionRepository, ConnectionRow, ConnectionState, Consent, LinkOutcome, NewGrant, Removal, SealedGrant},
+	ports::{ClientProviders, ConnectionEventRow, ConnectionRepository, Consent, LinkOutcome, Removal},
 };
 
-const COLUMNS: &str = "user_id, provider, subject, login, display_name, state, broken_reason, linked_at, verified_at, access_sealed, access_expires_at, refresh_sealed, refresh_expires_at";
+const COLUMNS: &str = "subject, login, display_name, state, broken_reason, linked_at, verified_at, access_sealed, access_expires_at, refresh_sealed, refresh_expires_at";
+const GITHUB: &str = "github";
 
 pub struct PgConnections {
 	pool: PgPool,
@@ -31,8 +34,6 @@ fn repo_err(err: sqlx::Error) -> DomainError {
 
 #[derive(sqlx::FromRow)]
 struct Row {
-	user_id: Uuid,
-	provider: String,
 	subject: String,
 	login: Option<String>,
 	display_name: Option<String>,
@@ -46,65 +47,58 @@ struct Row {
 	refresh_expires_at: Option<i64>,
 }
 
-impl TryFrom<Row> for ConnectionRow {
+impl TryFrom<Row> for Held {
 	type Error = DomainError;
 
 	fn try_from(row: Row) -> Result<Self, DomainError> {
-		let corrupt = |what: &str| DomainError::Repository(format!("user_identities ({}, {}): {what}", row.provider, row.subject));
-		let state = match (row.state.as_str(), row.broken_reason.as_deref()) {
-			("linked", None) => ConnectionState::Linked,
-			("active", None) => ConnectionState::Active,
-			("broken", Some(reason)) => ConnectionState::Broken(reason.parse().map_err(|_| corrupt("unknown broken_reason"))?),
-			_ => return Err(corrupt("state and broken_reason disagree")),
-		};
+		let corrupt = |what: &str| DomainError::Repository(format!("user_identities (github, {}): {what}", row.subject));
 		let grant = match (row.access_sealed, row.access_expires_at, row.refresh_sealed, row.refresh_expires_at) {
 			(Some(access), Some(access_expires_at), Some(refresh), Some(refresh_expires_at)) => Some(SealedGrant {
-				access,
+				access: Sealed::from_stored(access),
 				access_expires_at,
-				refresh,
+				refresh: Sealed::from_stored(refresh),
 				refresh_expires_at,
 			}),
 			(None, None, None, None) => None,
 			_ => return Err(corrupt("a partial grant")),
 		};
-		if grant.is_some() == (state == ConnectionState::Linked) {
-			return Err(corrupt("the grant does not match the state"));
-		}
+		let holding = match (row.state.as_str(), row.broken_reason.as_deref(), grant) {
+			("linked", None, None) => Holding::Linked,
+			("active", None, Some(grant)) => Holding::Active(grant),
+			("broken", Some(reason), Some(grant)) => Holding::Broken(reason.parse().map_err(|_| corrupt("unknown broken_reason"))?, grant),
+			_ => return Err(corrupt("state, broken_reason and grant disagree")),
+		};
 		Ok(Self {
-			user: UserId::from_raw(row.user_id),
-			provider: row.provider.parse().map_err(|_| corrupt("unknown provider"))?,
 			subject: row.subject,
 			login: row.login,
-			display_name: row.display_name,
-			state,
+			name: row.display_name,
+			holding,
 			linked_at: row.linked_at,
 			verified_at: row.verified_at,
-			grant,
 		})
 	}
 }
 
-/// Write `grant` onto the identity row and mark it active, verified now.
-async fn grant_row(conn: &mut PgConnection, provider: Provider, subject: &str, user: UserId, grant: &NewGrant, now: i64) -> Result<u64, DomainError> {
-	let (login, display_name) = grant.profile.clone().unzip();
+/// Write `kept` onto the identity row and mark it active, verified now.
+async fn grant_row(conn: &mut PgConnection, user: UserId, kept: &Kept, now: i64) -> Result<u64, DomainError> {
+	let (login, name) = kept.profile.clone().map(|p| (p.login, p.name)).unzip();
 	let written = sqlx::query(
 		"UPDATE user_identities SET
-		     login = coalesce($4, login),
-		     display_name = CASE WHEN $4::TEXT IS NULL THEN display_name ELSE $5 END,
+		     login = coalesce($3, login),
+		     display_name = CASE WHEN $3::TEXT IS NULL THEN display_name ELSE $4 END,
 		     state = 'active', broken_reason = NULL,
-		     access_sealed = $6, access_expires_at = $7, refresh_sealed = $8, refresh_expires_at = $9,
-		     granted_at = $10, verified_at = $10
-		 WHERE provider = $1 AND subject = $2 AND user_id = $3",
+		     access_sealed = $5, access_expires_at = $6, refresh_sealed = $7, refresh_expires_at = $8,
+		     granted_at = $9, verified_at = $9
+		 WHERE provider = 'github' AND subject = $1 AND user_id = $2",
 	)
-	.bind(provider.as_str())
-	.bind(subject)
+	.bind(&kept.subject)
 	.bind(user.raw())
 	.bind(login)
-	.bind(display_name.flatten())
-	.bind(&grant.sealed.access)
-	.bind(grant.sealed.access_expires_at)
-	.bind(&grant.sealed.refresh)
-	.bind(grant.sealed.refresh_expires_at)
+	.bind(name.flatten())
+	.bind(kept.grant.access.as_bytes())
+	.bind(kept.grant.access_expires_at)
+	.bind(kept.grant.refresh.as_bytes())
+	.bind(kept.grant.refresh_expires_at)
 	.bind(now)
 	.execute(&mut *conn)
 	.await
@@ -112,51 +106,70 @@ async fn grant_row(conn: &mut PgConnection, provider: Provider, subject: &str, u
 	Ok(written.rows_affected())
 }
 
-#[async_trait]
-impl ConnectionRepository for PgConnections {
-	async fn connections(&self, user: UserId) -> Result<Vec<ConnectionRow>, DomainError> {
-		sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
-			"SELECT {COLUMNS} FROM user_identities WHERE user_id = $1 ORDER BY provider, subject"
-		)))
-		.bind(user.raw())
-		.fetch_all(&self.pool)
-		.await
-		.map_err(repo_err)?
-		.into_iter()
-		.map(ConnectionRow::try_from)
-		.collect()
+impl Grants<GitHub> for PgConnections {
+	type Account = UserId;
+
+	async fn held(&self, account: &UserId) -> Result<Option<Held>, StoreError> {
+		self.connection(*account).await.map_err(StoreError::new)
 	}
 
-	async fn connection(&self, user: UserId, provider: Provider) -> Result<Option<ConnectionRow>, DomainError> {
-		sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM user_identities WHERE user_id = $1 AND provider = $2")))
-			.bind(user.raw())
-			.bind(provider.as_str())
-			.fetch_optional(&self.pool)
-			.await
-			.map_err(repo_err)?
-			.map(ConnectionRow::try_from)
-			.transpose()
-	}
-
-	async fn record_grant(&self, user: UserId, provider: Provider, subject: &str, grant: NewGrant, now: i64) -> Result<(), DomainError> {
-		let mut conn = self.pool.acquire().await.map_err(repo_err)?;
-		match grant_row(&mut conn, provider, subject, user, &grant, now).await? {
+	async fn keep(&self, account: &UserId, kept: Kept, now: i64) -> Result<(), StoreError> {
+		let mut conn = self.pool.acquire().await.map_err(StoreError::new)?;
+		match grant_row(&mut conn, *account, &kept, now).await.map_err(StoreError::new)? {
 			1 => Ok(()),
-			_ => Err(DomainError::NotFound {
+			_ => Err(StoreError::new(DomainError::NotFound {
 				entity: "identity of the account",
-				id: format!("{}:{subject}", provider.as_str()),
-			}),
+				id: format!("github:{}", kept.subject),
+			})),
 		}
 	}
 
-	async fn link(&self, user: UserId, provider: Provider, subject: &str, grant: NewGrant, now: i64) -> Result<LinkOutcome, DomainError> {
+	async fn swap(&self, account: &UserId, spent: &Sealed<Refresh>, kept: Kept, now: i64) -> Result<bool, StoreError> {
+		let mut tx = self.pool.begin().await.map_err(StoreError::new)?;
+		let held: Option<String> = sqlx::query_scalar("SELECT subject FROM user_identities WHERE user_id = $1 AND provider = 'github' AND refresh_sealed = $2 FOR UPDATE")
+			.bind(account.raw())
+			.bind(spent.as_bytes())
+			.fetch_optional(&mut *tx)
+			.await
+			.map_err(StoreError::new)?;
+		if held.is_none() {
+			return Ok(false);
+		}
+		grant_row(&mut tx, *account, &kept, now).await.map_err(StoreError::new)?;
+		tx.commit().await.map_err(StoreError::new)?;
+		Ok(true)
+	}
+
+	async fn break_off(&self, account: &UserId, reason: Broken) -> Result<(), StoreError> {
+		sqlx::query("UPDATE user_identities SET state = 'broken', broken_reason = $2 WHERE user_id = $1 AND provider = 'github' AND state = 'active'")
+			.bind(account.raw())
+			.bind(reason.as_str())
+			.execute(&self.pool)
+			.await
+			.map_err(StoreError::new)?;
+		Ok(())
+	}
+}
+
+#[async_trait]
+impl ConnectionRepository for PgConnections {
+	async fn connection(&self, user: UserId) -> Result<Option<Held>, DomainError> {
+		sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM user_identities WHERE user_id = $1 AND provider = '{GITHUB}'")))
+			.bind(user.raw())
+			.fetch_optional(&self.pool)
+			.await
+			.map_err(repo_err)?
+			.map(Held::try_from)
+			.transpose()
+	}
+
+	async fn link(&self, user: UserId, kept: Kept, now: i64) -> Result<LinkOutcome, DomainError> {
 		let mut tx = self.pool.begin().await.map_err(repo_err)?;
 		// `resolve`'s key: a sign-in by this identity racing the link must not both decide
 		// "nobody has it yet".
-		lock(&mut tx, &format!("identity:{}:{subject}", provider.as_str())).await?;
-		let holder: Option<Uuid> = sqlx::query_scalar("SELECT user_id FROM user_identities WHERE provider = $1 AND subject = $2")
-			.bind(provider.as_str())
-			.bind(subject)
+		lock(&mut tx, &format!("identity:{GITHUB}:{}", kept.subject)).await?;
+		let holder: Option<Uuid> = sqlx::query_scalar("SELECT user_id FROM user_identities WHERE provider = 'github' AND subject = $1")
+			.bind(&kept.subject)
 			.fetch_optional(&mut *tx)
 			.await
 			.map_err(repo_err)?;
@@ -164,9 +177,8 @@ impl ConnectionRepository for PgConnections {
 			Some(holder) if holder != user.raw() => return Ok(LinkOutcome::IdentityTaken),
 			Some(_) => {}
 			None => {
-				let inserted = sqlx::query("INSERT INTO user_identities (provider, subject, user_id, linked_at) VALUES ($1, $2, $3, $4)")
-					.bind(provider.as_str())
-					.bind(subject)
+				let inserted = sqlx::query("INSERT INTO user_identities (provider, subject, user_id, linked_at) VALUES ('github', $1, $2, $3)")
+					.bind(&kept.subject)
 					.bind(user.raw())
 					.bind(now)
 					.execute(&mut *tx)
@@ -178,42 +190,13 @@ impl ConnectionRepository for PgConnections {
 				}
 			}
 		}
-		let written = grant_row(&mut tx, provider, subject, user, &grant, now).await?;
+		let written = grant_row(&mut tx, user, &kept, now).await?;
 		assert_eq!(written, 1, "the row was found or inserted under the identity's lock");
 		tx.commit().await.map_err(repo_err)?;
 		Ok(LinkOutcome::Linked)
 	}
 
-	async fn store_refresh(&self, user: UserId, provider: Provider, spent: &[u8], grant: NewGrant, now: i64) -> Result<bool, DomainError> {
-		let mut tx = self.pool.begin().await.map_err(repo_err)?;
-		let subject: Option<String> = sqlx::query_scalar("SELECT subject FROM user_identities WHERE user_id = $1 AND provider = $2 AND refresh_sealed = $3 FOR UPDATE")
-			.bind(user.raw())
-			.bind(provider.as_str())
-			.bind(spent)
-			.fetch_optional(&mut *tx)
-			.await
-			.map_err(repo_err)?;
-		let Some(subject) = subject else {
-			return Ok(false);
-		};
-		grant_row(&mut tx, provider, &subject, user, &grant, now).await?;
-		tx.commit().await.map_err(repo_err)?;
-		Ok(true)
-	}
-
-	async fn mark_broken(&self, user: UserId, provider: Provider, reason: BrokenReason) -> Result<(), DomainError> {
-		let reason: &'static str = reason.into();
-		sqlx::query("UPDATE user_identities SET state = 'broken', broken_reason = $3 WHERE user_id = $1 AND provider = $2 AND state <> 'linked'")
-			.bind(user.raw())
-			.bind(provider.as_str())
-			.bind(reason)
-			.execute(&self.pool)
-			.await
-			.map_err(repo_err)?;
-		Ok(())
-	}
-
-	async fn remove(&self, user: UserId, provider: Provider) -> Result<Removal, DomainError> {
+	async fn remove(&self, user: UserId) -> Result<Removal, DomainError> {
 		let mut tx = self.pool.begin().await.map_err(repo_err)?;
 		// The account row first, as every credential writer takes it: a password or passkey
 		// removed beside this must not leave the account with no way in.
@@ -226,10 +209,9 @@ impl ConnectionRepository for PgConnections {
 			return Ok(Removal::NotConnected);
 		};
 		let row = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
-			"SELECT {COLUMNS} FROM user_identities WHERE user_id = $1 AND provider = $2 FOR UPDATE"
+			"SELECT {COLUMNS} FROM user_identities WHERE user_id = $1 AND provider = '{GITHUB}' FOR UPDATE"
 		)))
 		.bind(user.raw())
-		.bind(provider.as_str())
 		.fetch_optional(&mut *tx)
 		.await
 		.map_err(repo_err)?;
@@ -239,24 +221,22 @@ impl ConnectionRepository for PgConnections {
 		let other_way: bool = sqlx::query_scalar(
 			"SELECT $2 OR EXISTS (SELECT 1 FROM password_credentials WHERE user_id = $1)
 			        OR EXISTS (SELECT 1 FROM passkey_credentials WHERE user_id = $1)
-			        OR EXISTS (SELECT 1 FROM user_identities WHERE user_id = $1 AND provider <> $3)",
+			        OR EXISTS (SELECT 1 FROM user_identities WHERE user_id = $1 AND provider <> 'github')",
 		)
 		.bind(user.raw())
 		.bind(verified)
-		.bind(provider.as_str())
 		.fetch_one(&mut *tx)
 		.await
 		.map_err(repo_err)?;
 		if !other_way {
 			return Ok(Removal::LastMethod);
 		}
-		sqlx::query("DELETE FROM user_identities WHERE user_id = $1 AND provider = $2")
+		sqlx::query("DELETE FROM user_identities WHERE user_id = $1 AND provider = 'github'")
 			.bind(user.raw())
-			.bind(provider.as_str())
 			.execute(&mut *tx)
 			.await
 			.map_err(repo_err)?;
-		let row = ConnectionRow::try_from(row)?;
+		let row = Held::try_from(row)?;
 		tx.commit().await.map_err(repo_err)?;
 		Ok(Removal::Removed(Box::new(row)))
 	}
@@ -354,7 +334,6 @@ impl ConnectionRepository for PgConnections {
 			event_id: Uuid,
 			user_id: Uuid,
 			auth_subject: String,
-			provider: String,
 			subject: String,
 			login: Option<String>,
 			display_name: Option<String>,
@@ -369,12 +348,12 @@ impl ConnectionRepository for PgConnections {
 		// withdrawn consent does not take away what the seat gives.
 		let rows = sqlx::query_as::<_, EventRow>(
 			"SELECT e.position,
-			        CASE WHEN e.client_id IS NULL
+			        e.provider = 'github' AND CASE WHEN e.client_id IS NULL
 			             THEN by_seat OR (e.provider = ANY (c.consent_connection_providers)
 			                  AND EXISTS (SELECT 1 FROM connection_consents k WHERE k.user_id = e.user_id AND k.client_id = c.client_id AND k.provider = e.provider))
 			             ELSE e.client_id = c.client_id AND NOT by_seat
 			        END AS visible,
-			        e.event_id, e.user_id, e.auth_subject, e.provider, e.subject,
+			        e.event_id, e.user_id, e.auth_subject, e.subject,
 			        e.login, e.display_name, e.state, e.broken_reason, e.linked_at, e.verified_at, e.lapses_at, e.occurred_at
 			 FROM connection_events e JOIN users u ON u.id = e.user_id JOIN rp_clients c ON c.client_id = $2,
 			      LATERAL (SELECT e.provider = ANY (c.staff_connection_providers) AND u.role <> 'investor') AS s (by_seat)
@@ -394,7 +373,6 @@ impl ConnectionRepository for PgConnections {
 				event_id: r.event_id,
 				user: UserId::from_raw(r.user_id),
 				auth_subject: r.auth_subject,
-				provider: r.provider,
 				subject: r.subject,
 				login: r.login,
 				display_name: r.display_name,

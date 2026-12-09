@@ -6,7 +6,7 @@ use axum::{
 	http::{HeaderMap, Method, Request, StatusCode, header, request::Builder},
 };
 use common::web::{Browser, ORIGIN, Surface, address, surface};
-use concierge::relying_party::s256_challenge;
+use ev::accounts_server::s256;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -78,7 +78,7 @@ fn ask(redirect_uri: &str) -> String {
 	query(&[
 		("redirect_uri", redirect_uri),
 		("state", STATE),
-		("code_challenge", &s256_challenge(VERIFIER)),
+		("code_challenge", &s256(VERIFIER)),
 		("code_challenge_method", "S256"),
 	])
 }
@@ -93,7 +93,7 @@ async fn press(fx: &Surface, csrf: &str, redirect_uri: &str, browser: &mut Brows
 		.uri("/auth/cli")
 		.header(header::ORIGIN, ORIGIN)
 		.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
-	let form = query(&[("csrf", csrf), ("redirect_uri", redirect_uri), ("state", STATE), ("code_challenge", &s256_challenge(VERIFIER))]);
+	let form = query(&[("csrf", csrf), ("redirect_uri", redirect_uri), ("state", STATE), ("code_challenge", &s256(VERIFIER))]);
 	send(fx, request, Body::from(form), browser).await
 }
 
@@ -179,7 +179,7 @@ async fn sessions(fx: &Surface, browser: &mut Browser) -> Vec<Value> {
 	answer.body["sessions"].as_array().unwrap().clone()
 }
 
-/// Overwrite fields of the Redis hash behind a code or a CLI session. `false` (the test
+/// Overwrite fields of the Redis hash behind a CLI session. `false` (the test
 /// returns) when no Redis is configured.
 async fn rewrite(handle: &str, fields: &[(&str, i64)]) -> bool {
 	let Some(url) = std::env::var("REDIS_URL").ok().filter(|u| !u.is_empty()) else {
@@ -323,7 +323,7 @@ async fn a_code_goes_only_to_a_loopback_address_literal() {
 async fn a_request_without_state_or_an_s256_challenge_is_refused() {
 	let fx = fixture!();
 	let (mut browser, _) = signed_in_as(&fx, "operator").await;
-	let challenge = s256_challenge(VERIFIER);
+	let challenge = s256(VERIFIER);
 	let whole = [
 		("redirect_uri", REDIRECT),
 		("state", STATE),
@@ -391,10 +391,18 @@ async fn a_code_outlives_neither_its_minute_nor_what_it_was_issued_on() {
 	}
 	let (mut browser, _) = signed_in_as(&fx, "operator").await;
 	let code = code(&fx, &mut browser).await;
-	let now = concierge_now();
-	if !rewrite(&code, &[("expires_at", now - 1)]).await {
+	let Some(url) = std::env::var("REDIS_URL").ok().filter(|u| !u.is_empty()) else {
+		eprintln!("SKIPPED: REDIS_URL unset");
 		return;
-	}
+	};
+	let mut conn = redis::Client::open(url).unwrap().get_multiplexed_async_connection().await.unwrap();
+	let lapsed: i64 = redis::cmd("EXPIREAT")
+		.arg(format!("accounts:code:{}", ev::accounts_server::digest(&code)))
+		.arg(concierge_now() - 1)
+		.query_async(&mut conn)
+		.await
+		.unwrap();
+	assert_eq!(lapsed, 1, "the code is kept under its digest");
 	assert_eq!(redeem(&fx, &code, VERIFIER).await, invalid_grant());
 }
 

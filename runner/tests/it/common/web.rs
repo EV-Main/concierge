@@ -138,10 +138,10 @@ pub async fn surface_with(db: Arc<super::Db>, configure: impl FnOnce(&mut web::S
 	build(db, None, false, configure).await
 }
 
-/// A key read as the boot reads `var`'s file: the suite's one throwaway key.
-pub fn seal(var: &str) -> concierge::seal::SealKey {
+/// A key read as the boot reads a seal key's file: the suite's one throwaway key.
+pub fn seal() -> ev::accounts_server::Seal {
 	let file = v_fixtures::Fixture::parse_with_default_path(seal_key(), "/seal.key").write_to_tempdir();
-	concierge::seal::SealKey::from_file(var, file.path("seal.key").to_str().unwrap()).expect("a fresh key file reads")
+	ev::accounts_server::Seal::from_file(&file.path("seal.key")).expect("a fresh key file reads")
 }
 
 #[derive(Clone, Default)]
@@ -187,9 +187,10 @@ pub async fn age_session(browser: &Browser, secs: i64) -> bool {
 		return false;
 	};
 	let mut conn = redis::Client::open(url).unwrap().get_multiplexed_async_connection().await.unwrap();
-	let key = format!("websess:{}", browser.get("ev_session").unwrap());
-	let refresh: String = redis::cmd("HGET").arg(&key).arg("refresh_token").query_async(&mut conn).await.unwrap();
-	let family = refresh.split('.').next().unwrap();
+	let key = format!("accounts:session:{}", browser.get("ev_session").unwrap());
+	let stored: String = redis::cmd("GET").arg(&key).query_async(&mut conn).await.unwrap();
+	let mut stored: Value = serde_json::from_str(&stored).unwrap();
+	let family = stored["payload"]["refresh_token"].as_str().unwrap().split('.').next().unwrap().to_owned();
 	let old = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 - secs;
 	let _: () = redis::cmd("HSET")
 		.arg(format!("refresh:fam:{family}"))
@@ -198,7 +199,8 @@ pub async fn age_session(browser: &Browser, secs: i64) -> bool {
 		.query_async(&mut conn)
 		.await
 		.unwrap();
-	let _: () = redis::cmd("HSET").arg(&key).arg("access_expires_at").arg(0).query_async(&mut conn).await.unwrap();
+	stored["payload"]["access_expires_at"] = 0.into();
+	let _: () = redis::cmd("SET").arg(&key).arg(stored.to_string()).arg("KEEPTTL").query_async(&mut conn).await.unwrap();
 	true
 }
 
@@ -219,7 +221,7 @@ async fn build(db: Arc<super::Db>, stepup: Option<web::stepup::StepupDeps>, seco
 	let mut sign_in = super::sign_in_with_turnstile(&pool, &super::stub_turnstile().await);
 	sign_in.stepup = stepup;
 	sign_in.second_factor = second_factor.then(|| web::second_factor::SecondFactorDeps {
-		seal: seal("SECOND_FACTOR_SEAL_KEY_FILE"),
+		seal: seal(),
 		store: Arc::new(concierge::infrastructure::second_factors::PgSecondFactors::new(pool.clone())),
 	});
 	sign_in.allowlist = Arc::new(SignInAllowlist::live(Arc::new(PgScopes::new(pool.clone())), ORIGIN).await.expect("read the scope registry"));

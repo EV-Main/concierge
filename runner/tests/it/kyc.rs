@@ -508,8 +508,8 @@ impl Harness {
 		if let Some(ttl) = access_ttl_secs {
 			tokens.access_expires_at = now() + ttl;
 		}
-		let sessions = web::WebSessions::from_env().await.expect("session store");
-		let (session_id, csrf, _) = sessions.put(tokens).await.expect("open session").expect("token pair carries a user");
+		let sessions = web::WebSessions::from_env(false).await.expect("session store");
+		let ev::accounts_server::Opened { id: session_id, csrf, .. } = sessions.put(tokens).await.expect("open session").expect("token pair carries a user");
 		Some((format!("ev_session={session_id}; ev_csrf={csrf}"), csrf))
 	}
 }
@@ -903,9 +903,9 @@ async fn signed_in_as(user_id: &str) -> Option<(String, String)> {
 
 async fn signed_in_with(user_id: &str, access_ttl_secs: i64) -> Option<(String, String)> {
 	std::env::var("REDIS_URL").ok().filter(|u| !u.is_empty())?;
-	let sessions = web::WebSessions::from_env().await.expect("session store");
+	let sessions = web::WebSessions::from_env(false).await.expect("session store");
 	let now_s = now();
-	let (session_id, csrf, _) = sessions
+	let ev::accounts_server::Opened { id: session_id, csrf, .. } = sessions
 		.put(evconcierge_contracts::concierge::v1::TokenResponse {
 			access_token: "access".into(),
 			access_expires_at: now_s + access_ttl_secs,

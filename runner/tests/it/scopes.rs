@@ -727,7 +727,7 @@ async fn a_malformed_registry_row_is_left_out_not_fatal() {
 
 	let repo = Arc::new(PgScopes::new(db.pool.clone()));
 	let ids: Vec<String> = repo.scopes().await.expect("the registry reads").into_iter().map(|s| s.id).collect();
-	assert_eq!(ids, vec!["invest", "sa", "team"], "the two bad rows are left out");
+	assert_eq!(ids, vec!["invest", "sa"], "the two bad rows are left out");
 	assert!(repo.scope("nulls").await.unwrap().is_none());
 	assert!(repo.scope("invest").await.unwrap().is_some());
 	let allowlist = SignInAllowlist::live(repo, PUBLIC).await.expect("the allowlist builds over a bad row");

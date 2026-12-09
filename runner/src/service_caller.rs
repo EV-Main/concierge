@@ -13,8 +13,8 @@
 
 use std::sync::Arc;
 
+use ev::accounts_server::same;
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use tonic::{Request, Status};
 
 use crate::{
@@ -99,13 +99,8 @@ impl ServiceCallers {
 				Status::unavailable("internal error")
 			})?
 			.ok_or_else(refused)?;
-		let presented: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
-		// Both sides are 32-byte digests once the stored one is that long, so the length
-		// guard `ct_eq` needs is the comparison of lengths right here.
-		let matches = client
-			.secret_hash
-			.as_deref()
-			.is_some_and(|stored| stored.len() == presented.len() && bool::from(stored.ct_eq(&presented)));
+		let presented = Sha256::digest(secret.as_bytes());
+		let matches = client.secret_hash.as_deref().is_some_and(|stored| same(stored, presented));
 		if !matches || client.disabled {
 			// Debug, not Display: this is the caller's own string and may carry newlines.
 			tracing::warn!(client_id = ?client_id.chars().take(32).collect::<String>(), "{seam}: client authentication failed");

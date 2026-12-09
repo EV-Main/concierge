@@ -25,7 +25,7 @@ use concierge::{
 	notice_link::NoticeLinkBases,
 	notification::{MAX_MARK_IDS, Notifications, RateLimiter, TOPICS},
 	ports::{NotificationRepository, RelyingPartyRepository, ScopeCatalogRepository, UserDirectoryRepository},
-	relying_party::{Admission, ClientTokenAuthenticator, RelyingParties, Requester, s256_challenge},
+	relying_party::{Admission, ClientTokenAuthenticator, RelyingParties, Requester},
 	scope_inbox::{ScopeInbox, USER_TOKEN_HEADER},
 	service_caller::ServiceCallers,
 };
@@ -34,6 +34,7 @@ use domain::{
 	scope_catalog::{NotificationTopic, ScopeCatalog},
 	users::UserId,
 };
+use ev::accounts_server::s256;
 use evconcierge_auth::{AuthConfig, AuthService, Claims, SigningConfig, TokenType, Verifier, VerifierConfig, provisioner_channel};
 use evconcierge_contracts::concierge::v1::{
 	EmitRequest, ExchangeCodeRequest, GetScopeNotificationSettingsRequest, GetScopeUnreadCountRequest, ListScopeNotificationsRequest, MarkScopeNotificationsReadRequest,
@@ -107,7 +108,7 @@ impl Fx {
 			.issue_code(
 				&client,
 				&scope.redirect,
-				&s256_challenge(&verifier),
+				&s256(&verifier),
 				UserId::from_raw(user),
 				token_version,
 				Requester {

@@ -242,12 +242,12 @@ fn spend(st: &Inner, user: UserId) -> Result<(), Refusal> {
 /// The proof held: move the session's `auth_time` and hand the browser the token that
 /// carries it. The session ends when upstream says it is over, as everywhere else.
 async fn moved(st: &Inner, jar: CookieJar, user: UserId) -> (CookieJar, Result<Json<Value>, Refusal>) {
-	let Some(session) = jar.get(&st.cookies.session).map(|c| c.value().to_owned()) else {
+	let Some(session) = jar.get(&st.sessions.cookies().session).map(|c| c.value().to_owned()) else {
 		return (jar, Err(Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated")));
 	};
 	match st.sessions.reauthenticated(&session, &user.to_string(), &st.auth).await {
 		Ok(Ok(done)) => {
-			let jar = jar.add(st.cookies.server_cookie(st.cookies.access.clone(), done.access_token, done.remaining_secs));
+			let jar = jar.add(st.sessions.access(done.access_token, done.remaining_secs));
 			(jar, Ok(Json(json!({ "ok": true, "authTime": done.auth_time }))))
 		}
 		Ok(Err(status)) => match status.code() {

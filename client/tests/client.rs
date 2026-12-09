@@ -1,11 +1,11 @@
-//! `evconcierge_client`: the PKCE half of the code flow, the error mapping, redaction, and
+//! `evconcierge_client`: the authorize URL, the error mapping, redaction, and
 //! the calls themselves against an in-process fake of concierge's gRPC.
 
 use std::sync::{Arc, Mutex};
 
+use ev::accounts_server::Verifier;
 use evconcierge_client::{
-	Authorize, ClientConfig, ClientTokens, ConciergeClient, ConciergeError, ConnectionUnusable, DEFAULT_INBOX_LIMIT, InboxQuery, MarkRead, Me, PkceVerifier, Prompt, ScopeCatalog, proto,
-	random_state,
+	Authorize, ClientConfig, ClientTokens, ConciergeClient, ConciergeError, ConnectionUnusable, DEFAULT_INBOX_LIMIT, InboxQuery, MarkRead, Me, Prompt, ScopeCatalog, proto,
 };
 use proto::{
 	ClientTokenResponse, ConnectionProvider, EmitRequest, EmitResponse, ExchangeCodeRequest, GetConnectionTokenRequest, GetScopeCatalogRequest, GetScopeNotificationSettingsRequest,
@@ -26,7 +26,6 @@ use uuid::Uuid;
 
 /// RFC 7636, Appendix B.
 const RFC_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-const RFC_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
 // --- the direction's inbox ----------------------------------------------------------------
 
@@ -40,46 +39,11 @@ type ConnectionCall = (Option<String>, Option<String>, GetConnectionTokenRequest
 /// A `PublishScopeCatalog` as the fake saw it: `x-ev-client-id`, `authorization`, `version`.
 type ScopePublish = (Option<String>, Option<String>, u64);
 
-// --- PKCE and the authorize URL -------------------------------------------------------
-
-#[test]
-fn challenge_should_match_the_rfc_7636_appendix_b_vector() {
-	let verifier = PkceVerifier::from_stored(RFC_VERIFIER);
-
-	assert_eq!(verifier.challenge(), RFC_CHALLENGE);
-}
-
-#[test]
-fn generated_verifier_should_be_43_base64url_characters() {
-	let verifier = PkceVerifier::generate().unwrap();
-
-	assert_eq!(verifier.as_str().len(), 43, "{:?}", verifier.as_str());
-	assert!(verifier.as_str().bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "{:?}", verifier.as_str());
-}
-
-#[test]
-fn generated_verifiers_should_differ() {
-	assert_ne!(PkceVerifier::generate().unwrap().as_str(), PkceVerifier::generate().unwrap().as_str());
-}
-
-#[test]
-fn random_state_should_be_43_characters_and_differ_each_time() {
-	let first = random_state().unwrap();
-
-	assert_eq!(first.len(), 43, "{first:?}");
-	assert_ne!(first, random_state().unwrap());
-}
-
-#[test]
-fn verifier_debug_should_not_print_the_verifier() {
-	let shown = format!("{:?}", PkceVerifier::from_stored(RFC_VERIFIER));
-
-	assert!(!shown.contains(RFC_VERIFIER), "{shown}");
-}
+// --- the authorize URL -------------------------------------------------------
 
 #[test]
 fn authorize_url_should_percent_encode_the_redirect_uri() {
-	let verifier = PkceVerifier::from_stored(RFC_VERIFIER);
+	let verifier = Verifier::from_stored(RFC_VERIFIER.to_owned());
 	let authorize = Authorize {
 		concierge_origin: "https://evinvest.ltd",
 		client_id: "sa",
@@ -99,7 +63,7 @@ fn authorize_url_should_percent_encode_the_redirect_uri() {
 
 #[test]
 fn authorize_url_should_ask_for_the_account_picker_when_prompted() {
-	let verifier = PkceVerifier::from_stored(RFC_VERIFIER);
+	let verifier = Verifier::from_stored(RFC_VERIFIER.to_owned());
 	let authorize = Authorize {
 		concierge_origin: "https://evinvest.ltd",
 		client_id: "sa",
@@ -118,7 +82,7 @@ fn authorize_url_should_ask_for_the_account_picker_when_prompted() {
 
 #[test]
 fn authorize_url_should_not_double_the_slash_after_an_origin_that_ends_with_one() {
-	let verifier = PkceVerifier::from_stored(RFC_VERIFIER);
+	let verifier = Verifier::from_stored(RFC_VERIFIER.to_owned());
 	let authorize = Authorize {
 		concierge_origin: "https://evinvest.ltd/",
 		client_id: "sa",
@@ -419,7 +383,7 @@ async fn exchange_code_should_present_the_code_redirect_uri_verifier_and_client_
 	let client = serve(fake.clone()).await;
 
 	let tokens = client
-		.exchange_code("the-code", "https://sa.evinvest.ltd/cb", &PkceVerifier::from_stored(RFC_VERIFIER))
+		.exchange_code("the-code", "https://sa.evinvest.ltd/cb", &Verifier::from_stored(RFC_VERIFIER.to_owned()))
 		.await
 		.unwrap();
 
@@ -441,7 +405,7 @@ async fn exchange_code_should_be_an_invalid_response_when_concierge_answers_a_us
 	let client = serve(FakeConcierge::answering("user-42")).await;
 
 	let error = client
-		.exchange_code("the-code", "https://sa.evinvest.ltd/cb", &PkceVerifier::from_stored(RFC_VERIFIER))
+		.exchange_code("the-code", "https://sa.evinvest.ltd/cb", &Verifier::from_stored(RFC_VERIFIER.to_owned()))
 		.await
 		.unwrap_err();
 

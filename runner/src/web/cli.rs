@@ -1,5 +1,6 @@
 //! `/auth/cli` — a command-line tool on the person's own computer signs in through their
-//! browser (publicly `evinvest.ltd/api/auth/cli`; RFC 8252 with PKCE S256):
+//! browser (publicly `evinvest.ltd/api/auth/cli`; `ev::accounts_server::cli`), and what it gets
+//! opens `/auth/gate` alone:
 //!
 //! ```text
 //! browser → GET /api/auth/cli?redirect_uri=http://127.0.0.1:<port>/…&state&code_challenge&code_challenge_method=S256
@@ -9,9 +10,9 @@
 //!         → a staff page, `Authorization: Bearer <session>` → `/auth/gate`
 //! ```
 //!
-//! The tool is no registered client: what it gets opens `/auth/gate` alone, and only for an
-//! account the gate passes. The session is a family of the account's own
-//! (`evconcierge_auth`), not a child of the browser's: signing that browser out leaves it.
+//! Only a staff account's: the tool is no registered client. The session is a family of the
+//! account's own (`evconcierge_auth`), not a child of the browser's: signing that browser out
+//! leaves it.
 
 use axum::{
 	Form, Json,
@@ -23,31 +24,27 @@ use axum::{
 	response::{Html, IntoResponse, Redirect, Response},
 };
 use axum_extra::extract::cookie::CookieJar;
-use evconcierge_auth::CliRedemption;
-use serde::Deserialize;
+use ev::accounts_server::{
+	CsrfOutcome, Error,
+	cli::{Ask, Asked, Opened, Opens, Redeemed},
+};
+use evconcierge_auth::AuthService;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{
-	relying_party::{CODE_TTL_SECS, is_s256_challenge, s256_challenge},
-	web::{
-		WebState,
-		authorize::{self, Back},
-		logout::{STYLE, escape, guarded},
-		routes::{ClientIp, CsrfOutcome, NotStaff, clear_session, csrf_outcome_of, is_staff, live_family_of, sign_in_at, staff},
-		sign_in::{Refusal, internal},
-	},
+use crate::web::{
+	WebState, authorize,
+	logout::{STYLE, escape, guarded},
+	routes::{ClientIp, NotStaff, clear_session, is_staff, live_family_of, sign_in_at, staff},
+	sign_in::{Refusal, internal},
 };
 
 pub const PUBLIC_PATH: &str = "/api/auth/cli";
-/// Bounds the redirect and the state so that the way back from a sign-in, percent-encoded,
-/// stays within what `safe_return_to` keeps.
-const MAX_LEN: usize = 256;
 
 #[derive(Deserialize)]
 pub struct PageQuery {
 	#[serde(flatten)]
-	ask: Ask,
-	code_challenge_method: String,
+	asked: Asked,
 	/// Set by a sign-in that failed or was given up. Its value is not read.
 	auth_error: Option<String>,
 }
@@ -65,24 +62,30 @@ pub struct TokenRequest {
 	code_verifier: String,
 }
 
+/// Whom a code opens a session for: the account, and the `token_version` it was issued under.
+#[derive(Deserialize, Serialize)]
+pub struct Holder {
+	user_id: String,
+	token_version: u64,
+}
+
 /// `GET /auth/cli` — the button.
 pub async fn page(State(st): State<WebState>, jar: CookieJar, query: Result<Query<PageQuery>, QueryRejection>) -> Response {
 	let st = &st.inner;
-	let Some(Query(q)) = query.ok().filter(|Query(q)| q.code_challenge_method == "S256" && q.ask.is_valid()) else {
-		return malformed();
-	};
+	let Ok(Query(q)) = query else { return malformed() };
+	let Some(ask) = q.asked.valid() else { return malformed() };
 	// Before the session is read, as at `/auth/authorize`: told to the tool, not sent round again.
 	if q.auth_error.is_some() {
-		return authorize::redirect(&q.ask.back("error", "access_denied"));
+		return authorize::redirect(&ask.back("error", "access_denied"));
 	}
 	let (jar, user) = match staff(st, jar).await {
 		Ok(staff) => staff,
-		Err(not_staff) => return q.ask.turned_away(st, not_staff),
+		Err(not_staff) => return turned_away(st, &ask, not_staff),
 	};
-	let id = jar.get(&st.cookies.session).expect("staff() read the session it names").value();
+	let id = jar.get(&st.sessions.cookies().session).expect("staff() read the session it names").value();
 	let csrf = match st.sessions.csrf(id).await {
 		Ok(Some(csrf)) => csrf,
-		Ok(None) => return q.ask.turned_away(st, NotStaff::SignedOut(clear_session(st, jar))),
+		Ok(None) => return turned_away(st, &ask, NotStaff::SignedOut(clear_session(st, jar))),
 		Err(e) => return internal("CLI sign-in: web session store failed", e).into_response(),
 	};
 	let body = format!(
@@ -97,10 +100,10 @@ pub async fn page(State(st): State<WebState>, jar: CookieJar, query: Result<Quer
 		 <a href=\"{cancel}\">Cancel</a></main></body></html>",
 		email = escape(user.email().as_str()),
 		csrf = escape(&csrf),
-		redirect_uri = escape(&q.ask.redirect_uri),
-		state = escape(&q.ask.state),
-		code_challenge = q.ask.code_challenge,
-		cancel = escape(&q.ask.back("error", "access_denied")),
+		redirect_uri = escape(&ask.redirect_uri),
+		state = escape(&ask.state),
+		code_challenge = ask.code_challenge,
+		cancel = escape(&ask.back("error", "access_denied")),
 	);
 	// The whole scheme and not the one origin: CSP has no source for an IPv6 literal.
 	(jar, guarded("http:"), Html(body)).into_response()
@@ -112,27 +115,27 @@ pub async fn confirm(State(st): State<WebState>, jar: CookieJar, form: Result<Fo
 	let Some(Form(ConfirmForm { ask, csrf })) = form.ok().filter(|Form(form)| form.ask.is_valid()) else {
 		return malformed();
 	};
-	match csrf_outcome_of(st, &jar, Some(&csrf)).await {
+	match st.sessions.sessions.csrf_of(&jar, Some(&csrf)).await {
 		Ok(CsrfOutcome::Ok) => {}
-		Ok(CsrfOutcome::NoSession) => return ask.turned_away(st, NotStaff::SignedOut(clear_session(st, jar))),
+		Ok(CsrfOutcome::NoSession) => return turned_away(st, &ask, NotStaff::SignedOut(clear_session(st, jar))),
 		Ok(CsrfOutcome::Mismatch) => return authorize::page(StatusCode::FORBIDDEN, "This request could not be verified. Please start again from the command-line tool."),
-		Err(refusal) => return refusal.into_response(),
+		Err(e) => return internal("CLI sign-in: web session store failed", e).into_response(),
 	}
 	let (jar, user) = match staff(st, jar).await {
 		Ok(staff) => staff,
-		Err(not_staff) => return ask.turned_away(st, not_staff),
+		Err(not_staff) => return turned_away(st, &ask, not_staff),
 	};
-	let id = jar.get(&st.cookies.session).expect("staff() read the session it names").value();
+	let id = jar.get(&st.sessions.cookies().session).expect("staff() read the session it names").value();
 	match live_family_of(st, id).await {
 		Ok(Some(_)) => {}
-		Ok(None) => return ask.turned_away(st, NotStaff::SignedOut(clear_session(st, jar))),
+		Ok(None) => return turned_away(st, &ask, NotStaff::SignedOut(clear_session(st, jar))),
 		Err(e) => return internal("CLI sign-in: refresh family unreadable", e).into_response(),
 	}
-	match st
-		.auth
-		.issue_cli_code(&user.id().to_string(), user.token_version(), &ask.code_challenge, CODE_TTL_SECS.unsigned_abs())
-		.await
-	{
+	let holder = Holder {
+		user_id: user.id().to_string(),
+		token_version: user.token_version(),
+	};
+	match st.codes.issue(&ask, &holder).await {
 		Ok(code) => {
 			tracing::info!(user_id = %user.id(), "CLI sign-in: code issued");
 			let headers = [(header::CACHE_CONTROL, "no-store"), (header::REFERRER_POLICY, "no-referrer")];
@@ -148,19 +151,18 @@ pub async fn token(State(st): State<WebState>, ClientIp(ip): ClientIp, headers: 
 	let st = &st.inner;
 	let invalid = || Refusal::new(StatusCode::BAD_REQUEST, "invalid_grant");
 	let Json(TokenRequest { code, code_verifier }) = body.map_err(|_| invalid())?;
-	let user_agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
-	let redemption = st
-		.auth
-		.redeem_cli_code(&code, &s256_challenge(&code_verifier), user_agent, ip)
-		.await
-		.map_err(|e| internal("CLI sign-in: code not redeemed", e))?;
-	let session = match redemption {
-		CliRedemption::Opened(session) => session,
-		CliRedemption::Replayed => {
+	let family = Family {
+		auth: &st.auth,
+		user_agent: headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned(),
+		ip,
+	};
+	let session = match st.codes.redeem(&code, &code_verifier, &family).await.map_err(|e| internal("CLI sign-in: code not redeemed", e))? {
+		Redeemed::Opened(session) => session,
+		Redeemed::Replayed => {
 			tracing::error!("CLI sign-in: code presented twice — the session it opened is ended");
 			return Err(invalid());
 		}
-		CliRedemption::Refused => return Err(invalid()),
+		Redeemed::Refused => return Err(invalid()),
 	};
 	let user = st
 		.auth
@@ -173,58 +175,39 @@ pub async fn token(State(st): State<WebState>, ClientIp(ip): ClientIp, headers: 
 	Ok((no_store, Json(json!({ "session": session }))).into_response())
 }
 
-/// What a tool asks for.
-#[derive(Deserialize)]
-struct Ask {
-	redirect_uri: String,
-	state: String,
-	code_challenge: String,
+/// A code's session is a CLI family, opened for the tool that redeemed it.
+struct Family<'a> {
+	auth: &'a AuthService,
+	user_agent: String,
+	ip: String,
 }
 
-impl Ask {
-	fn is_valid(&self) -> bool {
-		self.redirect_uri.len() <= MAX_LEN && is_loopback(&self.redirect_uri) && (1..=MAX_LEN).contains(&self.state.len()) && is_s256_challenge(&self.code_challenge)
+impl Opens for Family<'_> {
+	type Payload = Holder;
+
+	async fn open(&self, holder: Holder) -> Result<Opened, Error> {
+		let (session, expires_at) = self
+			.auth
+			.open_cli(&holder.user_id, holder.token_version, self.user_agent.clone(), self.ip.clone())
+			.await
+			.map_err(|e| Error::Corrupt(format!("CLI family not opened: {e}")))?;
+		Ok(Opened {
+			session,
+			expires_at: expires_at.try_into().expect("an expiry is a unix time"),
+		})
 	}
 
-	/// The path back to this request, rebuilt so that nothing else rides along.
-	fn path(&self) -> String {
-		let query = form_urlencoded::Serializer::new(String::new())
-			.append_pair("redirect_uri", &self.redirect_uri)
-			.append_pair("state", &self.state)
-			.append_pair("code_challenge", &self.code_challenge)
-			.append_pair("code_challenge_method", "S256")
-			.finish();
-		format!("{PUBLIC_PATH}?{query}")
-	}
-
-	fn back(&self, name: &str, value: &str) -> String {
-		Back {
-			redirect_uri: &self.redirect_uri,
-			state: Some(&self.state),
-		}
-		.url(&[(name, value)])
-	}
-
-	fn turned_away(&self, st: &super::Inner, not_staff: NotStaff) -> Response {
-		match not_staff {
-			NotStaff::SignedOut(jar) => (jar, sign_in_at(st, &self.path())).into_response(),
-			NotStaff::Investor(jar) => (jar, authorize::page(StatusCode::FORBIDDEN, "A command-line tool signs in for a staff account only.")).into_response(),
-			NotStaff::Unknown(refusal) => refusal.into_response(),
-		}
+	async fn revoke(&self, session: &str) -> Result<(), Error> {
+		self.auth.close_cli(session).await.map_err(|e| Error::Corrupt(format!("CLI family not closed: {e}")))
 	}
 }
 
-/// The address literal of this computer, any port (RFC 8252 §7.3); never `localhost`, which a
-/// resolver may answer with another host. Compared as text: a URL parser reads `127.1` and
-/// `0x7f000001` as the same address.
-fn is_loopback(uri: &str) -> bool {
-	let Some(rest) = uri.strip_prefix("http://127.0.0.1:").or_else(|| uri.strip_prefix("http://[::1]:")) else {
-		return false;
-	};
-	let Some((port, path)) = rest.split_once('/') else {
-		return false;
-	};
-	port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|port| port != 0) && path.bytes().all(|b| b.is_ascii_graphic() && b != b'#' && b != b'\\')
+fn turned_away(st: &super::Inner, ask: &Ask, not_staff: NotStaff) -> Response {
+	match not_staff {
+		NotStaff::SignedOut(jar) => (jar, sign_in_at(st, &ask.path(PUBLIC_PATH))).into_response(),
+		NotStaff::Investor(jar) => (jar, authorize::page(StatusCode::FORBIDDEN, "A command-line tool signs in for a staff account only.")).into_response(),
+		NotStaff::Unknown(refusal) => refusal.into_response(),
+	}
 }
 
 fn malformed() -> Response {

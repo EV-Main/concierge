@@ -42,7 +42,7 @@ async fn user_id(fx: &Surface, browser: &mut Browser) -> uuid::Uuid {
 /// session itself, so asking one would close what it was meant to observe.
 async fn still_open(kept: &Browser) -> bool {
 	let id = kept.get("ev_session").expect("the browser held a session");
-	let sessions = concierge::web::WebSessions::from_env().await.expect("session store");
+	let sessions = concierge::web::WebSessions::from_env(false).await.expect("session store");
 	sessions.csrf(id).await.expect("session store read").is_some()
 }
 

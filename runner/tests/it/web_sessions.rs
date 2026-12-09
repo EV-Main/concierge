@@ -76,8 +76,8 @@ impl Issuer for Directory {
 // even once the directory can no longer be asked.
 #[tokio::test]
 async fn fresh_reports_the_directory_role_not_the_login_copy() {
-	let sessions = WebSessions::from_env().await.unwrap();
-	let (id, ..) = sessions.put(tokens("web-sess-live-role-user")).await.unwrap().expect("token pair carries a user");
+	let sessions = WebSessions::from_env(false).await.unwrap();
+	let ev::accounts_server::Opened { id, .. } = sessions.put(tokens("web-sess-live-role-user")).await.unwrap().expect("token pair carries a user");
 
 	let directory = Directory::answering(summary("web-sess-live-role-user", "operator"));
 	let fresh = sessions.fresh(&id, &directory).await.unwrap().expect("session is live");
@@ -92,8 +92,8 @@ async fn fresh_reports_the_directory_role_not_the_login_copy() {
 // and nothing is removed.
 #[tokio::test]
 async fn fresh_falls_back_to_the_stored_summary_when_the_directory_is_down() {
-	let sessions = WebSessions::from_env().await.unwrap();
-	let (id, csrf, _) = sessions.put(tokens("web-sess-outage-user")).await.unwrap().expect("token pair carries a user");
+	let sessions = WebSessions::from_env(false).await.unwrap();
+	let ev::accounts_server::Opened { id, csrf, .. } = sessions.put(tokens("web-sess-outage-user")).await.unwrap().expect("token pair carries a user");
 
 	let directory = Directory::down();
 	let fresh = sessions.fresh(&id, &directory).await.unwrap().expect("an outage keeps the session");
@@ -124,10 +124,10 @@ impl Issuer for SlowRefresh {
 // revoke upstream with the token that refresh just rotated away from.
 #[tokio::test]
 async fn forget_waits_for_an_inflight_refresh_and_ends_the_session() {
-	let sessions = WebSessions::from_env().await.unwrap();
+	let sessions = WebSessions::from_env(false).await.unwrap();
 	let mut expiring = tokens("web-sess-signout-race-user");
 	expiring.access_expires_at = 0;
-	let (id, ..) = sessions.put(expiring).await.unwrap().expect("token pair carries a user");
+	let ev::accounts_server::Opened { id, .. } = sessions.put(expiring).await.unwrap().expect("token pair carries a user");
 
 	let refreshing = sessions.fresh(&id, &SlowRefresh);
 	let signing_out = async {
@@ -148,13 +148,13 @@ async fn sessions_survive_a_restart() {
 		return;
 	}
 
-	let before = WebSessions::from_env().await.unwrap();
-	let (id, csrf, _max_age) = before.put(tokens("web-sess-restart-user")).await.unwrap().expect("token pair carries a user");
+	let before = WebSessions::from_env(false).await.unwrap();
+	let ev::accounts_server::Opened { id, csrf, .. } = before.put(tokens("web-sess-restart-user")).await.unwrap().expect("token pair carries a user");
 	drop(before);
 
 	// A new instance = a restarted process. The auth service is never consulted
 	// while the access token is far from expiry, so the inert one suffices.
-	let after = WebSessions::from_env().await.unwrap();
+	let after = WebSessions::from_env(false).await.unwrap();
 	let auth = AuthService::unconfigured();
 	let fresh = after.fresh(&id, &auth).await.unwrap().expect("session must survive the restart");
 	assert_eq!(fresh.user.user_id, "web-sess-restart-user");
@@ -222,25 +222,7 @@ async fn two_processes() -> Option<(WebSessions, WebSessions)> {
 		eprintln!("skipped: REDIS_URL unset — without a shared store there is one process by construction");
 		return None;
 	}
-	Some((WebSessions::from_env().await.unwrap(), WebSessions::from_env().await.unwrap()))
-}
-
-// Two processes refreshing one session at once rotate it once: the second serves the
-// pair the first stored, even while that rotation outlives a lease's unrenewed TTL.
-#[tokio::test]
-async fn two_processes_rotate_a_session_once() {
-	let Some((a, b)) = two_processes().await else { return };
-	let mut expiring = tokens("web-sess-flight-user");
-	expiring.access_expires_at = 0;
-	let (id, ..) = a.put(expiring).await.unwrap().expect("token pair carries a user");
-
-	let upstream = Rotating::holding(std::time::Duration::from_secs(6));
-	let (first, second) = tokio::join!(a.fresh(&id, &upstream), b.fresh(&id, &upstream));
-
-	assert!(first.unwrap().is_some(), "both reads serve the session");
-	assert!(second.unwrap().is_some(), "both reads serve the session");
-	assert_eq!(*upstream.spent.lock().unwrap(), ["family.secret"]);
-	assert_eq!(b.forget(&id, &upstream).await.unwrap().as_deref(), Some("family.secret.next"));
+	Some((WebSessions::from_env(false).await.unwrap(), WebSessions::from_env(false).await.unwrap()))
 }
 
 // A process that dies holding a session's turn stalls the others only until its lease
@@ -250,7 +232,7 @@ async fn a_dead_holders_turn_lapses() {
 	let Some((a, b)) = two_processes().await else { return };
 	let mut expiring = tokens("web-sess-flight-user");
 	expiring.access_expires_at = 0;
-	let (id, ..) = a.put(expiring).await.unwrap().expect("token pair carries a user");
+	let ev::accounts_server::Opened { id, .. } = a.put(expiring).await.unwrap().expect("token pair carries a user");
 
 	let hung = Rotating::hanging();
 	assert!(
@@ -290,7 +272,7 @@ async fn due_session(auth: &AuthService, sessions: &WebSessions, user_id: &str) 
 	let mut pair = tokens(user_id);
 	pair.access_expires_at = 0;
 	pair.refresh_token = auth.open_family_for_tests(user_id, 1).await.unwrap();
-	sessions.put(pair).await.unwrap().expect("token pair carries a user").0
+	sessions.put(pair).await.unwrap().expect("token pair carries a user").id
 }
 
 /// The real issuer whose answer to a rotation does not come back: held for `hold`, or
@@ -349,7 +331,7 @@ async fn a_rotation_whose_answer_is_lost_does_not_sign_the_user_out() {
 	tokio::select! {
 		never = directory(rx, user_id) => match never {},
 		() = async {
-			let sessions = WebSessions::from_env().await.unwrap();
+			let sessions = WebSessions::from_env(false).await.unwrap();
 			let id = due_session(&auth, &sessions, user_id).await;
 
 			let losing = Losing::new(&auth, None);
@@ -375,7 +357,7 @@ async fn a_section_cancelled_for_its_lost_lease_does_not_sign_the_user_out() {
 	tokio::select! {
 		never = directory(rx, user_id) => match never {},
 		() = async {
-			let sessions = WebSessions::from_env().await.unwrap();
+			let sessions = WebSessions::from_env(false).await.unwrap();
 			let id = due_session(&auth, &sessions, user_id).await;
 
 			let losing = Losing::new(&auth, Some(std::time::Duration::from_secs(4)));

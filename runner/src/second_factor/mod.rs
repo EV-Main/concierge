@@ -11,7 +11,7 @@ mod totp;
 
 use std::{any::Any, marker::PhantomData};
 
-pub(crate) use binding::Binding;
+pub(crate) use binding::{Binding, Material};
 use evconcierge_auth::stepup::Aal;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;

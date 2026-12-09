@@ -22,14 +22,15 @@ use domain::{
 	error::DomainError,
 	users::{Email, User, UserStatus, Username},
 };
+use ev::accounts_server::{ConnectionState, CsrfOutcome};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
-	ports::{CodeIssue, CodePurpose, CodeRefusal, ConnectionState, SignUp, VerifyRefusal},
+	ports::{CodeIssue, CodePurpose, CodeRefusal, ConnectionRepository, SignUp, VerifyRefusal},
 	web::{
 		WebState, now_secs,
-		routes::{Caller, ClientIp, CsrfOutcome, clear_session, close, csrf_outcome, live_family_of, open_session, session_user},
+		routes::{Caller, ClientIp, clear_session, close, live_family_of, open_session, session_user},
 	},
 };
 
@@ -344,7 +345,7 @@ pub async fn methods(State(st): State<WebState>, jar: CookieJar) -> Answered {
 		Err(refusal) => return Ok((jar, Err(refusal))),
 	};
 	let consents = match &st.connections {
-		Some(deps) => match deps.custody.store().consents(user.id()).await {
+		Some(deps) => match deps.custody.grants().consents(user.id()).await {
 			Ok(consents) => consents.into_iter().map(|c| json!({ "provider": c.provider, "clientId": c.client_id, "name": c.name })).collect(),
 			Err(e) => return Ok((jar, Err(internal("consents not read", e)))),
 		},
@@ -485,7 +486,7 @@ pub(super) fn require_fresh(caller: &Caller) -> Result<(), Refusal> {
 
 /// End the browser's session as a sign-out does and hand back the jar that clears it.
 pub(super) async fn end_session(st: &super::Inner, jar: CookieJar) -> CookieJar {
-	if let Some(id) = jar.get(&st.cookies.session).map(|c| c.value().to_owned())
+	if let Some(id) = jar.get(&st.sessions.cookies().session).map(|c| c.value().to_owned())
 		&& let Err(e) = close(st, &id).await
 	{
 		// The cookies are cleared regardless; a session the store still holds dies at its
@@ -504,7 +505,7 @@ pub(super) struct Signed {
 /// The caller behind a state-changing request with a session: CSRF first, as everywhere,
 /// then [`gate`].
 pub(super) async fn signed_in(st: &super::Inner, jar: &CookieJar, headers: &HeaderMap) -> Result<Signed, Halt> {
-	match csrf_outcome(st, jar, headers).await.map_err(|_| INTERNAL)? {
+	match st.sessions.sessions.csrf(jar, headers).await.map_err(Refusal::from)? {
 		CsrfOutcome::Ok => {}
 		CsrfOutcome::NoSession => return Err(unauthenticated().into()),
 		CsrfOutcome::Mismatch => return Err(Refusal(StatusCode::FORBIDDEN, "csrf").into()),
@@ -542,7 +543,7 @@ pub(super) async fn signed_in_live(st: &super::Inner, jar: &CookieJar, headers: 
 /// The refresh-family half of [`signed_in_live`], for a route that cannot carry the CSRF
 /// token and so reads the session as [`signed_in_read`] does.
 pub(super) async fn require_live(st: &super::Inner, jar: &CookieJar, signed: Signed) -> Result<Signed, Halt> {
-	let Some(id) = jar.get(&st.cookies.session).map(|c| c.value().to_owned()) else {
+	let Some(id) = jar.get(&st.sessions.cookies().session).map(|c| c.value().to_owned()) else {
 		return Err(unauthenticated().into());
 	};
 	match live_family_of(st, &id).await {
@@ -615,30 +616,26 @@ async fn connections_of(st: &super::Inner, user: &User) -> Result<Vec<Value>, Re
 	let Some(deps) = &st.connections else {
 		return Ok(Vec::new());
 	};
-	let store = deps.custody.store();
-	let rows = store.connections(user.id()).await.map_err(|e| internal("connections not read", e))?;
-	let staff = user.role() != domain::authz::Role::Investor;
-	let now = now_secs();
-	let mut out = Vec::new();
-	for row in rows.iter().filter(|row| row.provider == domain::auth::Provider::Github) {
-		let used_by = match staff {
-			true => store.used_by(row.provider).await.map_err(|e| internal("connection users not read", e))?,
-			false => Vec::new(),
-		};
-		let (state, broken_reason): (&str, Option<&str>) = match row.state_at(now) {
-			ConnectionState::Linked => ("linked", None),
-			ConnectionState::Active => ("active", None),
-			ConnectionState::Broken(reason) => ("broken", Some(reason.into())),
-		};
-		out.push(json!({
-			"provider": row.provider.as_str(),
-			"login": row.login,
-			"displayName": row.display_name,
-			"state": state,
-			"brokenReason": broken_reason,
-			"lapsesAt": row.grant.as_ref().map(|g| g.refresh_expires_at),
-			"usedBy": used_by,
-		}));
-	}
-	Ok(out)
+	let store = deps.custody.grants();
+	let Some(held) = store.connection(user.id()).await.map_err(|e| internal("connections not read", e))? else {
+		return Ok(Vec::new());
+	};
+	let used_by = match user.role() != domain::authz::Role::Investor {
+		true => store.used_by(domain::auth::Provider::Github).await.map_err(|e| internal("connection users not read", e))?,
+		false => Vec::new(),
+	};
+	let (state, broken_reason) = match held.state_at(now_secs()) {
+		ConnectionState::Linked => ("linked", None),
+		ConnectionState::Active => ("active", None),
+		ConnectionState::Broken(reason) => ("broken", Some(reason.as_str())),
+	};
+	Ok(vec![json!({
+		"provider": "github",
+		"login": held.login,
+		"displayName": held.name,
+		"state": state,
+		"brokenReason": broken_reason,
+		"lapsesAt": held.grant().map(|g| g.refresh_expires_at),
+		"usedBy": used_by,
+	})])
 }

@@ -42,11 +42,12 @@ use axum::{
 };
 use axum_extra::extract::cookie::CookieJar;
 use domain::users::UserId;
+use ev::accounts_server::is_s256;
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
-	relying_party::{Admission, Requester, is_s256_challenge},
+	relying_party::{Admission, Requester},
 	web::{
 		WebState, accounts, now_secs,
 		routes::{ClientIp, live_family_of, minted_auth_time, minted_token_version},
@@ -135,7 +136,7 @@ pub async fn authorize(State(st): State<WebState>, jar: CookieJar, headers: Head
 		None => return back.error("invalid_request"),
 		Some(_) => return back.error("unsupported_response_type"),
 	}
-	let Some(code_challenge) = q.code_challenge.as_deref().filter(|c| is_s256_challenge(c)) else {
+	let Some(code_challenge) = q.code_challenge.as_deref().filter(|c| is_s256(c)) else {
 		return back.error("invalid_request");
 	};
 	if q.code_challenge_method.as_deref() != Some("S256") {
@@ -198,7 +199,7 @@ pub async fn authorize(State(st): State<WebState>, jar: CookieJar, headers: Head
 		None => jar,
 	};
 
-	let session_id = jar.get(&st.cookies.session).map(|c| c.value().to_string());
+	let session_id = jar.get(&st.sessions.cookies().session).map(|c| c.value().to_string());
 	let live = match session_id.as_deref() {
 		Some(id) => match live_session(st, id).await {
 			Ok(live) => live.map(|(fresh, family)| (id, fresh, family)),
@@ -216,7 +217,7 @@ pub async fn authorize(State(st): State<WebState>, jar: CookieJar, headers: Head
 	let auth_time = minted_auth_time(&fresh.access_token);
 	// The session view may have rotated the access token; the browser gets the new one
 	// exactly as `/auth/session` hands it out, whatever this route answers.
-	let refreshed = jar.clone().add(st.cookies.server_cookie(st.cookies.access.clone(), fresh.access_token, fresh.remaining_secs));
+	let refreshed = jar.clone().add(st.sessions.access(fresh.access_token, fresh.remaining_secs));
 
 	let Ok(user) = Uuid::parse_str(&fresh.user.user_id).map(UserId::from_raw) else {
 		return (refreshed, back.error("access_denied")).into_response();
@@ -335,7 +336,7 @@ async fn live_session(st: &super::Inner, session_id: &str) -> color_eyre::Result
 }
 
 /// The client's redirect_uri, once it is known to be registered.
-pub(super) struct Back<'a> {
+struct Back<'a> {
 	pub(super) redirect_uri: &'a str,
 	pub(super) state: Option<&'a str>,
 }

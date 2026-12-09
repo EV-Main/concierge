@@ -96,7 +96,7 @@ pub fn inert_sign_in(pool: &sqlx::PgPool) -> concierge::web::SignInDeps {
 
 pub fn sign_in_with_turnstile(pool: &sqlx::PgPool, turnstile: &str) -> concierge::web::SignInDeps {
 	concierge::web::SignInDeps {
-		providers: Vec::new(),
+		providers: ev::accounts_server::Providers::default(),
 		turnstile: concierge::web::Turnstile::new("test-secret".into(), turnstile.into()),
 		credentials: Arc::new(concierge::infrastructure::credentials::PgCredentials::new(pool.clone())),
 		mail_wake: Arc::new(tokio::sync::Notify::new()),

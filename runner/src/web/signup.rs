@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::{
 	ports::{SignUpConfirmRefusal, VerifyRefusal},
 	web::{
-		WebState, now_secs, random_token,
+		WebState, now_secs,
 		routes::ClientIp,
 		sign_in::{Body, Refusal, code_refusal, guard, internal, sent, signed_in_as},
 	},
@@ -82,7 +82,7 @@ fn digest(ticket: &str) -> [u8; 32] {
 /// Its absence costs the caller the scope-host path only: the address can still be
 /// confirmed on evinvest.ltd.
 pub(super) async fn ticket_for(st: &super::Inner, user: UserId) -> Option<String> {
-	let ticket = random_token(32);
+	let ticket = ev::accounts_server::random(32);
 	match st.credentials.issue_signup_ticket(user, &digest(&ticket), now_secs()).await {
 		Ok(()) => Some(ticket),
 		Err(e) => {

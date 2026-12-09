@@ -10,7 +10,7 @@
 //! stub. There is no money plane here: the consilium mounted here decides OWNERSHIP,
 //! and the money plane runs its own over its own mirrored roster.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc, time::Duration};
 
 use color_eyre::{
 	Result,
@@ -26,8 +26,11 @@ use concierge::{
 	relying_party::{self, ClientTokenAuthenticator, RelyingParties},
 	web,
 };
-use ev::error_monitoring::{self, Config as SentryConfig};
-use evconcierge_auth::{AuthConfig, AuthService, Verifier, VerifierConfig, grpc_auth_layer, oauth::OAuthProvider, provisioner_channel};
+use ev::{
+	accounts_server::{Flights, GitHub, Google, Providers, Seal},
+	error_monitoring::{self, Config as SentryConfig},
+};
+use evconcierge_auth::{AuthConfig, AuthService, Verifier, VerifierConfig, grpc_auth_layer, provisioner_channel};
 use evconcierge_contracts::concierge::v1::{
 	CheckRequest, CheckResponse,
 	approval_execution_service_server::ApprovalExecutionServiceServer,
@@ -51,6 +54,8 @@ use tower::{Layer, ServiceBuilder};
 use tower_http::trace::TraceLayer;
 
 const MIN_IDENTITY_PEPPER_LEN: usize = 32;
+/// Outlasts GitHub's refresh round trip and a dead holder's lease.
+const CONNECTION_REFRESH_WAIT: Duration = Duration::from_secs(15);
 
 // Sentry must be initialised before the async runtime starts — no #[tokio::main].
 fn main() -> Result<()> {
@@ -139,12 +144,12 @@ async fn run(config: config::AppConfig) -> Result<()> {
 	let seal_key = config
 		.second_factor_seal_key_file
 		.as_deref()
-		.map(|path| concierge::seal::SealKey::from_file("SECOND_FACTOR_SEAL_KEY_FILE", path))
+		.map(|path| Seal::from_file(Path::new(path)).wrap_err("SECOND_FACTOR_SEAL_KEY_FILE"))
 		.transpose()?;
 	// Every GitHub sign-in records a grant, and a grant is only ever kept sealed: there is no
 	// "GitHub without custody".
 	let connection_seal = match (&auth_config.github, config.connection_seal_key_file.as_deref()) {
-		(Some(_), Some(path)) => Some(concierge::seal::SealKey::from_file("CONNECTION_SEAL_KEY_FILE", path)?),
+		(Some(_), Some(path)) => Some(Seal::from_file(Path::new(path)).wrap_err("CONNECTION_SEAL_KEY_FILE")?),
 		(Some(_), None) => bail!("GITHUB_CLIENT_ID is set and CONNECTION_SEAL_KEY_FILE is not: every GitHub sign-in records a grant, which is kept only sealed"),
 		(None, _) => None,
 	};
@@ -253,20 +258,33 @@ async fn run(config: config::AppConfig) -> Result<()> {
 			.context("failed to build the sign-in allowlist")?,
 	);
 	let connection_store: Arc<dyn concierge::ports::ConnectionRepository> = Arc::new(infrastructure::connections::PgConnections::new(pool.clone()));
-	let custody = match (connection_seal, &auth_config.github) {
-		(Some(seal), Some(github)) => Some(Arc::new(
-			concierge::connections::Custody::try_new(seal, connection_store.clone(), evconcierge_auth::github::GithubOauth::new(github))
-				.await
-				.context("failed to build the connection custody")?,
-		)),
+	let providers = Providers {
+		google: auth_config.google.clone().map(Google::new),
+		github: auth_config.github.clone().map(GitHub::new),
+	};
+	let custody = match (connection_seal, &providers.github) {
+		(Some(seal), Some(github)) => {
+			let refreshes = match std::env::var("REDIS_URL").ok().filter(|u| !u.is_empty()) {
+				Some(url) => Flights::shared(
+					"connection",
+					CONNECTION_REFRESH_WAIT,
+					redis::Client::open(url)
+						.context("invalid REDIS_URL")?
+						.get_connection_manager()
+						.await
+						.context("connection refreshes: redis connect")?,
+				),
+				None => Flights::local("connection", CONNECTION_REFRESH_WAIT),
+			};
+			Some(Arc::new(concierge::connections::Custody::new(
+				github.clone(),
+				infrastructure::connections::PgConnections::new(pool.clone()),
+				seal,
+				refreshes,
+			)))
+		}
 		_ => None,
 	};
-	let providers: Vec<OAuthProvider> = auth_config
-		.google
-		.iter()
-		.map(OAuthProvider::google)
-		.chain(auth_config.github.iter().map(OAuthProvider::github))
-		.collect();
 	let auth_service = AuthService::try_new(auth_config, provisioner)
 		.await
 		.context("failed to build the auth service")?
@@ -646,7 +664,7 @@ fn mfe_assets(dir: Option<&str>) -> Option<web::mfe::MfeAssets> {
 		tracing::info!("WEB_MFE_DIR is unset: /mfe/concierge/* is not served");
 		return None;
 	};
-	match web::mfe::MfeAssets::open(std::path::Path::new(dir)) {
+	match web::mfe::MfeAssets::open(Path::new(dir)) {
 		Ok(assets) => Some(assets),
 		Err(e) => {
 			tracing::error!(error = ?e, "micro-frontend bundles unavailable: /mfe/concierge/* is not served");

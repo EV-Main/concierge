@@ -14,7 +14,7 @@ use axum::{
 	routing::{delete, get, post},
 };
 use concierge::{connections::Custody, infrastructure::connections::PgConnections};
-use evconcierge_auth::{OAuthClientConfig, github::GithubOauth, oauth::OAuthProvider};
+use ev::accounts_server::{Client, Flights, GitHub};
 use serde_json::{Value, json};
 
 pub const CLIENT_ID: &str = "gh-client";
@@ -50,25 +50,22 @@ impl Github {
 		Self { world, base }
 	}
 
-	fn config() -> OAuthClientConfig {
-		OAuthClientConfig {
-			client_id: CLIENT_ID.into(),
-			client_secret: "gh-secret".into(),
-		}
-	}
-
-	pub fn provider(&self) -> OAuthProvider {
-		OAuthProvider::github_at(&Self::config(), &format!("{}/login/oauth/access_token", self.base), &self.base)
+	pub fn provider(&self) -> GitHub {
+		let client = Client {
+			id: CLIENT_ID.into(),
+			secret: "gh-secret".into(),
+		};
+		GitHub::at(client, &self.base, &self.base)
 	}
 
 	/// The custody of the suites' connections, under a throwaway seal key.
-	pub async fn custody(&self, pool: &sqlx::PgPool) -> Arc<Custody> {
-		let oauth = GithubOauth::at(&Self::config(), &format!("{}/login/oauth/access_token", self.base), &self.base);
-		Arc::new(
-			Custody::try_new(super::web::seal("CONNECTION_SEAL_KEY_FILE"), Arc::new(PgConnections::new(pool.clone())), oauth)
-				.await
-				.unwrap(),
-		)
+	pub fn custody(&self, pool: &sqlx::PgPool) -> Arc<Custody> {
+		Arc::new(Custody::new(
+			self.provider(),
+			PgConnections::new(pool.clone()),
+			super::web::seal(),
+			Flights::local("connection", std::time::Duration::from_secs(15)),
+		))
 	}
 
 	/// `code` will sign `person` in.

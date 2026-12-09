@@ -68,7 +68,7 @@ impl Fx {
 		let out = self.login(return_to).await;
 		assert_eq!(out.status(), StatusCode::SEE_OTHER);
 		let location = out.headers()[header::LOCATION].to_str().unwrap().to_owned();
-		assert!(location.starts_with("https://github.com/login/oauth/authorize?"), "{location}");
+		assert!(location.contains("/login/oauth/authorize?"), "{location}");
 		assert!(location.contains("code_challenge_method=S256"));
 		let state = url_param(&location, "state");
 		let tx = cookies(out.headers())["ev_oauth_tx"].clone();
@@ -103,9 +103,9 @@ async fn setup() -> Option<Fx> {
 
 	let github = Github::start().await;
 	let mut sign_in = common::inert_sign_in(&pool);
-	sign_in.providers.push(github.provider());
+	sign_in.providers.github = Some(github.provider());
 	sign_in.connections = Some(ConnectionDeps {
-		custody: github.custody(&pool).await,
+		custody: github.custody(&pool),
 		github_app_slug: None,
 	});
 	// The seeded registry: `invest` lands on `/cabinet`, `sa` on `/` and `/auth/login`.

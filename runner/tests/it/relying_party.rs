@@ -25,10 +25,11 @@ use concierge::{
 	},
 	platform::Platform,
 	ports::{ClientRecord, RelyingPartyRepository, UserDirectoryRepository},
-	relying_party::{Admission, ClientTokenAuthenticator, RelyingParties, Requester, s256_challenge},
+	relying_party::{Admission, ClientTokenAuthenticator, RelyingParties, Requester},
 	web::{self, KycDeps},
 };
 use domain::users::UserId;
+use ev::accounts_server::{random, s256};
 use evconcierge_auth::{AuthConfig, AuthService, Claims, SigningConfig, TokenType, Verifier, VerifierConfig, grpc_auth_layer, provisioner_channel};
 use evconcierge_contracts::concierge::v1::{
 	ClientTokenResponse, ExchangeCodeRequest, GetMeRequest, GetPlatformConfigRequest, RefreshClientTokenRequest, TokenResponse, UpdateProfileRequest, UserSummary,
@@ -78,12 +79,6 @@ fn auth_config() -> AuthConfig {
 
 fn sha256(input: &str) -> Vec<u8> {
 	Sha256::digest(input.as_bytes()).to_vec()
-}
-
-fn random(n: usize) -> String {
-	let mut buf = vec![0u8; n];
-	getrandom::fill(&mut buf).unwrap();
-	URL_SAFE_NO_PAD.encode(buf)
 }
 
 /// One registered client, private to the test that made it.
@@ -159,7 +154,7 @@ impl Fx {
 			.issue_code(
 				&client,
 				&self.client.redirect_uri,
-				&s256_challenge(&verifier),
+				&s256(&verifier),
 				user,
 				token_version,
 				Requester {
@@ -727,9 +722,9 @@ async fn signed_in_browser_at(fx: &Fx, user: UserId, auth_time: Option<u64>) -> 
 /// A locker entry for an existing family whose access token states `auth_time` — what a
 /// re-authentication leaves in the locker (`WebSessions::reauthenticated`, `reauth.rs`).
 async fn browser_session(user: UserId, token_version: u64, refresh_token: &str, auth_time: Option<u64>) -> String {
-	let sessions = web::WebSessions::from_env().await.expect("session store");
+	let sessions = web::WebSessions::from_env(false).await.expect("session store");
 	let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-	let (id, ..) = sessions
+	let ev::accounts_server::Opened { id, .. } = sessions
 		.put(TokenResponse {
 			access_token: access_token_with(user, token_version, now as u64 + 900, auth_time),
 			access_expires_at: now + 900,
@@ -760,7 +755,7 @@ async fn session_cookie(fx: &Fx, user: UserId) -> Option<String> {
 async fn an_unregistered_redirect_uri_gets_a_page_never_a_redirect() {
 	let fx = fixture!();
 	let router = router(&fx).await;
-	let challenge = s256_challenge(&random(48));
+	let challenge = s256(&random(48));
 	let registered = fx.client.redirect_uri.clone();
 
 	for (client_id, redirect_uri) in [
@@ -786,7 +781,7 @@ async fn an_unregistered_redirect_uri_gets_a_page_never_a_redirect() {
 async fn without_a_session_authorize_sends_the_browser_to_sign_in_and_back() {
 	let fx = fixture!();
 	let router = router(&fx).await;
-	let challenge = s256_challenge(&random(48));
+	let challenge = s256(&random(48));
 
 	let answer = get(&router, &authorize_uri(&fx.client.id, &fx.client.redirect_uri, &challenge), None).await;
 	assert_eq!(answer.status, StatusCode::FOUND);
@@ -828,7 +823,7 @@ async fn a_cancelled_sign_in_is_refused_even_with_a_live_session() {
 		eprintln!("skipped: REDIS_URL unset — the router's session store would not see a session opened here");
 		return;
 	};
-	let plain = authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256_challenge(&random(48)));
+	let plain = authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256(&random(48)));
 	for reason in ["denied", "cancelled", ""] {
 		let location = get(&router, &format!("{plain}&auth_error={reason}"), Some(&cookie)).await.location.unwrap();
 		assert!(location.starts_with(&fx.client.redirect_uri), "{reason:?}: {location}");
@@ -854,7 +849,7 @@ async fn select_account_goes_past_a_live_session_to_the_sign_in_page() {
 		eprintln!("skipped: REDIS_URL unset — the router's session store would not see a session opened here");
 		return;
 	};
-	let challenge = s256_challenge(&random(48));
+	let challenge = s256(&random(48));
 	let uri = format!("{}&prompt=select_account", authorize_uri(&fx.client.id, &fx.client.redirect_uri, &challenge));
 
 	let location = get(&router, &uri, Some(&cookie)).await.location.unwrap();
@@ -887,7 +882,7 @@ async fn login_hint_authorizes_another_account_of_the_browser_and_makes_it_activ
 	let cookie = format!("{active_cookie}; ev_accounts={other_session}");
 
 	let verifier = random(48);
-	let uri = format!("{}&login_hint={other}", authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256_challenge(&verifier)));
+	let uri = format!("{}&login_hint={other}", authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256(&verifier)));
 	let answer = get(&router, &uri, Some(&cookie)).await;
 	let back = params(answer.location.as_deref().unwrap());
 	let tokens = fx.exchange(&back["code"], &verifier).await.expect("the issued code redeems with its verifier");
@@ -897,7 +892,7 @@ async fn login_hint_authorizes_another_account_of_the_browser_and_makes_it_activ
 
 	// An account the browser holds no session of is signed in first.
 	let stranger = fx.user().await;
-	let uri = format!("{}&login_hint={stranger}", authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256_challenge(&verifier)));
+	let uri = format!("{}&login_hint={stranger}", authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256(&verifier)));
 	let location = get(&router, &uri, Some(&cookie)).await.location.unwrap();
 	sign_in_return(&location);
 }
@@ -926,7 +921,7 @@ async fn authorize_issues_a_code_only_to_an_active_account() {
 		return;
 	};
 	let verifier = random(48);
-	let uri = authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256_challenge(&verifier));
+	let uri = authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256(&verifier));
 	fx.set_status(suspended, "disabled").await;
 
 	// Suspended: no code exists.
@@ -966,7 +961,7 @@ async fn a_session_minted_before_a_token_version_bump_gets_no_code_and_ends() {
 		"the precondition: the family is still live, so only token_version can refuse"
 	);
 
-	let challenge = s256_challenge(&random(48));
+	let challenge = s256(&random(48));
 	let answer = get(&router, &authorize_uri(&fx.client.id, &fx.client.redirect_uri, &challenge), Some(&cookie)).await;
 	assert_eq!(answer.status, StatusCode::FOUND);
 	let back = params(&sign_in_return(&answer.location.clone().unwrap()));
@@ -976,7 +971,10 @@ async fn a_session_minted_before_a_token_version_bump_gets_no_code_and_ends() {
 		"the session cookies are cleared"
 	);
 	let session_id = cookie.trim_start_matches("ev_session=");
-	assert!(web::WebSessions::from_env().await.unwrap().csrf(session_id).await.unwrap().is_none(), "the locker entry is gone");
+	assert!(
+		web::WebSessions::from_env(false).await.unwrap().csrf(session_id).await.unwrap().is_none(),
+		"the locker entry is gone"
+	);
 	assert!(fx.auth.live_family(&refresh_token).await.unwrap().is_none(), "the family is revoked upstream");
 	let codes: i64 = sqlx::query_scalar("SELECT count(*) FROM rp_codes WHERE user_id = $1")
 		.bind(squatted.raw())
@@ -1086,7 +1084,7 @@ async fn a_session_is_not_opened_off_a_code_whose_replay_is_still_committing() {
 async fn state_and_response_type_are_required() {
 	let fx = fixture!();
 	let router = router(&fx).await;
-	let good = authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256_challenge(&random(48)));
+	let good = authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256(&random(48)));
 
 	for (uri, error) in [
 		(good.replace("&state=st-123", ""), "invalid_request"),
@@ -1112,7 +1110,7 @@ async fn authorize_answers_leak_no_referrer_and_its_page_cannot_be_framed() {
 	assert_eq!(page.headers[header::REFERRER_POLICY], "no-referrer");
 	assert!(page.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("frame-ancestors 'none'"));
 
-	let redirect = get(&router, &authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256_challenge(&random(48))), None).await;
+	let redirect = get(&router, &authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256(&random(48))), None).await;
 	assert_eq!(redirect.status, StatusCode::FOUND);
 	assert_eq!(redirect.headers[header::REFERRER_POLICY], "no-referrer");
 }
@@ -1134,7 +1132,7 @@ async fn a_cabinet_session_revoked_upstream_does_not_authorize() {
 		eprintln!("skipped: REDIS_URL unset — the router's session store would not see a session opened here");
 		return;
 	};
-	let uri = authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256_challenge(&random(48)));
+	let uri = authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256(&random(48)));
 	let answer = get(&router, &uri, Some(&cookie)).await;
 	assert!(params(answer.location.as_deref().unwrap()).contains_key("code"), "a live session authorizes");
 	assert!(
@@ -1150,7 +1148,7 @@ async fn a_cabinet_session_revoked_upstream_does_not_authorize() {
 	sign_in_return(&location);
 	let session_id = cookie.trim_start_matches("ev_session=");
 	assert!(
-		web::WebSessions::from_env().await.unwrap().csrf(session_id).await.unwrap().is_none(),
+		web::WebSessions::from_env(false).await.unwrap().csrf(session_id).await.unwrap().is_none(),
 		"the dead locker entry is dropped"
 	);
 }
@@ -1161,7 +1159,7 @@ async fn a_cabinet_session_revoked_upstream_does_not_authorize() {
 async fn signed_into_client(fx: &Fx, router: &Router, user: UserId) -> Option<(String, ClientTokenResponse)> {
 	let (cookie, refresh_token) = signed_in_browser(fx, user).await?;
 	let verifier = random(48);
-	let answer = get(router, &authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256_challenge(&verifier)), Some(&cookie)).await;
+	let answer = get(router, &authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256(&verifier)), Some(&cookie)).await;
 	let code = params(answer.location.as_deref().unwrap())["code"].clone();
 	Some((refresh_token, fx.exchange(&code, &verifier).await.expect("exchange")))
 }
@@ -1356,7 +1354,7 @@ async fn max_age_sends_a_stale_session_to_confirm_and_only_a_confirmed_trip_stam
 		return;
 	};
 	let verifier = random(48);
-	let challenge = s256_challenge(&verifier);
+	let challenge = s256(&verifier);
 	let codes = || async {
 		sqlx::query_scalar::<_, i64>("SELECT count(*) FROM rp_codes WHERE user_id = $1")
 			.bind(user.raw())
@@ -1386,7 +1384,7 @@ async fn max_age_sends_a_stale_session_to_confirm_and_only_a_confirmed_trip_stam
 	// with autofill does it, most often in the second the trip began: the code carries the
 	// moved `auth_time`.
 	confirm_trip(&fx, &router, &cookie, &challenge).await;
-	let sessions = web::WebSessions::from_env().await.unwrap();
+	let sessions = web::WebSessions::from_env(false).await.unwrap();
 	let moved = sessions
 		.reauthenticated(session_id(&cookie), &user.to_string(), &fx.auth)
 		.await
@@ -1416,7 +1414,7 @@ async fn a_confirmation_counts_by_order_not_by_the_second() {
 		eprintln!("skipped: REDIS_URL unset — the router's session store would not see a session opened here");
 		return;
 	};
-	let sessions = web::WebSessions::from_env().await.unwrap();
+	let sessions = web::WebSessions::from_env(false).await.unwrap();
 	let reauth = || async {
 		sessions
 			.reauthenticated(session_id(&cookie), &user.to_string(), &fx.auth)
@@ -1427,13 +1425,13 @@ async fn a_confirmation_counts_by_order_not_by_the_second() {
 
 	// Before the trip: the session is fresh, but nothing confirmed THIS trip.
 	reauth().await;
-	let (_, back_path) = confirm_trip(&fx, &router, &cookie, &s256_challenge(&random(48))).await;
+	let (_, back_path) = confirm_trip(&fx, &router, &cookie, &s256(&random(48))).await;
 	let location = get(&router, &back_path, Some(&cookie)).await.location.unwrap();
 	assert_eq!(params(&location)["error"], "access_denied", "{location}");
 
 	// During the trip, with no time between the start and the proof.
 	let verifier = random(48);
-	let (_, back_path) = confirm_trip(&fx, &router, &cookie, &s256_challenge(&verifier)).await;
+	let (_, back_path) = confirm_trip(&fx, &router, &cookie, &s256(&verifier)).await;
 	let moved = reauth().await;
 	let location = get(&router, &back_path, Some(&cookie)).await.location.unwrap();
 	assert!(location.starts_with(&format!("{}?", fx.client.redirect_uri)), "{location}");
@@ -1460,25 +1458,25 @@ async fn only_a_trip_this_request_began_puts_auth_time_on_a_code() {
 
 	// Authenticated five seconds ago, no max_age: a code, and no claim on its token.
 	let verifier = random(48);
-	let plain = authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256_challenge(&verifier));
+	let plain = authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256(&verifier));
 	let location = get(&router, &plain, Some(&cookie)).await.location.unwrap();
 	let tokens = fx.exchange(&params(&location)["code"], &verifier).await.expect("a code as before");
 	assert!(claims_of(&tokens.access_token).get("auth_time").is_none(), "{:?}", claims_of(&tokens.access_token));
 
 	// max_age met by the session itself: a code, still without the claim.
 	let verifier = random(48);
-	let within = format!("{}&max_age=3600", authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256_challenge(&verifier)));
+	let within = format!("{}&max_age=3600", authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256(&verifier)));
 	let location = get(&router, &within, Some(&cookie)).await.location.unwrap();
 	let tokens = fx.exchange(&params(&location)["code"], &verifier).await.expect("max_age met");
 	assert!(claims_of(&tokens.access_token).get("auth_time").is_none());
 
 	// The old way-back mark, with no trip behind it, starts a trip; it confirms nothing.
-	let marked = format!("{}&max_age=0&reauth=done", authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256_challenge(&random(48))));
+	let marked = format!("{}&max_age=0&reauth=done", authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256(&random(48))));
 	confirm_return(&get(&router, &marked, Some(&cookie)).await.location.unwrap());
 
 	// A trip of another request (another PKCE challenge) or another session proves nothing
 	// for this one: back without a trip of its own, a stale session is sent to confirm.
-	let challenge = s256_challenge(&random(48));
+	let challenge = s256(&random(48));
 	let (_, back_path) = confirm_trip(&fx, &router, &cookie, &challenge).await;
 	let other = session_cookie(&fx, user).await.unwrap();
 	confirm_return(&get(&router, &back_path, Some(&other)).await.location.unwrap());
@@ -1499,7 +1497,7 @@ async fn max_age_is_checked_and_a_malformed_one_goes_back_as_invalid_request() {
 		eprintln!("skipped: REDIS_URL unset — the router's session store would not see a session opened here");
 		return;
 	};
-	let plain = authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256_challenge(&random(48)));
+	let plain = authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256(&random(48)));
 
 	let location = get(&router, &format!("{plain}&max_age=3600"), Some(&cookie)).await.location.unwrap();
 	assert!(params(&location).contains_key("code"), "ten minutes old meets max_age=3600: {location}");
@@ -1523,7 +1521,7 @@ async fn max_age_is_checked_and_a_malformed_one_goes_back_as_invalid_request() {
 async fn without_a_session_max_age_rides_through_the_sign_in() {
 	let fx = fixture!();
 	let router = router(&fx).await;
-	let uri = format!("{}&max_age=0", authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256_challenge(&random(48))));
+	let uri = format!("{}&max_age=0", authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256(&random(48))));
 	let location = get(&router, &uri, None).await.location.unwrap();
 	let back = params(&sign_in_return(&location));
 	assert_eq!(back["max_age"], "0");
@@ -1656,7 +1654,7 @@ async fn a_real_client_token_from_a_trip_proves_the_initiator_and_a_plain_one_do
 
 	// The ordinary sign-in token carries no auth_time: it proves nothing.
 	let verifier = random(48);
-	let location = get(&router, &authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256_challenge(&verifier)), Some(&cookie))
+	let location = get(&router, &authorize_uri(&fx.client.id, &fx.client.redirect_uri, &s256(&verifier)), Some(&cookie))
 		.await
 		.location
 		.unwrap();
@@ -1668,9 +1666,9 @@ async fn a_real_client_token_from_a_trip_proves_the_initiator_and_a_plain_one_do
 	// After a confirmation trip: the real verifier admits it and the proof is accepted —
 	// whatever the platform's owners then make of the roster, it is not the proof that fails.
 	let verifier = random(48);
-	let challenge = s256_challenge(&verifier);
+	let challenge = s256(&verifier);
 	let (_, back_path) = confirm_trip(&fx, &router, &cookie, &challenge).await;
-	let sessions = web::WebSessions::from_env().await.unwrap();
+	let sessions = web::WebSessions::from_env(false).await.unwrap();
 	sessions
 		.reauthenticated(session_id(&cookie), &user.to_string(), &fx.auth)
 		.await

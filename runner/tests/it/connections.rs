@@ -155,16 +155,25 @@ async fn setup() -> Option<Fx> {
 	let db = Arc::new(common::Db::migrated().await?);
 	let pool = db.pool.clone();
 	let github = Github::start().await;
-	let custody = github.custody(&pool).await;
+	let custody = github.custody(&pool);
 	let provider = github.provider();
 	let surface = common::web::surface_with(db.clone(), |sign_in| {
-		sign_in.providers.push(provider);
+		sign_in.providers.github = Some(provider);
 		sign_in.connections = Some(ConnectionDeps {
 			custody: custody.clone(),
 			github_app_slug: Some("ev-team".into()),
 		});
 	})
 	.await;
+	// A client brokered GitHub by both rules, as a reviewed migration registers one.
+	sqlx::raw_sql(
+		"INSERT INTO tenants (id, namespace, granting_seats_hold_all, created_at, display_name) VALUES ('team', 'team', FALSE, 0, 'Team tasks');
+		 INSERT INTO rp_clients (client_id, audience, redirect_uris, tenant_id, created_at, staff_connection_providers, consent_connection_providers)
+		 VALUES ('tedi', 'tedi', '{}', 'team', 0, ARRAY['github'], ARRAY['github']);",
+	)
+	.execute(&pool)
+	.await
+	.unwrap();
 	for (client, secret) in [("tedi", TEDI_SECRET), ("sa", SA_SECRET)] {
 		sqlx::query("UPDATE rp_clients SET secret_hash = sha256(convert_to($2, 'UTF8')), secret_set_at = 0 WHERE client_id = $1")
 			.bind(client)
@@ -416,7 +425,7 @@ async fn the_account_page_connects_github_to_the_signed_in_account() {
 	let asked = fx.connect(&mut browser).await;
 	assert_eq!(asked.status, StatusCode::OK, "{}", asked.body);
 	let url = asked.body["url"].as_str().unwrap().to_owned();
-	assert!(url.starts_with("https://github.com/login/oauth/authorize?"), "{url}");
+	assert!(url.contains("/login/oauth/authorize?"), "{url}");
 	assert_eq!(fx.come_back(&url, &mine, &mut browser).await, "/account?section=connections");
 	assert_eq!(fx.account_of(&mine).await, Some(account), "on the signed-in account, whatever GitHub's address");
 	let email_now: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")

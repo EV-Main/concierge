@@ -153,6 +153,7 @@ impl Listener {
 /// a second call (tests share a process) finds it already installed and is a no-op.
 pub fn install_crypto_provider() {
 	// `Err` here means a provider is already installed, which is the outcome wanted.
+	#[expect(deprecated, reason = "ring: it lacks post-quantum key exchange, which the bridge does not need")]
 	let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
