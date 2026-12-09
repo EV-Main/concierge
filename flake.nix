@@ -184,7 +184,6 @@
               KYC_IDENTITY_PEPPER = "optional";
               RP_CLIENT_SECRET_INVEST = "optional";
               RP_CLIENT_SECRET_SA = "optional";
-              RP_CLIENT_SECRET_TEDI = "optional";
               SECOND_FACTOR_SEAL_KEY = "optional";
               SERVICE_TOKEN = "optional";
             };
