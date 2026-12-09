@@ -40,7 +40,6 @@ lettre.workspace = true
 prost.workspace = true
 redis.workspace = true
 reqwest.workspace = true
-ring.workspace = true
 rustls.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
