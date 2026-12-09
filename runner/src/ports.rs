@@ -36,6 +36,7 @@ use domain::{
 	scope_catalog::{ApprovalKind, ApprovalLevel, NotificationTopic, ScopeCatalog, TopicDelivery},
 	users::{Email, ProfileFields, User, UserId, Username},
 };
+use ev::accounts_server::{Held, Kept, Sealed};
 use uuid::Uuid;
 
 use crate::{
@@ -908,19 +909,13 @@ pub trait SecondFactorRepository: Send + Sync {
 /// Every write is one statement or one transaction; the stream is written by trigger.
 #[async_trait]
 pub trait ConnectionRepository: Send + Sync {
-	async fn connections(&self, user: UserId) -> Result<Vec<ConnectionRow>, DomainError>;
-	async fn connection(&self, user: UserId, provider: Provider) -> Result<Option<ConnectionRow>, DomainError>;
-	/// The grant a sign-in brought, on the identity `resolve` just opened: active, verified now.
-	async fn record_grant(&self, user: UserId, provider: Provider, subject: &str, grant: NewGrant, now: i64) -> Result<(), DomainError>;
+	/// The account's GitHub connection.
+	async fn connection(&self, user: UserId) -> Result<Option<Held>, DomainError>;
 	/// The account page's "connect": the identity joins `user`, or refreshes its grant if
 	/// it already has. Serialised with `resolve` on the identity's lock.
-	async fn link(&self, user: UserId, provider: Provider, subject: &str, grant: NewGrant, now: i64) -> Result<LinkOutcome, DomainError>;
-	/// A refreshed grant, written only over the refresh token it was refreshed from.
-	/// `false`: the row moved meanwhile and nothing was written.
-	async fn store_refresh(&self, user: UserId, provider: Provider, spent: &[u8], grant: NewGrant, now: i64) -> Result<bool, DomainError>;
-	async fn mark_broken(&self, user: UserId, provider: Provider, reason: BrokenReason) -> Result<(), DomainError>;
+	async fn link(&self, user: UserId, kept: Kept, now: i64) -> Result<LinkOutcome, DomainError>;
 	/// Delete the connection unless nothing else would sign the account in.
-	async fn remove(&self, user: UserId, provider: Provider) -> Result<Removal, DomainError>;
+	async fn remove(&self, user: UserId) -> Result<Removal, DomainError>;
 	/// What the registry lets the client be brokered.
 	async fn client_providers(&self, client_id: &str) -> Result<ClientProviders, DomainError>;
 	/// The scopes whose clients may use `provider`'s connections by the staff rule, by display name.
@@ -1894,13 +1889,13 @@ pub struct SecondFactors {
 pub struct SealedFactor {
 	pub id: Uuid,
 	pub kind: crate::second_factor::FactorKind,
-	pub material: Vec<u8>,
+	pub material: Sealed<crate::second_factor::Material>,
 }
 
 /// What a check of one answer against one factor found.
 pub enum Verdict {
 	/// Proven; the material, sealed again, as it is kept from now on.
-	Right(Vec<u8>),
+	Right(Sealed<crate::second_factor::Material>),
 	Wrong,
 	/// Not shaped as an answer of the factor's kind: nothing was guessed, nothing is counted.
 	Malformed,
@@ -1950,67 +1945,6 @@ pub enum SecurityEvent {
 	Reset,
 }
 
-/// Why a connection's grant no longer works (`user_identities.broken_reason`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, strum::EnumString, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-pub enum BrokenReason {
-	/// The provider refused the refresh token: the person revoked the app.
-	Revoked,
-	/// The refresh token lapsed unused.
-	Expired,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ConnectionState {
-	/// Signs in; holds no grant.
-	Linked,
-	Active,
-	Broken(BrokenReason),
-}
-
-/// A grant as stored: both tokens sealed (`crate::connections`), expiries in unix seconds.
-#[derive(Clone, Debug)]
-pub struct SealedGrant {
-	pub access: Vec<u8>,
-	pub access_expires_at: i64,
-	pub refresh: Vec<u8>,
-	pub refresh_expires_at: i64,
-}
-
-/// An account's connection to a provider: its `user_identities` row (`docs/CONNECTIONS.md`).
-#[derive(Clone, Debug)]
-pub struct ConnectionRow {
-	pub user: UserId,
-	pub provider: Provider,
-	pub subject: String,
-	pub login: Option<String>,
-	pub display_name: Option<String>,
-	/// As stored; [`Self::state_at`] is what it means now.
-	pub state: ConnectionState,
-	pub linked_at: i64,
-	pub verified_at: Option<i64>,
-	/// `Some` exactly when the state is not `Linked` (`user_identities_grant`).
-	pub grant: Option<SealedGrant>,
-}
-
-impl ConnectionRow {
-	/// The state with lazy expiry applied: a grant whose refresh token lapsed is broken
-	/// whether or not anything has written so yet.
-	pub fn state_at(&self, now: i64) -> ConnectionState {
-		match (&self.state, &self.grant) {
-			(ConnectionState::Active, Some(grant)) if grant.refresh_expires_at <= now => ConnectionState::Broken(BrokenReason::Expired),
-			(state, _) => *state,
-		}
-	}
-}
-
-/// What a grant to store says, sealed by the caller.
-pub struct NewGrant {
-	pub sealed: SealedGrant,
-	/// `None` keeps what the row holds: the provider could not be asked.
-	pub profile: Option<(String, Option<String>)>,
-}
-
 pub enum LinkOutcome {
 	Linked,
 	/// The provider identity belongs to another account; identities never move.
@@ -2021,7 +1955,7 @@ pub enum LinkOutcome {
 
 pub enum Removal {
 	/// Gone; the row as it was, for revoking its grant at the provider.
-	Removed(Box<ConnectionRow>),
+	Removed(Box<Held>),
 	NotConnected,
 	/// Nothing else signs the account in.
 	LastMethod,
@@ -2048,7 +1982,6 @@ pub struct ConnectionEventRow {
 	pub event_id: Uuid,
 	pub user: UserId,
 	pub auth_subject: String,
-	pub provider: String,
 	pub subject: String,
 	pub login: Option<String>,
 	pub display_name: Option<String>,

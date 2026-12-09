@@ -6,6 +6,7 @@
 
 use async_trait::async_trait;
 use domain::{error::DomainError, users::UserId};
+use ev::accounts_server::Sealed;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -172,7 +173,7 @@ impl FactorRow {
 		Ok(SealedFactor {
 			id: self.id,
 			kind: kind_of(&self.kind)?,
-			material: self.material.clone(),
+			material: Sealed::from_stored(self.material.clone()),
 		})
 	}
 }
@@ -196,7 +197,7 @@ async fn checked(conn: &mut PgConnection, user: UserId, g: Guard, row: &FactorRo
 	count(conn, user, g, true, now).await?;
 	sqlx::query("UPDATE second_factors SET material = $2, last_used_at = $3 WHERE id = $1")
 		.bind(row.id)
-		.bind(material)
+		.bind(material.as_bytes())
 		.bind(now)
 		.execute(&mut *conn)
 		.await
@@ -259,7 +260,7 @@ impl SecondFactorRepository for PgSecondFactors {
 			.bind(user.raw())
 			.bind(kind)
 			.bind(label)
-			.bind(factor.material)
+			.bind(factor.material.as_bytes())
 			.bind(now)
 			.execute(&mut *tx)
 			.await

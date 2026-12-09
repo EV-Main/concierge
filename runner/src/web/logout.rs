@@ -17,12 +17,12 @@ use axum::{
 	response::{Html, IntoResponse, Response},
 };
 use axum_extra::extract::cookie::CookieJar;
+use ev::accounts_server::CsrfOutcome;
 use serde::Deserialize;
 
 use crate::web::{
 	WebState, accounts,
-	oauth::safe_return_to,
-	routes::{CsrfOutcome, clear_session, close, csrf_outcome_of, is_web_url, same_origin_path},
+	routes::{clear_session, close, home_or, is_web_url, same_origin_path},
 };
 
 /// Where the form posts: the public path, through the conductor's `/api/auth/*` rewrite.
@@ -112,7 +112,7 @@ pub async fn page(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap
 	let Some(target) = q.return_to.as_deref().and_then(|raw| return_target(st, raw)) else {
 		return refused(StatusCode::BAD_REQUEST, "This sign-out link is not valid.");
 	};
-	let Some(id) = jar.get(&st.cookies.session).map(|c| c.value().to_owned()) else {
+	let Some(id) = jar.get(&st.sessions.cookies().session).map(|c| c.value().to_owned()) else {
 		return see_other(&target);
 	};
 	let csrf = match st.sessions.csrf(&id).await {
@@ -141,7 +141,7 @@ pub async fn confirm(State(st): State<WebState>, jar: CookieJar, Form(form): For
 	let Some(target) = return_target(st, &form.return_to) else {
 		return refused(StatusCode::BAD_REQUEST, "This sign-out link is not valid.");
 	};
-	match csrf_outcome_of(st, &jar, Some(&form.csrf)).await {
+	match st.sessions.sessions.csrf_of(&jar, Some(&form.csrf)).await {
 		Ok(CsrfOutcome::Ok) => {}
 		Ok(CsrfOutcome::NoSession) => return (clear_session(st, jar), see_other(&target)).into_response(),
 		Ok(CsrfOutcome::Mismatch) =>
@@ -149,7 +149,10 @@ pub async fn confirm(State(st): State<WebState>, jar: CookieJar, Form(form): For
 				StatusCode::FORBIDDEN,
 				"This sign-out request could not be verified. Please try again from the site you came from.",
 			),
-		Err(_) => return refused(StatusCode::SERVICE_UNAVAILABLE, "Signing out is not available right now. Please try again."),
+		Err(e) => {
+			tracing::error!(error = ?e, "logout confirm: web session store failed");
+			return refused(StatusCode::SERVICE_UNAVAILABLE, "Signing out is not available right now. Please try again.");
+		}
 	}
 	// Unlike a gate that found the session over, the person asked to sign out and would be
 	// told they had while a session lived on: say it did not happen.
@@ -163,7 +166,7 @@ pub async fn confirm(State(st): State<WebState>, jar: CookieJar, Form(form): For
 				return unavailable(e);
 			}
 		}
-		let jar = jar.add(st.cookies.removal(st.cookies.accounts.clone(), true));
+		let jar = jar.add(st.sessions.cookies().removal(st.sessions.cookies().name("accounts"), true));
 		return (clear_session(st, jar), see_other(&target)).into_response();
 	};
 	// One account: the active one gives way to the next, another one only leaves the list.
@@ -232,13 +235,13 @@ fn confirm_page(w: &Words, csrf: &str, target: &str, account: Option<&str>) -> S
 }
 
 /// `raw` as an absolute landing: a scope origin followed by one of that scope's return
-/// paths, byte for byte, or this origin followed by a path `safe_return_to` keeps.
+/// paths, byte for byte, or this origin followed by a path `landing` keeps.
 pub(super) fn return_target(st: &super::Inner, raw: &str) -> Option<String> {
 	if !is_web_url(raw) {
 		return None;
 	}
 	if let Some(path) = same_origin_path(raw, &st.public_origin) {
-		return Some(format!("{}{}", st.public_origin, safe_return_to(Some(path))));
+		return Some(format!("{}{}", st.public_origin, home_or(Some(path))));
 	}
 	st.allowlist.current().origins.is_return_target(raw).then(|| raw.to_owned())
 }

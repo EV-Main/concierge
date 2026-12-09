@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use domain::error::DomainError;
-use subtle::ConstantTimeEq;
+use ev::accounts_server::same;
 use tonic::{Request, Status};
 
 /// Map a domain error to a gRPC status without leaking control-plane internals.
@@ -37,7 +37,7 @@ pub fn authenticate_service<T>(expected: Option<&Arc<str>>, request: &Request<T>
 		return Err(Status::unavailable(format!("{seam} not configured")));
 	};
 	match bearer_token(request) {
-		Some(presented) if bool::from(presented.as_bytes().ct_eq(expected.as_bytes())) => Ok(()),
+		Some(presented) if same(&presented, expected.as_bytes()) => Ok(()),
 		_ => Err(Status::unauthenticated(format!("invalid {seam} service token"))),
 	}
 }

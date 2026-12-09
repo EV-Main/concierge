@@ -27,13 +27,6 @@ pub enum ConciergeError {
 	/// travel as a header.
 	#[error("concierge client misconfigured: {0}")]
 	Config(String),
-	/// The OS refused randomness for a PKCE verifier or a state.
-	#[error("no randomness for {what}: {source}")]
-	Randomness {
-		what: &'static str,
-		#[source]
-		source: getrandom::Error,
-	},
 	/// Any other status: a bug on one side or the other.
 	#[error("concierge failed ({code:?}): {message}")]
 	Failed { code: Code, message: String },

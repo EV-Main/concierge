@@ -3,13 +3,17 @@
 A concierge account carries its connections to outside platforms, and every platform app
 may use them: a person connects GitHub once and every app knows their GitHub account,
 acts on GitHub as them and reaches exactly what their GitHub access reaches. GitHub is
-the first and only provider. The first consumer is `tedi` (Team tasks), open to everyone
-behind `/auth/gate/open`.
+the only provider: a connection is GitHub's by type.
+
+The mechanics are `ev_lib::accounts_server`'s: the GitHub App flow (`GitHub`), the custody
+(`Custody`: sealing, single-flighted refresh, compare-and-swap, lazy expiry, giving a grant
+back) and the single flight (`Flights`). This plane plugs in where grants are kept and who
+is served them.
 
 Wire: `contracts/proto/concierge/v1/connections.proto`. Code: `runner/src/connections.rs`
-(custody and `ConnectionService`), `runner/src/web/connections.rs` (the account page's
-routes and the consent page), `evconcierge_auth::github` (the GitHub App flow), migrations
-0052 and 0053.
+(`ConnectionService`), `runner/src/infrastructure/connections.rs` (`PgConnections`, the
+custody's `Grants<GitHub>`), `runner/src/web/connections.rs` (the account page's routes and
+the consent page), migrations 0052, 0053 and 0054.
 
 ```
  sign-in (/auth/login?provider=github) ──┐
@@ -27,7 +31,7 @@ routes and the consent page), `evconcierge_auth::github` (the GitHub App flow), 
  app backend ── client credential ──► ConnectionService
                                        ├ ListConnections(user_id)      → login, name, state; no token
                                        ├ GetConnectionToken(user_id, provider, force_refresh)
-                                       │                               → access token (refreshed under a single-flight lease)
+                                       │                               → access token (Custody::token)
                                        └ PullConnectionEvents(after, limit) → CONNECTION_CHANGED snapshots
  served iff account active ∧ ( provider ∈ rp_clients.staff_connection_providers ∧ persisted seat is staff
                             ∨ provider ∈ rp_clients.consent_connection_providers ∧ consent (account, client, provider) )
@@ -37,8 +41,9 @@ routes and the consent page), `evconcierge_auth::github` (the GitHub App flow), 
 
 "Link to sign in" and "connect" are one act and one row: `user_identities (provider,
 subject)`, with `login`, `display_name`, `state` and the grant — the access token, the
-refresh token and their expiries, each token sealed (AES-256-GCM, `crate::seal`) and bound
-to provider, subject, account and slot, so a blob copied anywhere else does not open.
+refresh token and their expiries, each token sealed (`ev_lib::accounts_server::Seal`,
+AES-256-GCM) and bound to provider, subject, account and slot (the library's grant binding,
+the account being the user id), so a blob copied anywhere else does not open.
 
 | `state` | Meaning | Tokens |
 | ------- | ------- | ------ |
@@ -109,12 +114,10 @@ client of a closed scope `FAILED_PRECONDITION`.
   (send the person there with `&return_to=<absolute URL>` appended) · `NOT_FOUND not_connected` · `FAILED_PRECONDITION
   not_authorized` (linked) · `FAILED_PRECONDITION connection_broken: <reason>` ·
   `UNAVAILABLE` (GitHub unreachable; nothing changed) · else the access token, refreshed
-  first when it has 10 minutes or less left or `force_refresh` is set. A refresh runs under
-  the Redis lease `flight:connection:<provider>:<subject>` (`web::single_flight`, the
-  `/kyc/start` precedent: a lease and not a row lock, because it spans a vendor round
-  trip) and re-reads the row after the lease, so a rotated refresh token is never spent
-  twice. Login and name seen on a refresh are written with the new tokens. The refresh
-  token never leaves this plane.
+  first when it has 10 minutes or less left or `force_refresh` is set: `Custody::token`,
+  single-flighted under the Redis lease `flight:connection:github:<subject>` and written
+  only over the refresh token it spent. Login and name seen on a refresh are written with
+  the new tokens. The refresh token never leaves this plane.
 - **`PullConnectionEvents`**: the pull contract of the other streams — exclusive
   `after_position`, `limit` 0 ⇒ 100, clamped to 500, at most 5 000 rows scanned per call,
   `next_position` the maximum position scanned. Filtered by provider, the account's seat
@@ -158,12 +161,12 @@ each connection, Withdraw per consent, and Remove ending every use at once.
 
 ## 5. Revocation and staleness
 
-Nothing listens to GitHub: the GitHub App's one webhook URL is the app's owner's (tedi).
+Nothing listens to GitHub: the GitHub App's one webhook URL is the app's owner's.
 
 - A refresh GitHub answers `bad_refresh_token` writes `broken/revoked`; the event follows
   and the call answers `connection_broken: revoked`.
 - `force_refresh` is how a consumer that got a 401 from GitHub on a brokered token makes
-  this plane find out now. tedi sends it when its webhook sees `github_app_authorization`.
+  this plane find out now, as on its webhook's `github_app_authorization`.
 - A refresh token past `refresh_expires_at` reads `broken/expired` on every read; the next
   broker call writes it, which emits the event.
 - `verified_at` (the provider last confirmed the grant) and `lapses_at` travel with every
@@ -178,32 +181,13 @@ Nothing listens to GitHub: the GitHub App's one webhook URL is the app's owner's
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | the GitHub App's client (not an OAuth app's) |
 | `CONNECTION_SEAL_KEY_FILE` | 32 random bytes, base64 (`head -c32 /dev/urandom \| base64`). Required whenever GitHub is configured: the boot is refused without it. Losing or rotating it breaks every connection; each person reconnects |
 | `GITHUB_APP_SLUG` | for the "choose repositories" link; unset ⇒ no link |
-| `RP_CLIENT_SECRET_TEDI` | the `tedi` client's secret, as every client's |
 
-The previous binary fed the new GitHub App credentials keeps working (it drops the
-tokens). The new binary fed the old OAuth app's credentials refuses every GitHub sign-in
-(`ProviderUnavailable`: no expiring user token), so the credentials switch BEFORE the
-deploy.
+## 7. GitHub App settings (outside this repo)
 
-## 7. Ops checklist (outside this repo)
+concierge holds only the App's client id and secret: no private key, no webhook secret.
 
-One platform GitHub App, owned by the EV-invest org — tedi's current app, transferred, or
-a new one tedi moves onto. A user-to-server token reaches the installations of THAT app ∩
-the person's own permissions, so one app means one install per org covers tedi's bot and
-the people's reach, and one permission set to review. concierge holds only the client id
-and secret: no private key, no webhook secret; tedi keeps those and the webhook.
-
-1. GitHub App settings:
-   - "Expire user authorization tokens": ON.
-   - Callback URL `https://evinvest.ltd/api/callback/auth/github`, plus the dev loopback.
-   - Account permission "Email addresses: read" (sign-in reads `/user/emails`).
-   - "Request user authorization (OAuth) during installation": OFF — this plane's
-     transaction owns the authorize trip.
-   - Repository permissions: what tedi needs.
-   - Generate a client secret.
-2. `rpi5.nix`: `GITHUB_CLIENT_ID`/`GITHUB_CLIENT_SECRET` to the App's, `GITHUB_APP_SLUG`,
-   `CONNECTION_SEAL_KEY_FILE` (a new Secret key, mounted as a file), `RP_CLIENT_SECRET_TEDI`.
-3. Deploy concierge (migration 0052 is expand-only).
-4. tedi adopts `evconcierge_client` 0.11 (`connection_token` with
-   `ConnectionUnusable::NotConsented`, `connections`, `pull_connection_events`).
-5. Retire the old OAuth app.
+- "Expire user authorization tokens": ON — a sign-in without them is refused.
+- Callback URL `https://evinvest.ltd/api/callback/auth/github`, plus the dev loopback.
+- Account permission "Email addresses: read" (sign-in reads `/user/emails`).
+- "Request user authorization (OAuth) during installation": OFF — this plane's sign-in in
+  flight owns the authorize trip.

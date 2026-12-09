@@ -8,11 +8,11 @@
 
 use async_trait::async_trait;
 use domain::error::DomainError;
+use ev::accounts_server::same;
 use hmac::{Hmac, Mac, digest::KeyInit};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
-use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::ports::{CallbackHeaders, KYC_CALLBACK_WINDOW_SECS, KycCallbackError, KycDecision, KycProvider, KycSession, KycStatus};
@@ -68,7 +68,7 @@ impl DiditKyc {
 			// `expect` on a builder that only fails when the TLS backend cannot be
 			// initialised: that is a broken process, at boot, before any request exists
 			// — the same class of failure as the CSPRNG being unavailable, and the same
-			// treatment it already gets in `web::random_token`.
+			// treatment it already gets in `ev::accounts_server::random`.
 			http: reqwest::Client::builder().timeout(SESSION_TIMEOUT).build().expect("reqwest client (TLS backend unavailable)"),
 			config,
 		}
@@ -242,13 +242,10 @@ pub(super) fn parse_webhook(secret: &str, identity_pepper: Option<&str>, headers
 /// V2 is tried first because it is the one the vendor recommends and the one that
 /// survives our own topology.
 ///
-/// Each individual comparison is `subtle::ConstantTimeEq`, so a near-miss and a wild
-/// guess take the same time and the digest cannot be recovered a byte at a time.
-/// Hex-rendering our own digest and lower-casing the caller's header are not
-/// secret-dependent, so they are safe to do in the clear. The explicit length guard is
-/// what keeps `ct_eq` meaningful: it answers "not equal" on a length mismatch, which
-/// alone would leave a wrong-length signature indistinguishable from a wrong one of the
-/// right length. Which of the two candidates matched is observable in the total time,
+/// Each individual comparison is constant-time (`same`), so a near-miss and a wild guess
+/// take the same time and the digest cannot be recovered a byte at a time. Hex-rendering our
+/// own digest and lower-casing the caller's header are not secret-dependent, so they are safe
+/// to do in the clear. Which of the two candidates matched is observable in the total time,
 /// and that is fine: it reveals the shape of the delivery, never the key.
 fn verify_signature(secret: &str, headers: &CallbackHeaders, body: &[u8]) -> Result<(), KycCallbackError> {
 	if let Some(presented) = headers.signature_v2.as_deref()
@@ -273,7 +270,7 @@ fn signature_matches(secret: &str, presented: &str, signed_bytes: &[u8]) -> bool
 	};
 	mac.update(signed_bytes);
 	let expected = hex_lower(&mac.finalize().into_bytes());
-	presented.len() == expected.len() && bool::from(presented.as_bytes().ct_eq(expected.as_bytes()))
+	same(presented, expected)
 }
 
 /// Rebuild the exact string Didit signs for `X-Signature-V2`.

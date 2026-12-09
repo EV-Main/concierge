@@ -244,7 +244,7 @@ impl Stepup {
 
 	/// Keep a new ceremony and name it.
 	async fn begin(&self, ceremony: Ceremony) -> (String, i64) {
-		let id = super::random_token(24);
+		let id = ev::accounts_server::random(24);
 		let expires_at = now_secs() + self.ttl_secs() as i64;
 		let mut open = self.open.lock().await;
 		open.retain(|_, c| c.born.elapsed() <= self.ttl);

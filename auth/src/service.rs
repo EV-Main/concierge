@@ -22,7 +22,7 @@ use crate::{
 	AuthError,
 	clients::{CatalogPublication, ClientGrant, ClientGrants, ClientRefresh, CodeRedemption, UpstreamRevocation},
 	config::AuthConfig,
-	management::{CliRedemption, IssuedRefresh, RefreshInspect, RefreshStore, SessionBounds},
+	management::{IssuedRefresh, RefreshInspect, RefreshStore, SessionBounds},
 	provisioner::{ProvisionedUser, Provisioner},
 	signer::{Signer, load_jwks},
 	stepup::{Aal, StepupProof},
@@ -245,17 +245,17 @@ impl AuthService {
 		Ok(token_response(access_token, access_exp, rotated.refresh, &summary))
 	}
 
-	/// A one-time code for a command-line tool's sign-in, alive `ttl_secs` and worth a session
-	/// to the holder of the verifier of `challenge` alone.
-	pub async fn issue_cli_code(&self, user_id: &str, token_version: u64, challenge: &str, ttl_secs: u64) -> Result<String, AuthError> {
+	/// A command-line tool's session for an account whose one-time code was just redeemed:
+	/// `(session, expires_at)`.
+	pub async fn open_cli(&self, user_id: &str, token_version: u64, user_agent: String, ip: String) -> Result<(String, u64), AuthError> {
 		let engine = &self.engine;
-		engine.refresh.issue_cli_code(user_id, token_version, challenge, ttl_secs, engine.session_bounds).await
+		let opened = engine.refresh.open_cli(user_id, token_version, engine.session_bounds, user_agent, ip).await?;
+		Ok((opened.token, opened.expires_at))
 	}
 
-	/// Spend a code of [`Self::issue_cli_code`], matching or not.
-	pub async fn redeem_cli_code(&self, code: &str, challenge: &str, user_agent: String, ip: String) -> Result<CliRedemption, AuthError> {
-		let engine = &self.engine;
-		engine.refresh.redeem_cli_code(code, challenge, engine.session_bounds, user_agent, ip).await
+	/// End a CLI session: its code came back after it opened it.
+	pub async fn close_cli(&self, session: &str) -> Result<(), AuthError> {
+		self.engine.refresh.revoke(session).await
 	}
 
 	/// Whose a CLI session is, re-read live on every presentation. One whose account is
@@ -576,18 +576,15 @@ mod tests {
 		assert_eq!(status.code(), tonic::Code::Unavailable);
 	}
 
-	// A CLI session opens the staff gate and no RPC here: not as the refresh token it is
-	// shaped like, nor by its one-time code — and a refused one is not read as reuse.
+	// A CLI session opens the staff gate and no RPC here, not as the refresh token it is
+	// shaped like — and a refused one is not read as reuse.
 	#[tokio::test]
 	async fn a_cli_session_is_no_refresh_token() {
 		let service = configured_with_directory(|_| Ok(active_user("user-cli", 0))).await;
 		let engine = &service.engine;
-		let code = service.issue_cli_code("user-cli", 0, "challenge", 60).await.unwrap();
-		let CliRedemption::Opened(session) = service.redeem_cli_code(&code, "challenge", String::new(), String::new()).await.unwrap() else {
-			panic!("the code's first presentation opens a session");
-		};
-		let pending = service.issue_cli_code("user-cli", 0, "challenge", 60).await.unwrap();
-		for token in [&session, &pending] {
+		let (session, _) = service.open_cli("user-cli", 0, String::new(), String::new()).await.unwrap();
+		{
+			let token = &session;
 			let refresh_token = token.clone();
 			assert!(service.refresh(Request::new(RefreshRequest { refresh_token })).await.is_err());
 			let refresh_token = token.clone();

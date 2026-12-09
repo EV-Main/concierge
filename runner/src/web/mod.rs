@@ -34,7 +34,6 @@ mod kyc;
 mod logout;
 pub mod mfe;
 mod notifications;
-mod oauth;
 pub mod origins;
 mod passkey;
 mod reauth;
@@ -43,7 +42,6 @@ pub mod second_factor;
 mod session;
 mod sign_in;
 mod signup;
-pub(crate) mod single_flight;
 pub mod stepup;
 mod turnstile;
 
@@ -58,10 +56,11 @@ use axum::{
 	middleware,
 	routing::{get, post},
 };
-use axum_extra::extract::cookie::{Cookie, SameSite};
+use color_eyre::eyre::Context;
 pub use connections::ConnectionDeps;
 use domain::users::UserId;
-use evconcierge_auth::{AuthService, oauth::OAuthProvider};
+use ev::accounts_server::{Flights, Providers, SignIn, cli::Codes};
+use evconcierge_auth::AuthService;
 /// Re-exported so the integration suite asserts against the cap the route actually
 /// enforces. A test that hard-coded the number would keep passing after someone raised
 /// it, and the number is what stands between one account and the vendor balance.
@@ -70,8 +69,7 @@ pub use kyc::START_MAX_PER_WINDOW;
 pub use passkey::SIGN_IN_STARTS_PER_MINUTE;
 /// Re-exported for the same reason: the suite drives re-authentication up to this budget.
 pub use reauth::ATTEMPTS_PER_WINDOW as REAUTH_ATTEMPTS_PER_WINDOW;
-pub use session::{Issuer, WebSessions};
-use time::Duration;
+pub use session::{Issuer, Kept, WebSessions};
 use tokio::sync::Notify;
 pub use turnstile::{SITEVERIFY, Turnstile, is_test_secret};
 use webauthn_rs::{
@@ -83,58 +81,11 @@ use crate::{
 	notification::RateLimiter,
 	ports::{CredentialRepository, GovernanceRepository, KycCaseRepository, KycProvider, NotificationRepository, UserDirectoryRepository},
 	relying_party::RelyingParties,
-	web::{allowlist::SignInAllowlist, oauth::OAuthTxStore, passkey::Ceremonies, single_flight::KeyedLocks},
+	web::{allowlist::SignInAllowlist, passkey::Ceremonies},
 };
 
-/// Cookie names + shared attributes. `__Host-` prefixed when secure (production);
-/// bare in http dev, since the prefix requires `Secure`.
-pub struct CookieNames {
-	pub session: String,
-	/// The browser's other signed-in accounts' session ids (`web::accounts`).
-	pub accounts: String,
-	pub csrf: String,
-	pub access: String,
-	pub oauth_tx: String,
-	secure: bool,
-}
-impl CookieNames {
-	pub fn new(secure: bool) -> Self {
-		let prefix = if secure { "__Host-" } else { "" };
-		Self {
-			session: format!("{prefix}ev_session"),
-			accounts: format!("{prefix}ev_accounts"),
-			csrf: format!("{prefix}ev_csrf"),
-			access: format!("{prefix}ev_access"),
-			oauth_tx: format!("{prefix}ev_oauth_tx"),
-			secure,
-		}
-	}
-
-	/// A server-side (HttpOnly) cookie carrying the shared base attributes.
-	pub fn server_cookie(&self, name: String, value: String, max_age: i64) -> Cookie<'static> {
-		self.build(name, value, max_age, true)
-	}
-
-	/// The CSRF cookie — NOT HttpOnly, so client JS can read it for the double-submit header.
-	pub fn readable_cookie(&self, name: String, value: String, max_age: i64) -> Cookie<'static> {
-		self.build(name, value, max_age, false)
-	}
-
-	/// An expiring cookie that clears `name` (empty value, `Max-Age=0`, same attributes).
-	pub fn removal(&self, name: String, http_only: bool) -> Cookie<'static> {
-		self.build(name, String::new(), 0, http_only)
-	}
-
-	fn build(&self, name: String, value: String, max_age: i64, http_only: bool) -> Cookie<'static> {
-		let mut c = Cookie::new(name, value);
-		c.set_path("/");
-		c.set_http_only(http_only);
-		c.set_secure(self.secure);
-		c.set_same_site(SameSite::Lax);
-		c.set_max_age(Duration::seconds(max_age));
-		c
-	}
-}
+/// Outlasts `/kyc/start`'s vendor call and its two statements, and a dead holder's lease.
+const KYC_START_WAIT: std::time::Duration = std::time::Duration::from_secs(crate::infrastructure::kyc::didit::SESSION_TIMEOUT.as_secs() + 5);
 
 /// Shared state for the auth HTTP routes. Cheaply cloneable.
 #[derive(Clone)]
@@ -154,13 +105,14 @@ impl WebState {
 	) -> color_eyre::Result<Self> {
 		let stepup = sign_in.stepup.map(stepup::Stepup::new);
 		let second_factor = sign_in.second_factor.map(second_factor::SecondFactor::new);
+		let redis = redis_from_env().await?;
+		let public_origin = public_origin.trim_end_matches('/').to_string();
 		Ok(Self {
 			inner: Arc::new(Inner {
 				auth,
-				oauth: OAuthTxStore::new(),
-				sessions: WebSessions::from_env().await?,
-				cookies: CookieNames::new(secure_cookies),
-				providers: sign_in.providers,
+				sessions: WebSessions::new(redis.clone(), secure_cookies),
+				sign_in: SignIn::new(sign_in.providers, Kept::from(redis.clone()), format!("{public_origin}/api/callback/auth")),
+				codes: Codes::new(Kept::from(redis.clone())),
 				turnstile: sign_in.turnstile,
 				credentials: sign_in.credentials,
 				mail_wake: sign_in.mail_wake,
@@ -174,10 +126,13 @@ impl WebState {
 				stepup,
 				second_factor,
 				connections: sign_in.connections,
-				public_origin: public_origin.trim_end_matches('/').to_string(),
+				public_origin,
 				users: kyc.users,
 				kyc_cases: kyc.cases,
-				kyc_starts: KeyedLocks::from_env("kyc").await?,
+				kyc_starts: match redis {
+					Some(conn) => Flights::shared("kyc", KYC_START_WAIT, conn),
+					None => Flights::local("kyc", KYC_START_WAIT),
+				},
 				notifications: kyc.notifications,
 				governance: kyc.governance,
 				kyc: kyc.provider,
@@ -192,7 +147,7 @@ impl WebState {
 /// What the sign-in routes need beyond the session machinery.
 pub struct SignInDeps {
 	/// The OAuth providers offered, each answering at `/callback/auth/<name>`.
-	pub providers: Vec<OAuthProvider>,
+	pub providers: Providers,
 	pub turnstile: Turnstile,
 	pub credentials: Arc<dyn CredentialRepository>,
 	/// The mail dispatcher's wake-up: a queued code leaves now rather than on the next tick.
@@ -366,12 +321,13 @@ pub fn router(state: WebState) -> Router {
 		.with_state(state)
 }
 
-/// An opaque identifier: `n` bytes of CSPRNG entropy, base64url-encoded (no padding).
-fn random_token(n: usize) -> String {
-	use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-	let mut buf = vec![0u8; n];
-	getrandom::fill(&mut buf).expect("CSPRNG unavailable");
-	URL_SAFE_NO_PAD.encode(buf)
+/// The central Redis when `REDIS_URL` is set.
+async fn redis_from_env() -> color_eyre::Result<Option<redis::aio::ConnectionManager>> {
+	let Some(url) = std::env::var("REDIS_URL").ok().filter(|u| !u.is_empty()) else {
+		return Ok(None);
+	};
+	let client = redis::Client::open(url.as_str()).context("invalid REDIS_URL")?;
+	Ok(Some(client.get_connection_manager().await.context("redis connect")?))
 }
 
 /// Current unix time in seconds (matches the proto `*_expires_at` fields).
@@ -384,11 +340,11 @@ struct Inner {
 	/// layer is just another (local) client of the same `Exchange`/`Refresh`/
 	/// `Logout` surface, so issuance semantics live in exactly one place.
 	auth: AuthService,
-	oauth: OAuthTxStore,
 	sessions: WebSessions,
-	cookies: CookieNames,
 	/// An absent provider's login answers 503 (mirrors the inert plane).
-	providers: Vec<OAuthProvider>,
+	sign_in: SignIn<Kept>,
+	/// A command-line tool's one-time codes (`web::cli`).
+	codes: Codes<Kept>,
 	turnstile: Turnstile,
 	credentials: Arc<dyn CredentialRepository>,
 	mail_wake: Arc<Notify>,
@@ -418,7 +374,7 @@ struct Inner {
 	kyc_cases: Arc<dyn KycCaseRepository>,
 	/// Per-user single-flight for `/kyc/start`: the start gate is a read, and this is
 	/// what stops two simultaneous starts from both passing it (#56).
-	kyc_starts: KeyedLocks<UserId>,
+	kyc_starts: Flights<UserId>,
 	notifications: Arc<dyn NotificationRepository>,
 	/// Reached for ONE thing: queueing the owners' alert when a verification verdict
 	/// contradicts a level an account already holds. That mail must not be switchable

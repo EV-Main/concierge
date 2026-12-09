@@ -3,8 +3,8 @@
 What a direction's backend (invest, admin, the Service-Arb panel) calls on concierge,
 the EV identity plane. Server-side only: the client secret never reaches a browser.
 
-- **Sign-in** is concierge's code flow with PKCE: `PkceVerifier` + `random_state` +
-  `Authorize::url` send the browser to `/api/auth/authorize`; the callback redeems the
+- **Sign-in** is concierge's code flow with PKCE: `ev_lib::accounts_server`'s `Verifier` and
+  `random` (the `state`) + `Authorize::url` send the browser to `/api/auth/authorize`; the callback redeems the
   code with `ConciergeClient::exchange_code`; `refresh_client_token` rotates the pair.
 - **`get_me`** — the one RPC a relying party's access token opens, and where the party
   re-reads `permissions`, the only thing it may gate on.
@@ -32,11 +32,12 @@ the EV identity plane. Server-side only: the client secret never reaches a brows
   `REMOVED` (also what a withdrawn consent delivers).
 
 ```rust
-use evconcierge_client::{Authorize, ClientConfig, ConciergeClient, PkceVerifier, random_state};
+use ev_lib::accounts_server::{Verifier, random};
+use evconcierge_client::{Authorize, ClientConfig, ConciergeClient};
 
 let concierge = ConciergeClient::connect_lazy(ClientConfig::new(grpc_addr, "sa", secret))?;
-let verifier = PkceVerifier::generate()?;
-let state = random_state()?;
+let verifier = Verifier::new();
+let state = random(32);
 let location = Authorize { concierge_origin, client_id: "sa", redirect_uri, state: &state, verifier: &verifier, prompt: None }.url();
 // … the browser comes back with `code` …
 let tokens = concierge.exchange_code(&code, redirect_uri, &verifier).await?;

@@ -30,7 +30,7 @@ concierge_iam.workspace = true
 data-encoding.workspace = true
 domain.workspace = true
 dotenvy.workspace = true
-ev = { workspace = true, features = ["analytics", "error_monitoring", "otel", "settings", "settings_drift"] }
+ev = { workspace = true, features = ["accounts_redis", "accounts_server", "analytics", "error_monitoring", "otel", "settings", "settings_drift"] }
 evconcierge_auth.workspace = true
 evconcierge_contracts.workspace = true
 form_urlencoded.workspace = true
@@ -40,7 +40,6 @@ lettre.workspace = true
 prost.workspace = true
 redis.workspace = true
 reqwest.workspace = true
-ring.workspace = true
 rustls.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -48,7 +47,6 @@ sha1.workspace = true
 sha2.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "migrate", "json"] }
 strum.workspace = true
-subtle.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 # `tls-ring` terminates TLS on the bridge listener (banking#199 phase 2) — the pure-Rust

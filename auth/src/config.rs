@@ -9,6 +9,7 @@
 use std::env;
 
 use color_eyre::eyre::{Context, Result, ensure};
+use ev::accounts_server::Client;
 
 use crate::claims::TokenType;
 
@@ -45,9 +46,9 @@ pub struct AuthConfig {
 	/// Signing/verification key material. `None` ⇒ auth disabled (dev/CI).
 	pub signing: Option<SigningConfig>,
 	/// `GOOGLE_CLIENT_ID`/`_SECRET`. `None` ⇒ no Google sign-in.
-	pub google: Option<OAuthClientConfig>,
+	pub google: Option<Client>,
 	/// `GITHUB_CLIENT_ID`/`_SECRET`. `None` ⇒ no GitHub sign-in.
-	pub github: Option<OAuthClientConfig>,
+	pub github: Option<Client>,
 }
 impl AuthConfig {
 	pub fn from_env() -> Result<Self> {
@@ -59,8 +60,8 @@ impl AuthConfig {
 			}),
 			_ => None,
 		};
-		let google = OAuthClientConfig::from_env("GOOGLE")?;
-		let github = OAuthClientConfig::from_env("GITHUB")?;
+		let google = client_from_env("GOOGLE")?;
+		let github = client_from_env("GITHUB")?;
 		let config = Self {
 			issuer: env::var("AUTH_ISSUER").unwrap_or_else(|_| "https://auth.concierge.ev".to_string()),
 			client_audience: env::var("AUTH_CLIENT_AUDIENCE").unwrap_or_else(|_| "concierge".to_string()),
@@ -105,24 +106,6 @@ pub struct SigningConfig {
 	/// `kid` and any retired-but-still-valid keys (make-before-break rotation).
 	pub jwks_json: String,
 }
-/// An OAuth2 confidential client's credentials. `Debug` is hand-written to redact the
-/// client secret (same footgun as [`SigningConfig`]).
-#[derive(Clone)]
-pub struct OAuthClientConfig {
-	pub client_id: String,
-	pub client_secret: String,
-}
-impl OAuthClientConfig {
-	/// `<PREFIX>_CLIENT_ID` + `<PREFIX>_CLIENT_SECRET`: both or neither.
-	fn from_env(prefix: &str) -> Result<Option<Self>> {
-		let read = |suffix: &str| env::var(format!("{prefix}_{suffix}")).ok().filter(|s| !s.is_empty());
-		match (read("CLIENT_ID"), read("CLIENT_SECRET")) {
-			(Some(client_id), Some(client_secret)) => Ok(Some(Self { client_id, client_secret })),
-			(None, None) => Ok(None),
-			_ => color_eyre::eyre::bail!("{prefix}_CLIENT_ID and {prefix}_CLIENT_SECRET are set together or not at all"),
-		}
-	}
-}
 /// Configuration a **downstream service** uses to build a [`Verifier`](crate::verifier::Verifier).
 #[derive(Clone, Debug)]
 pub struct VerifierConfig {
@@ -162,6 +145,16 @@ impl VerifierConfig {
 	}
 }
 
+/// `<PREFIX>_CLIENT_ID` + `<PREFIX>_CLIENT_SECRET`: both or neither.
+fn client_from_env(prefix: &str) -> Result<Option<Client>> {
+	let read = |suffix: &str| env::var(format!("{prefix}_{suffix}")).ok().filter(|s| !s.is_empty());
+	match (read("CLIENT_ID"), read("CLIENT_SECRET")) {
+		(Some(id), Some(secret)) => Ok(Some(Client { id, secret })),
+		(None, None) => Ok(None),
+		_ => color_eyre::eyre::bail!("{prefix}_CLIENT_ID and {prefix}_CLIENT_SECRET are set together or not at all"),
+	}
+}
+
 fn assert_plane(field: &str, value: &str) -> Result<()> {
 	ensure!(
 		value.contains(PLANE),
@@ -176,15 +169,6 @@ impl std::fmt::Debug for SigningConfig {
 			.field("signing_key_pem", &"<redacted>")
 			.field("kid", &self.kid)
 			.field("jwks_json", &self.jwks_json)
-			.finish()
-	}
-}
-
-impl std::fmt::Debug for OAuthClientConfig {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("OAuthClientConfig")
-			.field("client_id", &self.client_id)
-			.field("client_secret", &"<redacted>")
 			.finish()
 	}
 }
@@ -217,18 +201,6 @@ mod tests {
 		assert!(!rendered.contains("SUPERSECRETKEYMATERIAL"), "Debug leaked the signing key: {rendered}");
 		assert!(rendered.contains("<redacted>"));
 		assert!(rendered.contains("kid-1"));
-	}
-
-	#[test]
-	fn oauth_client_config_debug_redacts_client_secret() {
-		let cfg = OAuthClientConfig {
-			client_id: "client-1".to_string(),
-			client_secret: "SUPERSECRETOAUTH".to_string(),
-		};
-		let rendered = format!("{cfg:?}");
-		assert!(!rendered.contains("SUPERSECRETOAUTH"), "Debug leaked the client secret: {rendered}");
-		assert!(rendered.contains("<redacted>"));
-		assert!(rendered.contains("client-1"));
 	}
 
 	fn issuing(issuer: &str, client_audience: &str, service_audience: &str) -> AuthConfig {
@@ -293,10 +265,13 @@ mod tests {
 		static ENV_GUARD: Mutex<()> = Mutex::new(());
 		let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
 		let prior = env::var("AUTH_ISSUER").ok();
+		// SAFETY: ENV_GUARD serialises every test of this binary that touches the environment
 		unsafe { env::set_var("AUTH_ISSUER", "https://auth.banking.ev") };
 		let result = AuthConfig::from_env();
 		match prior {
+			// SAFETY: as above, under ENV_GUARD
 			Some(v) => unsafe { env::set_var("AUTH_ISSUER", v) },
+			// SAFETY: as above, under ENV_GUARD
 			None => unsafe { env::remove_var("AUTH_ISSUER") },
 		}
 		assert!(result.is_err(), "from_env must reject a banking issuer for the concierge plane");

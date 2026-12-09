@@ -4,12 +4,21 @@ A browser can be signed in to up to five accounts at once (`MAX_ACCOUNTS`). One 
 Switching between them needs no new sign-in. Implemented in `runner/src/web/accounts.rs` and
 `routes.rs`; the behaviour is pinned by `runner/tests/it/accounts.rs`.
 
+One account's session is `ev_lib::accounts_server::Sessions`'s: an opaque id in a cookie, what it
+holds kept in the central Redis (`accounts:session:<id>`) until its refresh window ends, its CSRF
+double-submit (`Csrf::DoubleSubmit`, header `x-ev-csrf`) and its renewal, one at a time and
+written ahead of the call so a lost answer is replayed rather than read as theft upstream.
+What it holds is this plane's (`web::session::Tokens`: the token pair and the account's
+summary); the access-token refresh, the live directory read, re-authentication and the
+browser's several accounts are this plane's, on top.
+
 ## Cookies
 
 | Cookie | Holds |
 | --- | --- |
 | `__Host-ev_session` | the ACTIVE account's session id |
 | `__Host-ev_csrf` | the active session's CSRF token |
+| `__Host-ev_oauth_tx` | a provider sign-in in flight (`ev_lib::accounts_server::SignIn`) |
 | `__Host-ev_access` | the active account's access JWT, what zones verify |
 | `__Host-ev_accounts` | the other accounts' session ids, most recently active first, `.`-joined |
 

@@ -27,18 +27,17 @@ use std::{
 	sync::Arc,
 };
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use color_eyre::eyre::{Result, bail, ensure};
 use domain::{
 	error::DomainError,
 	iam::Catalog,
 	users::{UserId, UserStatus},
 };
+use ev::accounts_server::{is_verifier, random, s256, same};
 use evconcierge_auth::{
 	AuthError, Authenticate, BoxFuture, CatalogPublication, Claims, ClientGrant, ClientGrantError, ClientGrants, ClientRefresh, CodeRedemption, UpstreamRevocation, Verifier,
 };
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::ports::{ClientRecord, CodeClaim, CodeOutcome, GrantRepository, NewCode, NewSession, PublishOutcome, RelyingPartyRepository, SessionRevocation, UserDirectoryRepository};
@@ -105,16 +104,6 @@ pub fn check_registered_redirects(client: &ClientRecord) -> Result<()> {
 		);
 	}
 	Ok(())
-}
-
-/// The S256 challenge of a PKCE verifier (RFC 7636 §4.2).
-pub fn s256_challenge(verifier: &str) -> String {
-	URL_SAFE_NO_PAD.encode(sha256(verifier.as_bytes()))
-}
-
-/// A syntactically valid S256 challenge: base64url of 32 bytes, no padding.
-pub fn is_s256_challenge(challenge: &str) -> bool {
-	challenge.len() == 43 && challenge.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Whether a user may be signed into a client right now.
@@ -217,7 +206,7 @@ impl RelyingParties {
 
 	/// Mint and store a one-time code; the code itself is returned and never stored.
 	pub async fn issue_code(&self, client: &ClientRecord, redirect_uri: &str, code_challenge: &str, user: UserId, token_version: u64, from: Requester<'_>) -> Result<String, DomainError> {
-		let code = random_secret();
+		let code = random(32);
 		let now = now_secs();
 		self.repo
 			.issue_code(NewCode {
@@ -263,9 +252,7 @@ impl RelyingParties {
 		let Some(stored) = client.secret_hash.as_deref() else {
 			return Err(ClientGrantError::InvalidClient);
 		};
-		// Both sides are 32-byte digests, so the length guard `ct_eq` needs is implicit.
-		let presented = sha256(secret.as_bytes());
-		if client.disabled || stored.len() != presented.len() || !bool::from(stored.ct_eq(&presented)) {
+		if client.disabled || !same(stored, sha256(secret.as_bytes())) {
 			// Debug, not Display: this is the caller's own string and may carry newlines.
 			tracing::warn!(client_id = ?truncate(client_id, 32), "relying party: client authentication failed");
 			return Err(ClientGrantError::InvalidClient);
@@ -319,7 +306,7 @@ impl RelyingParties {
 
 	async fn redeem_code(&self, redemption: CodeRedemption) -> Result<ClientGrant, ClientGrantError> {
 		let client = self.authenticate_client(&redemption.client_id, &redemption.client_secret).await?;
-		if !is_pkce_verifier(&redemption.code_verifier) {
+		if !is_verifier(&redemption.code_verifier) {
 			return Err(ClientGrantError::InvalidGrant);
 		}
 		let code_hash = sha256(redemption.code.as_bytes());
@@ -330,7 +317,7 @@ impl RelyingParties {
 				code_hash: &code_hash,
 				client_id: &client.client_id,
 				redirect_uri: &redemption.redirect_uri,
-				challenge_of_verifier: &s256_challenge(&redemption.code_verifier),
+				challenge_of_verifier: &s256(&redemption.code_verifier),
 				now,
 			})
 			.await
@@ -356,7 +343,7 @@ impl RelyingParties {
 		}
 
 		let session_id = Uuid::new_v4();
-		let secret = random_secret();
+		let secret = random(32);
 		let expires_at = now + REFRESH_TTL_SECS;
 		let opened = self
 			.repo
@@ -407,13 +394,13 @@ impl RelyingParties {
 		}
 
 		let presented = sha256(secret.as_bytes());
-		if !bool::from(session.current_hash.as_slice().ct_eq(&presented)) {
+		if !same(&session.current_hash, presented) {
 			// ANY wrong secret, not only the rotated-out one. The client has proved it is
 			// the client and names a real, live family of its own, so it holds the session
 			// id; a secret that does not match means somebody has the id without the
 			// credential — a leaked handle being guessed at. Ending the family costs the
 			// user one sign-in; letting the guessing go on costs nothing to the guesser.
-			let reused = session.prev_hash.as_deref().is_some_and(|prev| bool::from(prev.ct_eq(&presented)));
+			let reused = session.prev_hash.as_deref().is_some_and(|prev| same(prev, presented));
 			self.repo.revoke_session(session_id, SessionRevocation::RefreshReuse, now).await.map_err(unavailable)?;
 			tracing::error!(client_id = %client.client_id, user_id = %session.user, %session_id, reused, "relying party: wrong refresh secret for a live session — session revoked");
 			return Err(ClientGrantError::InvalidGrant);
@@ -435,7 +422,7 @@ impl RelyingParties {
 			}
 		};
 
-		let next = random_secret();
+		let next = random(32);
 		let expires_at = (now + REFRESH_TTL_SECS).min(session.absolute_expires_at);
 		if !self
 			.repo
@@ -488,17 +475,6 @@ fn valid_redirect_shape(uri: &str) -> bool {
 
 fn sha256(input: &[u8]) -> [u8; 32] {
 	Sha256::digest(input).into()
-}
-
-/// A PKCE verifier of the RFC's shape: 43-128 unreserved characters.
-fn is_pkce_verifier(verifier: &str) -> bool {
-	(43..=128).contains(&verifier.len()) && verifier.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
-}
-
-fn random_secret() -> String {
-	let mut buf = [0u8; 32];
-	getrandom::fill(&mut buf).expect("CSPRNG unavailable");
-	URL_SAFE_NO_PAD.encode(buf)
 }
 
 fn now_secs() -> i64 {
@@ -589,13 +565,6 @@ impl crate::ports::UserTokenVerifier for ClientTokenAuthenticator {
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn s256_matches_the_rfc_7636_example() {
-		assert_eq!(s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
-		assert!(is_s256_challenge("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"));
-		assert!(!is_s256_challenge("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-c="));
-	}
 
 	#[test]
 	fn dev_redirects_are_loopback_only_and_never_in_production() {

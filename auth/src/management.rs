@@ -27,10 +27,9 @@
 
 use std::{collections::HashMap, sync::Mutex};
 
+use ev::accounts_server::{digest, random, same};
 use jsonwebtoken::get_current_timestamp;
 use redis::aio::ConnectionManager;
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 
 use crate::AuthError;
 
@@ -73,15 +72,6 @@ pub struct SessionView {
 	pub last_seen: u64,
 	/// A command-line tool's session rather than a browser's.
 	pub cli: bool,
-}
-
-/// What presenting a CLI sign-in's one-time code came to.
-pub enum CliRedemption {
-	/// The session it opened.
-	Opened(String),
-	/// Presented again after it opened one, which is ended.
-	Replayed,
-	Refused,
 }
 
 /// Whose a presented CLI session is, and the `token_version` its code was issued under.
@@ -164,20 +154,11 @@ impl RefreshStore {
 		}
 	}
 
-	/// Open a family with no session yet: a one-time code that opens it for the holder of the
-	/// verifier of `challenge`, within `ttl_secs`.
-	pub async fn issue_cli_code(&self, user_id: &str, token_version: u64, challenge: &str, ttl_secs: u64, bounds: SessionBounds) -> Result<String, AuthError> {
+	/// A command-line tool's session for an account whose one-time code was just redeemed.
+	pub async fn open_cli(&self, user_id: &str, token_version: u64, bounds: SessionBounds, user_agent: String, ip: String) -> Result<IssuedRefresh, AuthError> {
 		match self {
-			Self::InProcess(s) => Ok(s.issue_cli_code(user_id, token_version, challenge, ttl_secs, bounds)),
-			Self::Redis(s) => s.issue_cli_code(user_id, token_version, challenge, ttl_secs, bounds).await,
-		}
-	}
-
-	/// Spend a code, matching or not: a family that does not become a session here is gone.
-	pub async fn redeem_cli_code(&self, code: &str, challenge: &str, bounds: SessionBounds, user_agent: String, ip: String) -> Result<CliRedemption, AuthError> {
-		match self {
-			Self::InProcess(s) => Ok(s.redeem_cli_code(code, challenge, bounds, user_agent, ip)),
-			Self::Redis(s) => s.redeem_cli_code(code, challenge, bounds, user_agent, ip).await,
+			Self::InProcess(s) => Ok(s.open_cli(user_id, token_version, bounds, user_agent, ip)),
+			Self::Redis(s) => s.open_cli(user_id, token_version, bounds, user_agent, ip).await,
 		}
 	}
 
@@ -246,7 +227,7 @@ impl InProcessRefreshStore {
 	/// fixes the immutable absolute deadline (and idle policy) for the family's life.
 	pub fn issue(&self, user_id: &str, token_version: u64, bounds: SessionBounds, user_agent: String, ip: String) -> IssuedRefresh {
 		let family = uuid::Uuid::new_v4().to_string();
-		let secret = uuid::Uuid::new_v4().to_string();
+		let secret = random(32);
 		let now = get_current_timestamp();
 		let expires_at = now + bounds.ttl_secs;
 		self.families.lock().unwrap_or_else(|e| e.into_inner()).insert(
@@ -296,9 +277,9 @@ impl InProcessRefreshStore {
 			return Err(AuthError::InvalidToken);
 		}
 
-		let current = ct_eq(live, secret);
-		let rotated_out = prev.as_deref().is_some_and(|prev| ct_eq(prev, secret));
-		let replayed = !current && rotated_out && ct_eq(live, next_secret);
+		let current = same(live.as_str(), secret);
+		let rotated_out = prev.as_deref().is_some_and(|prev| same(prev, secret));
+		let replayed = !current && rotated_out && same(live.as_str(), next_secret);
 		if current || replayed {
 			let expires_at = now + bounds.ttl_secs;
 			if current {
@@ -331,7 +312,7 @@ impl InProcessRefreshStore {
 		let Credential::Refresh { current, .. } = &fam.credential else { return None };
 		let now = get_current_timestamp();
 		let idle_expired = bounds.idle_timeout_secs != 0 && now.saturating_sub(fam.last_seen) > bounds.idle_timeout_secs;
-		if now >= fam.absolute_expires_at || idle_expired || now >= fam.expires_at || !ct_eq(current, secret) {
+		if now >= fam.absolute_expires_at || idle_expired || now >= fam.expires_at || !same(current, secret) {
 			return None;
 		}
 		let auth_time = now.max(fam.auth_time.unwrap_or(0));
@@ -361,79 +342,49 @@ impl InProcessRefreshStore {
 			return RefreshInspect::Invalid;
 		}
 		match &fam.credential {
-			Credential::Refresh { current, .. } if ct_eq(current, secret) => RefreshInspect::Current { user_id: fam.user_id.clone() },
-			Credential::Refresh { prev: Some(prev), .. } if ct_eq(prev, secret) => RefreshInspect::Reuse { user_id: fam.user_id.clone() },
+			Credential::Refresh { current, .. } if same(current, secret) => RefreshInspect::Current { user_id: fam.user_id.clone() },
+			Credential::Refresh { prev: Some(prev), .. } if same(prev, secret) => RefreshInspect::Reuse { user_id: fam.user_id.clone() },
 			Credential::Refresh { .. } | Credential::Cli { .. } => RefreshInspect::Invalid,
 		}
 	}
 
-	pub fn issue_cli_code(&self, user_id: &str, token_version: u64, challenge: &str, ttl_secs: u64, bounds: SessionBounds) -> String {
+	pub fn open_cli(&self, user_id: &str, token_version: u64, bounds: SessionBounds, user_agent: String, ip: String) -> IssuedRefresh {
 		let family = uuid::Uuid::new_v4().to_string();
-		let secret = uuid::Uuid::new_v4().to_string();
+		let opened = random(32);
 		let now = get_current_timestamp();
-		let mut map = self.families.lock().unwrap_or_else(|e| e.into_inner());
-		map.retain(|_, fam| now < fam.expires_at || !matches!(fam.credential, Credential::Cli { session: None, .. }));
-		map.insert(
+		let expires_at = now + bounds.ttl_secs.min(bounds.max_session_secs);
+		self.families.lock().unwrap_or_else(|e| e.into_inner()).insert(
 			family.clone(),
 			Family {
 				id: uuid::Uuid::new_v4().to_string(),
 				user_id: user_id.to_owned(),
-				credential: Credential::Cli {
-					code: digest(&secret),
-					challenge: challenge.to_owned(),
-					session: None,
-				},
+				credential: Credential::Cli { session: digest(&opened) },
 				token_version,
-				expires_at: now + ttl_secs,
+				expires_at,
 				absolute_expires_at: now + bounds.max_session_secs,
-				user_agent: String::new(),
-				ip: String::new(),
+				user_agent,
+				ip,
 				created_at: now,
 				last_seen: now,
 				auth_time: None,
 			},
 		);
-		format!("{family}.{secret}")
-	}
-
-	pub fn redeem_cli_code(&self, presented: &str, presented_challenge: &str, bounds: SessionBounds, user_agent: String, ip: String) -> CliRedemption {
-		let Some((family, secret)) = presented.split_once('.') else {
-			return CliRedemption::Refused;
-		};
-		let mut map = self.families.lock().unwrap_or_else(|e| e.into_inner());
-		let Some(fam) = map.get_mut(family) else {
-			return CliRedemption::Refused;
-		};
-		let Credential::Cli { code, challenge, session } = &mut fam.credential else {
-			return CliRedemption::Refused;
-		};
-		if !ct_eq(code, &digest(secret)) {
-			return CliRedemption::Refused;
+		IssuedRefresh {
+			token: format!("{family}.{opened}"),
+			expires_at,
+			auth_time: None,
 		}
-		let now = get_current_timestamp();
-		let replayed = session.is_some();
-		if replayed || now >= fam.expires_at || challenge != presented_challenge {
-			map.remove(family);
-			return if replayed { CliRedemption::Replayed } else { CliRedemption::Refused };
-		}
-		let opened = uuid::Uuid::new_v4().to_string();
-		*session = Some(digest(&opened));
-		fam.expires_at = (now + bounds.ttl_secs).min(fam.absolute_expires_at);
-		fam.last_seen = now;
-		fam.user_agent = user_agent;
-		fam.ip = ip;
-		CliRedemption::Opened(format!("{family}.{opened}"))
 	}
 
 	pub fn use_cli(&self, presented: &str, bounds: SessionBounds) -> Option<CliOwner> {
 		let (family, secret) = presented.split_once('.')?;
 		let mut map = self.families.lock().unwrap_or_else(|e| e.into_inner());
 		let fam = map.get_mut(family)?;
-		let Credential::Cli { session: Some(session), .. } = &fam.credential else {
+		let Credential::Cli { session } = &fam.credential else {
 			return None;
 		};
 		let now = get_current_timestamp();
-		if !ct_eq(session, &digest(secret)) || now >= fam.expires_at {
+		if !same(session, digest(secret)) || now >= fam.expires_at {
 			return None;
 		}
 		fam.expires_at = (now + bounds.ttl_secs).min(fam.absolute_expires_at);
@@ -463,7 +414,7 @@ impl InProcessRefreshStore {
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
 			.values()
-			.filter(|f| f.user_id == user_id && now < f.expires_at && !matches!(f.credential, Credential::Cli { session: None, .. }))
+			.filter(|f| f.user_id == user_id && now < f.expires_at)
 			.map(|f| SessionView {
 				id: f.id.clone(),
 				user_agent: f.user_agent.clone(),
@@ -517,7 +468,7 @@ impl InProcessRefreshStore {
 /// shared across replicas and durable across restarts.
 ///
 /// Layout: each family is a hash `refresh:fam:<family>` (current/prev secret — of a CLI's,
-/// `cli_code`/`cli_challenge`/`cli_session` digests instead, so no script or read that looks
+/// the `cli_session` digest instead, so no script or read that looks
 /// for `current` can match one — owner,
 /// the per-family `token_version` snapshot, the stable session id, sliding `expires_at`,
 /// the immutable `absolute_expires_at`, `last_seen`, device metadata). A per-user set
@@ -548,7 +499,7 @@ impl RedisRefreshStore {
 
 	pub async fn issue(&self, user_id: &str, token_version: u64, bounds: SessionBounds, user_agent: String, ip: String) -> Result<IssuedRefresh, AuthError> {
 		let family = uuid::Uuid::new_v4().to_string();
-		let secret = uuid::Uuid::new_v4().to_string();
+		let secret = random(32);
 		let session_id = uuid::Uuid::new_v4().to_string();
 		let now = get_current_timestamp();
 		let expires_at = now + bounds.ttl_secs;
@@ -684,21 +635,21 @@ impl RedisRefreshStore {
 			return Ok(RefreshInspect::Invalid);
 		}
 		let user_id = fields.get("user_id").cloned().unwrap_or_default();
-		if fields.get("current").is_some_and(|current| ct_eq(current, secret)) {
+		if fields.get("current").is_some_and(|current| same(current, secret)) {
 			Ok(RefreshInspect::Current { user_id })
-		} else if fields.get("prev").is_some_and(|prev| ct_eq(prev, secret)) {
+		} else if fields.get("prev").is_some_and(|prev| same(prev, secret)) {
 			Ok(RefreshInspect::Reuse { user_id })
 		} else {
 			Ok(RefreshInspect::Invalid)
 		}
 	}
 
-	pub async fn issue_cli_code(&self, user_id: &str, token_version: u64, challenge: &str, ttl_secs: u64, bounds: SessionBounds) -> Result<String, AuthError> {
+	pub async fn open_cli(&self, user_id: &str, token_version: u64, bounds: SessionBounds, user_agent: String, ip: String) -> Result<IssuedRefresh, AuthError> {
 		let family = uuid::Uuid::new_v4().to_string();
-		let secret = uuid::Uuid::new_v4().to_string();
+		let opened = random(32);
 		let now = get_current_timestamp();
-		let expires_at = now + ttl_secs;
 		let absolute_expires_at = now + bounds.max_session_secs;
+		let expires_at = now + bounds.ttl_secs.min(bounds.max_session_secs);
 
 		let mut conn = self.conn.clone();
 		redis::pipe()
@@ -708,48 +659,27 @@ impl RedisRefreshStore {
 				&[
 					("id", uuid::Uuid::new_v4().to_string().as_str()),
 					("user_id", user_id),
-					("cli_code", &digest(&secret)),
-					("cli_challenge", challenge),
+					("cli_session", &digest(&opened)),
 					("token_version", &token_version.to_string()),
 					("expires_at", &expires_at.to_string()),
 					("absolute_expires_at", &absolute_expires_at.to_string()),
+					("user_agent", &user_agent),
+					("ip", &ip),
 					("created_at", &now.to_string()),
 					("last_seen", &now.to_string()),
 				],
 			)
-			.expire_at(Self::fam_key(&family), expires_at as i64)
+			.expire_at(Self::fam_key(&family), absolute_expires_at as i64)
 			.sadd(Self::user_key(user_id), family.as_str())
 			.expire_at(Self::user_key(user_id), absolute_expires_at as i64)
 			.exec_async(&mut conn)
 			.await
 			.map_err(redis_err)?;
-		Ok(format!("{family}.{secret}"))
-	}
-
-	pub async fn redeem_cli_code(&self, code: &str, challenge: &str, bounds: SessionBounds, user_agent: String, ip: String) -> Result<CliRedemption, AuthError> {
-		let Some((family, secret)) = code.split_once('.') else {
-			return Ok(CliRedemption::Refused);
-		};
-		let opened = uuid::Uuid::new_v4().to_string();
-		let mut conn = self.conn.clone();
-		let outcome: String = REDEEM_CLI_CODE_SCRIPT
-			.key(Self::fam_key(family))
-			.arg(digest(secret))
-			.arg(challenge)
-			.arg(get_current_timestamp())
-			.arg(digest(&opened))
-			.arg(bounds.ttl_secs)
-			.arg(user_agent)
-			.arg(ip)
-			.invoke_async(&mut conn)
-			.await
-			.map_err(redis_err)?;
-		match outcome.as_str() {
-			"opened" => Ok(CliRedemption::Opened(format!("{family}.{opened}"))),
-			"replayed" => Ok(CliRedemption::Replayed),
-			"refused" => Ok(CliRedemption::Refused),
-			other => unreachable!("the script answers one of three words, not {other:?}"),
-		}
+		Ok(IssuedRefresh {
+			token: format!("{family}.{opened}"),
+			expires_at,
+			auth_time: None,
+		})
 	}
 
 	pub async fn use_cli(&self, session: &str, bounds: SessionBounds) -> Result<Option<CliOwner>, AuthError> {
@@ -808,7 +738,7 @@ impl RedisRefreshStore {
 			}
 			let expires_at = fields.get("expires_at").and_then(|v| v.parse().ok()).unwrap_or(0);
 			let cli = fields.contains_key("cli_session");
-			if now >= expires_at || (fields.contains_key("cli_code") && !cli) {
+			if now >= expires_at {
 				continue;
 			}
 			views.push(SessionView {
@@ -933,31 +863,6 @@ return { h['token_version'], tostring(auth_time) }
 	)
 });
 
-/// KEYS[1] = family hash. ARGV = presented code's digest, its verifier's challenge, now, the
-/// new session's digest, ttl_secs, user agent, ip. Any presentation but the first that
-/// matches deletes the family; its entry in the user's index is pruned by the next listing.
-static REDEEM_CLI_CODE_SCRIPT: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
-	redis::Script::new(
-		r#"
-local h = redis.call('HMGET', KEYS[1], 'cli_code', 'cli_challenge', 'cli_session', 'expires_at', 'absolute_expires_at')
-if not h[1] or h[1] ~= ARGV[1] then return 'refused' end
-local now = tonumber(ARGV[3])
-if h[3] then
-  redis.call('DEL', KEYS[1])
-  return 'replayed'
-end
-if h[2] ~= ARGV[2] or now >= tonumber(h[4]) then
-  redis.call('DEL', KEYS[1])
-  return 'refused'
-end
-local expires = string.format('%d', math.min(now + tonumber(ARGV[5]), tonumber(h[5])))
-redis.call('HSET', KEYS[1], 'cli_session', ARGV[4], 'expires_at', expires, 'last_seen', ARGV[3], 'user_agent', ARGV[6], 'ip', ARGV[7])
-redis.call('EXPIREAT', KEYS[1], h[5])
-return 'opened'
-"#,
-	)
-});
-
 /// KEYS[1] = family hash. ARGV = presented session's digest, now, ttl_secs. Returns
 /// `{user_id, token_version}`, or nil for anything but a live CLI session's secret.
 static USE_CLI_SCRIPT: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
@@ -995,26 +900,12 @@ fn redis_err(e: redis::RedisError) -> AuthError {
 	AuthError::Unavailable
 }
 
-/// Constant-time string equality for refresh secrets: an early length check (which
-/// only reveals length, never a guessed value) then a byte-wise `ConstantTimeEq` that
-/// does not short-circuit on the first differing byte.
-fn ct_eq(a: &str, b: &str) -> bool {
-	a.len() == b.len() && a.as_bytes().ct_eq(b.as_bytes()).into()
-}
-
-/// A code or a CLI session at rest, in hex. A plain digest and not a KDF: what it hides is
-/// CSPRNG output.
-fn digest(secret: &str) -> String {
-	Sha256::digest(secret.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 /// What a family is presented by. The two never stand in for one another.
 enum Credential {
 	/// A browser's refresh handle, rotated on every presentation.
 	Refresh { current: String, prev: Option<String> },
-	/// A command-line tool's: digests of a one-time code and of the session it opened, `None`
-	/// until it has. The code outlives its redemption, so a second one finds what it bought.
-	Cli { code: String, challenge: String, session: Option<String> },
+	/// A command-line tool's: the digest of its session.
+	Cli { session: String },
 }
 
 struct Family {

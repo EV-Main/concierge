@@ -5,8 +5,8 @@
 //! WebAuthn verifier pins the origin and the relying-party id on its own.
 //!
 //! A ceremony is two requests, so its state is kept here between them, keyed by an opaque
-//! id the browser echoes. In process, like the OAuth transaction (`oauth::OAuthTxStore`):
-//! a ceremony that lands on another replica fails and is simply begun again.
+//! id the browser echoes. In process: a ceremony that lands on another replica fails and is
+//! simply begun again.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -24,7 +24,7 @@ use webauthn_rs::{
 use crate::{
 	ports::PasskeyRow,
 	web::{
-		WebState, now_secs, random_token,
+		WebState, now_secs,
 		routes::ClientIp,
 		sign_in::{Answered, Body, Refusal, Signed, guard, internal, require_fresh, signed_in, signed_in_as, signed_in_live},
 	},
@@ -43,7 +43,7 @@ pub struct Ceremonies<T> {
 }
 impl<T> Ceremonies<T> {
 	pub(super) async fn put(&self, state: T) -> String {
-		let id = random_token(24);
+		let id = ev::accounts_server::random(24);
 		let now = now_secs();
 		let mut open = self.open.lock().await;
 		open.retain(|_, (_, at)| now - *at <= CEREMONY_TTL.as_secs() as i64);

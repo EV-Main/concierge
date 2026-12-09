@@ -25,18 +25,18 @@ use axum::{
 };
 use axum_extra::extract::cookie::CookieJar;
 use domain::{auth::Provider, users::UserId};
-use serde::Deserialize;
+use ev::accounts_server::{CsrfOutcome, Error};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
 	connections::Custody,
-	ports::Removal,
+	ports::{ConnectionRepository, Removal},
 	web::{
 		WebState,
 		logout::{STYLE, escape, guarded, origin_of, return_target},
-		oauth::{Challenge, OAUTH_TX_TTL},
 		reauth::{signed, verified_address},
-		routes::{CsrfOutcome, NotStaff, csrf_outcome_of, live_family_of, sign_in_at, signed_in_browser},
+		routes::{NotStaff, live_family_of, sign_in_at, signed_in_browser},
 		sign_in::{Answered, Body, Refusal, Signed, internal, require_fresh},
 	},
 };
@@ -55,7 +55,7 @@ pub struct ConnectionDeps {
 }
 
 /// A connect trip's binding: the account and the session that began it.
-#[derive(Clone)]
+#[derive(Deserialize, Serialize)]
 pub struct Link {
 	pub user: UserId,
 	pub family: String,
@@ -73,28 +73,25 @@ pub async fn connect(State(st): State<WebState>, jar: CookieJar, headers: Header
 	let id = caller.id;
 	let fresh = require_fresh(&caller);
 	let jar = caller.refreshed(st, jar);
-	let session = jar.get(&st.cookies.session).map(|c| c.value().to_owned()).expect("signed_in_live read this session");
+	let session = jar.get(&st.sessions.cookies().session).map(|c| c.value().to_owned()).expect("signed_in_live read this session");
 	let answer = async {
 		fresh?;
 		verified_address(&user)?;
-		let provider = connectable(st, &body.provider)?;
-		let oauth = st.provider(provider.as_str()).ok_or_else(unavailable)?;
+		connectable(st, &body.provider)?;
 		let family = live_family_of(st, &session)
 			.await
 			.map_err(|e| internal("connect: session family not read", e))?
 			.ok_or_else(|| Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
-		let ch = Challenge::new();
-		let link = Link { user: id, family };
-		let tx = st
-			.oauth
-			.put(oauth.name(), ch.state.clone(), ch.nonce.clone(), ch.code_verifier.clone(), LANDING.to_owned(), Some(link))
-			.await;
-		let url = oauth.authorize_url(&st.redirect_uri(oauth.name()), &ch.state, &ch.nonce, &ch.code_challenge);
-		Ok((tx, Json(json!({ "url": url }))))
+		let link = Some(Link { user: id, family });
+		st.sign_in
+			.begin(jar.clone(), st.sessions.cookies(), ev::accounts_server::Provider::GitHub, LANDING.to_owned(), link)
+			.await
+			.map_err(|e| internal("connect: the sign-in in flight was not kept", e))?
+			.ok_or_else(unavailable)
 	}
 	.await;
 	Ok(match answer {
-		Ok((tx, body)) => (jar.add(st.cookies.server_cookie(st.cookies.oauth_tx.clone(), tx, OAUTH_TX_TTL)), Ok(body)),
+		Ok((jar, url)) => (jar, Ok(Json(json!({ "url": url })))),
 		Err(refusal) => (jar, Err(refusal)),
 	})
 }
@@ -108,10 +105,19 @@ pub async fn remove(State(st): State<WebState>, jar: CookieJar, headers: HeaderM
 	let jar = caller.refreshed(st, jar);
 	let answer = async {
 		fresh?;
-		let provider = connectable(st, &body.provider)?;
+		connectable(st, &body.provider)?;
 		let custody = &st.connections.as_ref().expect("connectable checked it").custody;
-		match custody.remove(provider, id).await.map_err(|e| internal("connection not removed", e))? {
-			Removal::Removed(_) => Ok(Json(json!({ "ok": true }))),
+		match custody.grants().remove(id).await.map_err(|e| internal("connection not removed", e))? {
+			// The row goes first: the person asked us to let go, and a grant whose tokens we no
+			// longer hold opens nothing for us, so GitHub out of reach is logged, not answered.
+			Removal::Removed(held) => match custody.give_back(&id, &held).await {
+				Ok(()) => Ok(Json(json!({ "ok": true }))),
+				Err(Error::Provider(e)) => {
+					tracing::warn!(user = %id, error = %e, "connections: removed, but the provider did not take the grant back");
+					Ok(Json(json!({ "ok": true })))
+				}
+				Err(e) => Err(internal("connection removed, its grant not opened", e)),
+			},
 			Removal::NotConnected => Err(Refusal::new(StatusCode::NOT_FOUND, "not_connected")),
 			Removal::LastMethod => Err(Refusal::new(StatusCode::CONFLICT, "last_method")),
 		}
@@ -135,7 +141,7 @@ impl ConsentAsk {
 			_ => return Err(invalid()),
 		};
 		let target = return_target(st, &self.return_to).ok_or_else(invalid)?;
-		let store = st.connections.as_ref().expect("matched above").custody.store();
+		let store = st.connections.as_ref().expect("matched above").custody.grants();
 		match store.consentable(&self.client_id, provider).await {
 			Ok(Some(name)) => Ok(Checked { provider, target, name }),
 			Ok(None) => Err(invalid()),
@@ -193,7 +199,7 @@ pub async fn consent_page(State(st): State<WebState>, jar: CookieJar, query: Res
 		Err(NotStaff::Investor(_)) => unreachable!("signed_in_browser judges no seat"),
 		Err(NotStaff::Unknown(refusal)) => return refusal.into_response(),
 	};
-	let store = st.connections.as_ref().expect("checked").custody.store();
+	let store = st.connections.as_ref().expect("checked").custody.grants();
 	let given = match store.consents(user.id()).await {
 		Ok(consents) => consents.iter().any(|c| c.client_id == q.ask.client_id && c.provider == checked.provider.as_str()),
 		Err(e) => return internal("consent: consents not read", e).into_response(),
@@ -201,11 +207,11 @@ pub async fn consent_page(State(st): State<WebState>, jar: CookieJar, query: Res
 	if given {
 		return (jar, see_other(&checked.target)).into_response();
 	}
-	let login = match store.connection(user.id(), checked.provider).await {
+	let login = match store.connection(user.id()).await {
 		Ok(row) => row.and_then(|row| row.login),
 		Err(e) => return internal("consent: connection not read", e).into_response(),
 	};
-	let id = jar.get(&st.cookies.session).expect("signed_in_browser read the session it names").value();
+	let id = jar.get(&st.sessions.cookies().session).expect("signed_in_browser read the session it names").value();
 	let csrf = match st.sessions.csrf(id).await {
 		Ok(Some(csrf)) => csrf,
 		Ok(None) => return sign_in_at(st, &q.ask.path()).into_response(),
@@ -245,11 +251,14 @@ pub async fn consent(State(st): State<WebState>, jar: CookieJar, form: Result<Fo
 		Ok(checked) => checked,
 		Err(page) => return *page,
 	};
-	match csrf_outcome_of(st, &jar, Some(&csrf)).await {
+	match st.sessions.sessions.csrf_of(&jar, Some(&csrf)).await {
 		Ok(CsrfOutcome::Ok) => {}
 		Ok(CsrfOutcome::NoSession) => return sign_in_at(st, &ask.path()).into_response(),
 		Ok(CsrfOutcome::Mismatch) => return refused(StatusCode::FORBIDDEN, "This request could not be verified. Please start again from the app that sent you here."),
-		Err(_) => return unavailable_page(),
+		Err(e) => {
+			tracing::error!(error = ?e, "consent: web session store failed");
+			return unavailable_page();
+		}
 	}
 	let (jar, user) = match signed_in_browser(st, jar).await {
 		Ok(signed) => signed,
@@ -257,13 +266,13 @@ pub async fn consent(State(st): State<WebState>, jar: CookieJar, form: Result<Fo
 		Err(NotStaff::Investor(_)) => unreachable!("signed_in_browser judges no seat"),
 		Err(NotStaff::Unknown(refusal)) => return refusal.into_response(),
 	};
-	let id = jar.get(&st.cookies.session).expect("signed_in_browser read the session it names").value();
+	let id = jar.get(&st.sessions.cookies().session).expect("signed_in_browser read the session it names").value();
 	match live_family_of(st, id).await {
 		Ok(Some(_)) => {}
 		Ok(None) => return sign_in_at(st, &ask.path()).into_response(),
 		Err(e) => return internal("consent: refresh family unreadable", e).into_response(),
 	}
-	let store = st.connections.as_ref().expect("checked").custody.store();
+	let store = st.connections.as_ref().expect("checked").custody.grants();
 	if let Err(e) = store.consent(user.id(), &ask.client_id, checked.provider, now_secs()).await {
 		return internal("consent: not recorded", e).into_response();
 	}
@@ -286,7 +295,7 @@ pub async fn withdraw(State(st): State<WebState>, jar: CookieJar, headers: Heade
 	let jar = caller.refreshed(st, jar);
 	let answer = async {
 		let provider = connectable(st, &body.provider)?;
-		let store = st.connections.as_ref().expect("connectable checked it").custody.store();
+		let store = st.connections.as_ref().expect("connectable checked it").custody.grants();
 		match store.withdraw(user.id(), &body.client_id, provider).await.map_err(|e| internal("consent not withdrawn", e))? {
 			true => Ok(Json(json!({ "ok": true }))),
 			false => Err(Refusal::new(StatusCode::NOT_FOUND, "not_consented")),

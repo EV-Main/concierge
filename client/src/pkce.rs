@@ -1,57 +1,8 @@
-//! The front half of the code flow: a PKCE verifier and its S256 challenge, a `state`, and
-//! the URL that sends the browser to concierge's `GET /auth/authorize`.
-//!
-//! Where these live between the redirect and the callback (a sealed pre-login cookie, a
-//! server-side row) is the relying party's call; this module only makes them.
+//! The URL that sends the browser to concierge's `GET /auth/authorize`. Its PKCE verifier and
+//! `state` are `ev_lib::accounts_server`'s (`Verifier`, `random`); where they live between the
+//! redirect and the callback is the relying party's call.
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use sha2::{Digest, Sha256};
-
-use super::ConciergeError;
-
-/// 32 random bytes, the RFC 7636 recommendation: 43 base64url characters, inside its
-/// 43..=128 bound.
-const VERIFIER_BYTES: usize = 32;
-const STATE_BYTES: usize = 32;
-
-/// The secret half of PKCE. Kept server-side until the callback presents it to
-/// [`ConciergeClient::exchange_code`](super::ConciergeClient::exchange_code); only its
-/// [`challenge`](Self::challenge) goes to the browser.
-#[derive(Clone)]
-pub struct PkceVerifier(String);
-
-impl PkceVerifier {
-	pub fn generate() -> Result<Self, ConciergeError> {
-		Ok(Self(random_b64("a PKCE verifier", VERIFIER_BYTES)?))
-	}
-
-	/// A verifier read back from wherever the relying party kept it between the redirect and
-	/// the callback.
-	pub fn from_stored(verifier: impl Into<String>) -> Self {
-		Self(verifier.into())
-	}
-
-	pub fn as_str(&self) -> &str {
-		&self.0
-	}
-
-	/// `BASE64URL(SHA256(verifier))`, unpadded — the only method concierge accepts.
-	pub fn challenge(&self) -> String {
-		URL_SAFE_NO_PAD.encode(Sha256::digest(self.0.as_bytes()))
-	}
-}
-
-impl std::fmt::Debug for PkceVerifier {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str("PkceVerifier(<redacted>)")
-	}
-}
-
-/// An unguessable `state` for the authorize redirect. The callback compares it with the
-/// stored one in constant time and refuses a state it has seen before.
-pub fn random_state() -> Result<String, ConciergeError> {
-	random_b64("an authorize state", STATE_BYTES)
-}
+use ev::accounts_server::Verifier;
 
 /// Ask concierge to show its account picker even when the browser is already signed in.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,7 +20,7 @@ pub struct Authorize<'a> {
 	pub client_id: &'a str,
 	pub redirect_uri: &'a str,
 	pub state: &'a str,
-	pub verifier: &'a PkceVerifier,
+	pub verifier: &'a Verifier,
 	pub prompt: Option<Prompt>,
 }
 impl Authorize<'_> {
@@ -88,12 +39,6 @@ impl Authorize<'_> {
 		}
 		url
 	}
-}
-
-fn random_b64(what: &'static str, len: usize) -> Result<String, ConciergeError> {
-	let mut bytes = vec![0u8; len];
-	getrandom::fill(&mut bytes).map_err(|source| ConciergeError::Randomness { what, source })?;
-	Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 /// RFC 3986 query-component encoding: everything but the unreserved set is `%XX`.

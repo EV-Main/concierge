@@ -11,7 +11,7 @@
 //!   tonic server, and its web surface opens sessions through
 //!   [`AuthService::open_session`] once a sign-in named an account. It owns the signing
 //!   keys / JWKS / refresh store and reads accounts in process over the [`Provisioner`]
-//!   channel (auth → directory). The sign-in providers are [`oauth::OAuthProvider`]. Built [`AuthService::try_new`] with a signing key configured it
+//!   channel (auth → directory). The sign-in providers are `ev::accounts_server`'s. Built [`AuthService::try_new`] with a signing key configured it
 //!   mints real tokens; with none it runs inert ([`AuthError::NotConfigured`]).
 //!
 //! # For a downstream service (a separate repo)
@@ -44,18 +44,15 @@ pub mod verifier;
 
 // Issuance internals — host-only (used by `service` via `crate::`), not part of the
 // verify-side surface downstream service repos import, so kept private.
-pub mod github;
-mod google;
 mod management;
-pub mod oauth;
 mod signer;
 
 pub use claims::{Claims, TokenType};
 pub use clients::{BoxFuture, CatalogPublication, ClientGrant, ClientGrantError, ClientGrants, ClientRefresh, CodeRedemption, UpstreamRevocation};
-pub use config::{AuthConfig, OAuthClientConfig, SigningConfig, VerifierConfig};
+pub use config::{AuthConfig, SigningConfig, VerifierConfig};
+use ev::accounts_server::ProviderError;
 pub use interceptor::{AuthLayer, Authenticate, RestrictedCaller, claims_of, grpc_auth_layer};
 pub use jwks::{JwksCache, VerifyPolicy, verify_token};
-pub use management::CliRedemption;
 pub use provisioner::{ProvisionCommand, ProvisionRequest, ProvisionedUser, Provisioner, provisioner_channel};
 pub use service::{AuthService, Reauthenticated};
 pub use service_token::ServiceTokenSource;
@@ -82,15 +79,10 @@ pub enum AuthError {
 	/// No cached JWKS public key matches the token's `kid` header.
 	#[error("unknown signing key: {0}")]
 	UnknownKid(String),
-	/// The upstream identity provider (Google) rejected the exchange or returned an
-	/// unverifiable assertion.
-	#[error("identity provider error: {0}")]
-	Provider(String),
-	/// The upstream identity provider could not be reached or answered abnormally
-	/// (transport failure, 5xx, malformed response) — an operational incident, never
-	/// the caller's fault, so it must not render as a credential rejection.
-	#[error("identity provider unavailable: {0}")]
-	ProviderUnavailable(String),
+	/// The upstream identity provider refused the sign-in, or could not be asked: only the
+	/// second is an incident, and it never renders as a credential rejection.
+	#[error("identity provider: {0}")]
+	Provider(#[from] ProviderError),
 	/// The plane's own user directory refused the provisioning/lookup (unknown user,
 	/// invalid input, conflicting state) — a first-party outcome, never the IdP's
 	/// fault, so it must not render as a provider error.
@@ -105,7 +97,10 @@ impl AuthError {
 	/// Whether this is an operational incident worth reporting (5xx territory),
 	/// versus an expected client/dev outcome.
 	pub fn is_unexpected(&self) -> bool {
-		matches!(self, Self::Unavailable | Self::JwksFetch(_) | Self::ProviderUnavailable(_))
+		match self {
+			Self::Provider(e) => e.is_incident(),
+			other => matches!(other, Self::Unavailable | Self::JwksFetch(_)),
+		}
 	}
 }
 
@@ -116,8 +111,8 @@ impl From<&AuthError> for tonic::Status {
 			MissingToken => tonic::Status::unauthenticated("missing bearer token"),
 			InvalidToken => tonic::Status::unauthenticated("invalid or expired token"),
 			UnknownKid(_) => tonic::Status::unauthenticated("unknown signing key"),
+			Provider(e) if e.is_incident() => tonic::Status::unavailable("identity provider unavailable"),
 			Provider(_) => tonic::Status::unauthenticated("identity provider rejected the request"),
-			ProviderUnavailable(_) => tonic::Status::unavailable("identity provider unavailable"),
 			Directory(_) => tonic::Status::unauthenticated("user directory rejected the request"),
 			NotConfigured => tonic::Status::unavailable("auth not configured"),
 			Unavailable => tonic::Status::unavailable("auth service unavailable"),
@@ -141,11 +136,11 @@ mod tests {
 	// renders UNAVAILABLE (retry may help) and alerts.
 	#[test]
 	fn provider_failure_classes_map_to_distinct_statuses() {
-		let rejection = AuthError::Provider("invalid_grant".into());
+		let rejection = AuthError::Provider(ProviderError::Refused("invalid_grant".into()));
 		assert_eq!(tonic::Status::from(&rejection).code(), tonic::Code::Unauthenticated);
 		assert!(!rejection.is_unexpected());
 
-		let outage = AuthError::ProviderUnavailable("google returned 503".into());
+		let outage = AuthError::Provider(ProviderError::Unavailable("google returned 503".into()));
 		assert_eq!(tonic::Status::from(&outage).code(), tonic::Code::Unavailable);
 		assert!(outage.is_unexpected());
 	}

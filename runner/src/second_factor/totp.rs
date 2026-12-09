@@ -2,11 +2,11 @@
 //! parameters every such app computes, so none is offered as a choice.
 
 use data_encoding::BASE32_NOPAD;
+use ev::accounts_server::same;
 use evconcierge_auth::stepup::Aal;
 use hmac::{Hmac, Mac, digest::KeyInit};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
-use subtle::ConstantTimeEq;
 
 use super::{Factor, Wrong};
 
@@ -83,7 +83,7 @@ impl Factor for Totp {
 		let current = now.div_euclid(STEP_SECS);
 		let accepted = (current.saturating_sub(SKEW_STEPS)..=current + SKEW_STEPS)
 			.filter(|step| material.last_step.is_none_or(|last| *step > last))
-			.filter(|step| bool::from(code_at(&material.secret, *step).as_bytes().ct_eq(code.as_bytes())))
+			.filter(|step| same(code_at(&material.secret, *step), code))
 			.max();
 		match accepted {
 			Some(step) => {

@@ -1,5 +1,5 @@
 //! What a factor's sealed material is bound to: a blob copied onto another row, another
-//! account or another kind does not open (`crate::seal`).
+//! account or another kind does not open.
 
 use domain::users::UserId;
 use uuid::Uuid;
@@ -8,6 +8,9 @@ use super::FactorKind;
 
 const DOMAIN: &[u8] = b"concierge.second_factor.v1";
 
+/// A factor's material, as sealed.
+pub enum Material {}
+
 /// The row a blob belongs to.
 pub(crate) struct Binding {
 	pub factor: Uuid,
@@ -15,8 +18,10 @@ pub(crate) struct Binding {
 	pub kind: FactorKind,
 }
 
-impl Binding {
-	pub(crate) fn aad(&self) -> Vec<u8> {
+impl ev::accounts_server::Binding for Binding {
+	type Kind = Material;
+
+	fn aad(&self) -> Vec<u8> {
 		let kind: &'static str = self.kind.into();
 		[DOMAIN, self.factor.as_bytes(), self.user.raw().as_bytes(), kind.as_bytes()].concat()
 	}
@@ -24,6 +29,8 @@ impl Binding {
 
 #[cfg(test)]
 mod tests {
+	use ev::accounts_server::Binding as _;
+
 	use super::*;
 
 	#[test]

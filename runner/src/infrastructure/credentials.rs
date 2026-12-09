@@ -9,9 +9,9 @@ use domain::{
 	error::DomainError,
 	users::{AuthSubject, Email, User, UserId, UserStatus},
 };
+use ev::accounts_server::same;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
-use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use super::users::{Named, account_named, drain_outbox, free_username, insert_user, load_for_update, lock_email, update_row, verified_holder};
@@ -98,7 +98,7 @@ async fn redeem(conn: &mut PgConnection, email: &Email, purpose: &str, user: Opt
 	}
 	let attempts = row.attempts + 1;
 	let presented = digest(row.id, code.trim());
-	let matches = presented.len() == row.code_hash.len() && bool::from(presented.ct_eq(&row.code_hash));
+	let matches = same(&presented, &row.code_hash);
 	let burned = matches || attempts >= CODE_MAX_ATTEMPTS;
 	// `attempts` stores WRONG guesses only, so the account's daily sum is a count of them.
 	sqlx::query("UPDATE email_codes SET attempts = $2, burned_at = $3 WHERE id = $1")
