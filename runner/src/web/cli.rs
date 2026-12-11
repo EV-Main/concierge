@@ -21,11 +21,11 @@ use axum::{
 		rejection::{FormRejection, JsonRejection, QueryRejection},
 	},
 	http::{HeaderMap, HeaderValue, StatusCode, header},
-	response::{Html, IntoResponse, Redirect, Response},
+	response::{IntoResponse, Redirect, Response},
 };
 use axum_extra::extract::cookie::CookieJar;
 use ev::accounts_server::{
-	CsrfOutcome, Error,
+	Act, CsrfOutcome, Error, Page, Span,
 	cli::{Ask, Asked, Opened, Opens, Redeemed},
 };
 use evconcierge_auth::AuthService;
@@ -34,7 +34,6 @@ use serde_json::json;
 
 use crate::web::{
 	WebState, authorize,
-	logout::{STYLE, escape, guarded},
 	routes::{ClientIp, NotStaff, clear_session, is_staff, live_family_of, sign_in_at, staff},
 	sign_in::{Refusal, internal},
 };
@@ -88,25 +87,30 @@ pub async fn page(State(st): State<WebState>, jar: CookieJar, query: Result<Quer
 		Ok(None) => return turned_away(st, &ask, NotStaff::SignedOut(clear_session(st, jar))),
 		Err(e) => return internal("CLI sign-in: web session store failed", e).into_response(),
 	};
-	let body = format!(
-		"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-		 <meta name=\"color-scheme\" content=\"dark light\"><title>Sign in a command-line tool</title><style>{STYLE}</style></head>\n\
-		 <body><main><p class=\"brand\">EV Investment</p><h1>Sign in a command-line tool</h1>\n\
-		 <p>A command-line tool on this computer asks to open staff pages as <b>{email}</b>. Continue only if you have just started it yourself.</p>\n\
-		 <form method=\"post\" action=\"{PUBLIC_PATH}\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-		 <input type=\"hidden\" name=\"redirect_uri\" value=\"{redirect_uri}\"><input type=\"hidden\" name=\"state\" value=\"{state}\">\
-		 <input type=\"hidden\" name=\"code_challenge\" value=\"{code_challenge}\">\n\
-		 <button type=\"submit\">Sign in</button></form>\n\
-		 <a href=\"{cancel}\">Cancel</a></main></body></html>",
-		email = escape(user.email().as_str()),
-		csrf = escape(&csrf),
-		redirect_uri = escape(&ask.redirect_uri),
-		state = escape(&ask.state),
-		code_challenge = ask.code_challenge,
-		cancel = escape(&ask.back("error", "access_denied")),
-	);
-	// The whole scheme and not the one origin: CSP has no source for an IPv6 literal.
-	(jar, guarded("http:"), Html(body)).into_response()
+	let page = Page {
+		lang: "en",
+		brand: super::BRAND,
+		title: "Sign in a command-line tool",
+		lead: &[
+			Span::Text("A command-line tool on this computer asks to open staff pages as "),
+			Span::Bold(user.email().as_str()),
+			Span::Text(". Continue only if you have just started it yourself."),
+		],
+		act: Act::Confirm {
+			action: PUBLIC_PATH,
+			fields: &[
+				("csrf", &csrf),
+				("redirect_uri", &ask.redirect_uri),
+				("state", &ask.state),
+				("code_challenge", &ask.code_challenge),
+			],
+			button: "Sign in",
+			cancel: (&ask.back("error", "access_denied"), "Cancel"),
+			// The whole scheme and not the one origin: CSP has no source for an IPv6 literal.
+			lands: "http:",
+		},
+	};
+	(jar, page.render(StatusCode::OK)).into_response()
 }
 
 /// `POST /auth/cli` — the person pressed it: a one-time code for the tool.

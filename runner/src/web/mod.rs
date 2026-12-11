@@ -59,7 +59,7 @@ use axum::{
 use color_eyre::eyre::Context;
 pub use connections::ConnectionDeps;
 use domain::users::UserId;
-use ev::accounts_server::{Flights, Providers, SignIn, cli::Codes};
+use ev::accounts_server::{Act, Flights, Page, Providers, SignIn, Span, cli::Codes};
 use evconcierge_auth::AuthService;
 /// Re-exported so the integration suite asserts against the cap the route actually
 /// enforces. A test that hard-coded the number would keep passing after someone raised
@@ -392,4 +392,21 @@ struct Inner {
 	kyc_case_ttl_secs: i64,
 	/// The relying-party registry and policy behind `/auth/authorize`.
 	relying_parties: Option<Arc<RelyingParties>>,
+}
+
+const BRAND: &str = "EV Investment";
+
+/// A page on THIS origin that says why nothing happened, and leads home.
+fn notice(status: axum::http::StatusCode, title: &str, message: &str) -> axum::response::Response {
+	Page {
+		lang: "en",
+		brand: BRAND,
+		title,
+		lead: &[Span::Text(message)],
+		act: Act::Leave {
+			href: "/",
+			label: "Go to evinvest.ltd",
+		},
+	}
+	.render(status)
 }

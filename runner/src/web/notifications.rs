@@ -13,23 +13,23 @@
 //! wants a 200, not a redirect. No `Origin` check on the two POSTs: the mail client sends
 //! none, and the token, a secret only the mailbox holds, is the whole authority.
 //!
-//! Tokens never reach a log line and are rendered only through [`escape`].
+//! Tokens never reach a log line and are rendered only through [`Page`], escaped.
 
 use axum::{
 	Form, Json,
 	body::Bytes,
 	extract::{Query, State},
-	http::{HeaderMap, HeaderValue, StatusCode, header},
-	response::{Html, IntoResponse, Response},
+	http::{HeaderMap, StatusCode, header},
+	response::Response,
 };
+use ev::accounts_server::{Act, Page, Span};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
 	notification::{SubscribeRefusal, UnsubscribeRefusal, subscribe_accountless, unsubscribe_by_token},
 	web::{
-		WebState,
-		logout::escape,
+		WebState, notice,
 		routes::ClientIp,
 		sign_in::{Body, Refusal, guard, internal},
 	},
@@ -57,7 +57,7 @@ pub struct ConfirmForm {
 /// `GET /auth/notifications/confirm?token=` — the button; confirms nothing by itself.
 pub async fn confirm_page(Query(q): Query<TokenQuery>) -> Response {
 	if q.token.is_empty() {
-		return answer(StatusCode::BAD_REQUEST, "Confirm subscription", "This confirmation link is not valid.");
+		return notice(StatusCode::BAD_REQUEST, "Confirm subscription", "This confirmation link is not valid.");
 	}
 	page(
 		"Confirm subscription",
@@ -72,11 +72,11 @@ pub async fn confirm_page(Query(q): Query<TokenQuery>) -> Response {
 /// spent read alike: the table cannot tell them apart either.
 pub async fn confirm(State(st): State<WebState>, Form(form): Form<ConfirmForm>) -> Response {
 	if form.token.is_empty() {
-		return answer(StatusCode::BAD_REQUEST, "Confirm subscription", "This confirmation link is not valid.");
+		return notice(StatusCode::BAD_REQUEST, "Confirm subscription", "This confirmation link is not valid.");
 	}
 	match st.inner.notifications.confirm(&form.token).await {
-		Ok(true) => answer(StatusCode::OK, "Subscription confirmed", "You will receive these emails from EV Investment."),
-		Ok(false) => answer(
+		Ok(true) => notice(StatusCode::OK, "Subscription confirmed", "You will receive these emails from EV Investment."),
+		Ok(false) => notice(
 			StatusCode::OK,
 			"Confirm subscription",
 			"This link has already been used or is no longer valid. If you confirmed before, you are subscribed.",
@@ -92,7 +92,7 @@ pub async fn confirm(State(st): State<WebState>, Form(form): Form<ConfirmForm>) 
 /// by itself.
 pub async fn unsubscribe_page(Query(q): Query<TokenQuery>) -> Response {
 	if q.token.is_empty() {
-		return answer(StatusCode::BAD_REQUEST, "Unsubscribe", "This unsubscribe link is not valid.");
+		return notice(StatusCode::BAD_REQUEST, "Unsubscribe", "This unsubscribe link is not valid.");
 	}
 	page(
 		"Unsubscribe",
@@ -125,13 +125,13 @@ pub async fn unsubscribe(State(st): State<WebState>, Query(q): Query<TokenQuery>
 		}
 	}
 	match unsubscribe_by_token(st.inner.notifications.as_ref(), &token, &topic).await {
-		Ok(Ok(_)) => answer(
+		Ok(Ok(_)) => notice(
 			StatusCode::OK,
 			"Unsubscribed",
 			"You will not receive these emails any more. Your notifications in the cabinet are not affected.",
 		),
-		Ok(Err(UnsubscribeRefusal::MissingToken)) => answer(StatusCode::BAD_REQUEST, "Unsubscribe", "This unsubscribe link is not valid."),
-		Ok(Err(UnsubscribeRefusal::UnknownTopic)) => answer(StatusCode::BAD_REQUEST, "Unsubscribe", "This unsubscribe link names a topic that does not exist."),
+		Ok(Err(UnsubscribeRefusal::MissingToken)) => notice(StatusCode::BAD_REQUEST, "Unsubscribe", "This unsubscribe link is not valid."),
+		Ok(Err(UnsubscribeRefusal::UnknownTopic)) => notice(StatusCode::BAD_REQUEST, "Unsubscribe", "This unsubscribe link names a topic that does not exist."),
 		Err(e) => {
 			tracing::error!(error = %e, "account-less unsubscribe failed");
 			unavailable("Unsubscribe")
@@ -168,43 +168,25 @@ pub async fn subscribe(State(st): State<WebState>, headers: HeaderMap, ip: Clien
 	Ok(Json(json!({ "accepted": true })))
 }
 
-/// A page with one button posting `fields` to `action`.
+/// A page with one button posting the non-empty `fields` to `action`.
 fn page(title: &str, text: &str, action: &str, fields: &[(&str, &str)], button: &str) -> Response {
-	let hidden: String = fields
-		.iter()
-		.filter(|(_, value)| !value.is_empty())
-		.map(|(name, value)| format!("<input type=\"hidden\" name=\"{name}\" value=\"{}\">", escape(value)))
-		.collect();
-	let body = format!(
-		"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title></head>\
-		 <body><main><h1>{title}</h1><p>{text}</p><form method=\"post\" action=\"{action}\">{hidden}<button type=\"submit\">{button}</button></form></main></body></html>"
-	);
-	(StatusCode::OK, guarded(), Html(body)).into_response()
-}
-
-/// An outcome page. The text is fixed: nothing from the request is echoed.
-fn answer(status: StatusCode, title: &'static str, message: &'static str) -> Response {
-	let body = format!(
-		"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title></head>\
-		 <body><main><h1>{title}</h1><p>{message}</p><p><a href=\"/\">Go to evinvest.ltd</a></p></main></body></html>"
-	);
-	(status, guarded(), Html(body)).into_response()
+	let fields: Vec<(&str, &str)> = fields.iter().copied().filter(|(_, value)| !value.is_empty()).collect();
+	Page {
+		lang: "en",
+		brand: super::BRAND,
+		title,
+		lead: &[Span::Text(text)],
+		act: Act::Confirm {
+			action,
+			fields: &fields,
+			button,
+			cancel: ("/", "Cancel"),
+			lands: "'self'",
+		},
+	}
+	.render(StatusCode::OK)
 }
 
 fn unavailable(title: &'static str) -> Response {
-	answer(StatusCode::SERVICE_UNAVAILABLE, title, "This is not available right now. Please try the link again later.")
-}
-
-/// Never framed, cached or loading anything, and no `Referer` carrying the token in the
-/// page's URL to wherever the "Go to" link leads.
-fn guarded() -> [(header::HeaderName, HeaderValue); 4] {
-	[
-		(
-			header::CONTENT_SECURITY_POLICY,
-			HeaderValue::from_static("default-src 'none'; form-action 'self'; frame-ancestors 'none'"),
-		),
-		(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
-		(header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-		(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
-	]
+	notice(StatusCode::SERVICE_UNAVAILABLE, title, "This is not available right now. Please try the link again later.")
 }

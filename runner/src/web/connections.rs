@@ -21,11 +21,11 @@ use axum::{
 		rejection::{FormRejection, QueryRejection},
 	},
 	http::{HeaderMap, HeaderValue, StatusCode, header},
-	response::{Html, IntoResponse, Response},
+	response::{IntoResponse, Response},
 };
 use axum_extra::extract::cookie::CookieJar;
 use domain::{auth::Provider, users::UserId};
-use ev::accounts_server::{CsrfOutcome, Error};
+use ev::accounts_server::{Act, CsrfOutcome, Error, Page, Span};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -34,7 +34,7 @@ use crate::{
 	ports::{ConnectionRepository, Removal},
 	web::{
 		WebState,
-		logout::{STYLE, escape, guarded, origin_of, return_target},
+		logout::{origin_of, return_target},
 		reauth::{signed, verified_address},
 		routes::{NotStaff, live_family_of, sign_in_at, signed_in_browser},
 		sign_in::{Answered, Body, Refusal, Signed, internal, require_fresh},
@@ -217,28 +217,39 @@ pub async fn consent_page(State(st): State<WebState>, jar: CookieJar, query: Res
 		Ok(None) => return sign_in_at(st, &q.ask.path()).into_response(),
 		Err(e) => return internal("consent: web session store failed", e).into_response(),
 	};
-	let account = match login {
-		Some(login) => format!("your GitHub account <b>@{}</b>", escape(&login)),
-		None => "the GitHub account you connect on your account page".to_owned(),
+	let handle = login.map(|login| format!("@{login}"));
+	let account = match &handle {
+		Some(handle) => [Span::Text("your GitHub account "), Span::Bold(handle)],
+		None => [Span::Text("the GitHub account you connect on your account page"), Span::Text("")],
 	};
-	let name = escape(&checked.name);
-	let body = format!(
-		"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-		 <meta name=\"color-scheme\" content=\"dark light\"><title>Allow {name} to use GitHub</title><style>{STYLE}</style></head>\n\
-		 <body><main><p class=\"brand\">EV Investment</p><h1>Allow {name} to use GitHub</h1>\n\
-		 <p><b>{name}</b> will act on GitHub as {account} and see what it reaches, for <b>{email}</b>. You can withdraw this on your account page at any time.</p>\n\
-		 <form method=\"post\" action=\"{CONSENT_PATH}\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-		 <input type=\"hidden\" name=\"client_id\" value=\"{client_id}\"><input type=\"hidden\" name=\"provider\" value=\"{provider}\">\
-		 <input type=\"hidden\" name=\"return_to\" value=\"{target}\">\n\
-		 <button type=\"submit\">Allow</button></form>\n\
-		 <a href=\"{target}\">Cancel</a></main></body></html>",
-		email = escape(user.email().as_str()),
-		csrf = escape(&csrf),
-		client_id = escape(&q.ask.client_id),
-		provider = checked.provider.as_str(),
-		target = escape(&checked.target),
-	);
-	(jar, guarded(origin_of(&checked.target)), Html(body)).into_response()
+	let [your, handle] = account;
+	let page = Page {
+		lang: "en",
+		brand: super::BRAND,
+		title: &format!("Allow {} to use GitHub", checked.name),
+		lead: &[
+			Span::Bold(&checked.name),
+			Span::Text(" will act on GitHub as "),
+			your,
+			handle,
+			Span::Text(" and see what it reaches, for "),
+			Span::Bold(user.email().as_str()),
+			Span::Text(". You can withdraw this on your account page at any time."),
+		],
+		act: Act::Confirm {
+			action: CONSENT_PATH,
+			fields: &[
+				("csrf", &csrf),
+				("client_id", &q.ask.client_id),
+				("provider", checked.provider.as_str()),
+				("return_to", &checked.target),
+			],
+			button: "Allow",
+			cancel: (&checked.target, "Cancel"),
+			lands: origin_of(&checked.target),
+		},
+	};
+	(jar, page.render(StatusCode::OK)).into_response()
 }
 
 /// `POST /auth/connections/consent` — the person pressed it.
@@ -344,10 +355,5 @@ fn unavailable_page() -> Response {
 
 /// A refusal page. The text is fixed: nothing from the request is echoed.
 fn refused(status: StatusCode, message: &'static str) -> Response {
-	let body = format!(
-		"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-		 <meta name=\"color-scheme\" content=\"dark light\"><title>Connections</title><style>{STYLE}</style></head>\
-		 <body><main><p class=\"brand\">EV Investment</p><h1>This could not continue</h1><p>{message}</p><a href=\"/\">Go to evinvest.ltd</a></main></body></html>"
-	);
-	(status, guarded("'self'"), Html(body)).into_response()
+	super::notice(status, "This could not continue", message)
 }

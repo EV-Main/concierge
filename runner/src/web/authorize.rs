@@ -38,7 +38,7 @@ use axum::{
 	Json,
 	extract::{Path, Query, State},
 	http::{HeaderMap, HeaderValue, StatusCode, header},
-	response::{Html, IntoResponse, Response},
+	response::{IntoResponse, Response},
 };
 use axum_extra::extract::cookie::CookieJar;
 use domain::users::UserId;
@@ -474,22 +474,7 @@ pub(super) fn redirect(location: &str) -> Response {
 
 /// An error page on THIS origin. The text is fixed: nothing from the request is echoed.
 pub(super) fn page(status: StatusCode, message: &'static str) -> Response {
-	let body = format!(
-		"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Sign-in</title></head>\
-		 <body><main><h1>Sign-in could not continue</h1><p>{message}</p><p><a href=\"/\">Go to evinvest.ltd</a></p></main></body></html>"
-	);
-	// Never framed: a page on this origin that a client could embed is a page it could
-	// dress up. No Referer either — the request URL carries the client's parameters.
-	(
-		status,
-		[
-			(header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-			(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
-			(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'")),
-		],
-		Html(body),
-	)
-		.into_response()
+	super::notice(status, "Sign-in could not continue", message)
 }
 
 #[cfg(test)]

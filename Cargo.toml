@@ -42,7 +42,7 @@ data-encoding = "2"
 # token-verification flow from one place.
 domain = { path = "domain" }
 dotenvy = "0.15.7"
-ev = { version = "0.36.1", package = "ev_lib", default-features = false, features = ["architecture", "types"] }
+ev = { version = "0.37.0", package = "ev_lib", default-features = false, features = ["architecture", "types"] }
 evconcierge_auth = { path = "auth" }
 # `version` too: the published `evconcierge_client` and `evconcierge_projection` resolve it
 # from crates.io, where a bare path dependency cannot go.

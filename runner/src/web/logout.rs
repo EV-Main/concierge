@@ -14,10 +14,10 @@ use axum::{
 	Form,
 	extract::{Query, State},
 	http::{HeaderMap, HeaderValue, StatusCode, header},
-	response::{Html, IntoResponse, Response},
+	response::{IntoResponse, Response},
 };
 use axum_extra::extract::cookie::CookieJar;
-use ev::accounts_server::CsrfOutcome;
+use ev::accounts_server::{Act, CsrfOutcome, Page, Span};
 use serde::Deserialize;
 
 use crate::web::{
@@ -72,25 +72,6 @@ const WORDS: [Words; 5] = [
 	},
 ];
 
-/// Palette from `@evinvest/uikit` `styles/ev.css`: background, card, ink, `--primary`
-/// (the CTA fill, white text) and `--primary-ink` (teal that reads on the dark surfaces).
-/// Hex because this is server-rendered HTML with no token sheet; no font is loaded (CSP),
-/// so Inter is used only where installed.
-pub(super) const STYLE: &str = "\
-:root{color-scheme:dark light;--bg:#070d18;--card:#16233c;--ink:#e6e1d3;--dim:#a9b3c6;--line:#26375c;--cta:#128377;--cta-hover:#2a9d8f;--on-cta:#fff;--link:#2a9d8f}\
-@media(prefers-color-scheme:light){:root{--bg:#eef2f7;--card:#fff;--ink:#0d1526;--dim:#4a5873;--line:#d5dce8;--link:#0f6d63}}\
-*{box-sizing:border-box}\
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}\
-main{width:100%;max-width:420px;padding:32px 24px;background:var(--card);border:1px solid var(--line);border-radius:16px;text-align:center}\
-.brand{margin:0 0 20px;font-size:13px;font-weight:600;letter-spacing:.04em;color:var(--link)}\
-h1{margin:0 0 8px;font-size:22px;line-height:1.3;font-weight:600}\
-p{margin:0 0 24px;color:var(--dim)}\
-button{width:100%;height:48px;border:0;border-radius:10px;background:var(--cta);color:var(--on-cta);font:inherit;font-weight:600;cursor:pointer}\
-button:hover{background:var(--cta-hover)}\
-button:focus-visible,a:focus-visible{outline:2px solid var(--link);outline-offset:2px}\
-a{display:inline-block;margin-top:16px;padding:4px 8px;color:var(--link);text-decoration:none}\
-a:hover{text-decoration:underline}";
-
 #[derive(Deserialize)]
 pub struct PageQuery {
 	return_to: Option<String>,
@@ -124,14 +105,23 @@ pub async fn page(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap
 			return refused(StatusCode::SERVICE_UNAVAILABLE, "Signing out is not available right now. Please try again.");
 		}
 	};
-	let body = confirm_page(Words::negotiate(&headers), &escape(&csrf), &escape(&target), q.account.as_deref().map(escape).as_deref());
-	(
-		StatusCode::OK,
-		guarded(origin_of(&target)),
-		[(header::VARY, HeaderValue::from_static("accept-language"))],
-		Html(body),
-	)
-		.into_response()
+	let w = Words::negotiate(&headers);
+	let mut fields = vec![("csrf", csrf.as_str()), ("return_to", target.as_str())];
+	fields.extend(q.account.as_deref().map(|account| ("account", account)));
+	let page = Page {
+		lang: w.lang,
+		brand: super::BRAND,
+		title: w.title,
+		lead: &[Span::Text(if q.account.is_some() { w.note_one } else { w.note })],
+		act: Act::Confirm {
+			action: PUBLIC_PATH,
+			fields: &fields,
+			button: w.button,
+			cancel: (&target, w.cancel),
+			lands: origin_of(&target),
+		},
+	};
+	([(header::VARY, HeaderValue::from_static("accept-language"))], page.render(StatusCode::OK)).into_response()
 }
 
 /// `POST /auth/logout/confirm` — end the session as `/auth/logout` does, then 303 to the
@@ -213,27 +203,6 @@ impl Words {
 	}
 }
 
-/// The confirmation page. `csrf`, `target` and `account` arrive already escaped; `target` has
-/// passed [`return_target`], so it is as safe a Cancel link as it is a redirect.
-fn confirm_page(w: &Words, csrf: &str, target: &str, account: Option<&str>) -> String {
-	let (note, account) = match account {
-		Some(account) => (w.note_one, format!("<input type=\"hidden\" name=\"account\" value=\"{account}\">")),
-		None => (w.note, String::new()),
-	};
-	format!(
-		"<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-		 <meta name=\"color-scheme\" content=\"dark light\"><title>{title}</title><style>{STYLE}</style></head>\n\
-		 <body><main><p class=\"brand\">EV Investment</p><h1>{title}</h1><p>{note}</p>\n\
-		 <form method=\"post\" action=\"{PUBLIC_PATH}\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"return_to\" value=\"{target}\">{account}\n\
-		 <button type=\"submit\">{button}</button></form>\n\
-		 <a href=\"{target}\">{cancel}</a></main></body></html>",
-		lang = w.lang,
-		title = w.title,
-		button = w.button,
-		cancel = w.cancel,
-	)
-}
-
 /// `raw` as an absolute landing: a scope origin followed by one of that scope's return
 /// paths, byte for byte, or this origin followed by a path `landing` keeps.
 pub(super) fn return_target(st: &super::Inner, raw: &str) -> Option<String> {
@@ -252,25 +221,6 @@ pub(super) fn origin_of(target: &str) -> &str {
 	target[after_scheme..].find('/').map_or(target, |i| &target[..after_scheme + i])
 }
 
-/// The headers of a page on this origin that must never be framed, cached or load
-/// anything. `style-src 'unsafe-inline'` is the one opening, for the page's own `<style>`:
-/// the markup is a fixed template and request-derived text only lands escaped in text and
-/// attribute values, so inline CSS cannot become a script or a fetch (`default-src 'none'`
-/// still bars scripts, images and fonts). `form-action` names `target`, a CSP source, beside `'self'` because browsers
-/// enforce it on the redirect that answers the form, not only on the form's own action.
-pub(super) fn guarded(target: &str) -> [(header::HeaderName, HeaderValue); 4] {
-	let csp = format!("default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {target}; frame-ancestors 'none'");
-	[
-		(
-			header::CONTENT_SECURITY_POLICY,
-			HeaderValue::from_str(&csp).unwrap_or_else(|_| HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")),
-		),
-		(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
-		(header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-		(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
-	]
-}
-
 fn see_other(target: &str) -> Response {
 	match HeaderValue::from_str(target) {
 		Ok(location) => (
@@ -284,40 +234,7 @@ fn see_other(target: &str) -> Response {
 
 /// A refusal page. The text is fixed: nothing from the request is echoed.
 fn refused(status: StatusCode, message: &'static str) -> Response {
-	let body = format!(
-		"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Sign out</title></head>\
-		 <body><main><h1>Sign-out could not continue</h1><p>{message}</p><p><a href=\"/\">Go to evinvest.ltd</a></p></main></body></html>"
-	);
-	(
-		status,
-		[
-			(
-				header::CONTENT_SECURITY_POLICY,
-				HeaderValue::from_static("default-src 'none'; form-action 'none'; frame-ancestors 'none'"),
-			),
-			(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
-			(header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-			(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
-		],
-		Html(body),
-	)
-		.into_response()
-}
-
-/// Text for a double-quoted HTML attribute.
-pub(super) fn escape(raw: &str) -> String {
-	let mut out = String::with_capacity(raw.len());
-	for c in raw.chars() {
-		match c {
-			'&' => out.push_str("&amp;"),
-			'"' => out.push_str("&quot;"),
-			'\'' => out.push_str("&#39;"),
-			'<' => out.push_str("&lt;"),
-			'>' => out.push_str("&gt;"),
-			c => out.push(c),
-		}
-	}
-	out
+	super::notice(status, "Sign-out could not continue", message)
 }
 
 #[cfg(test)]
@@ -341,10 +258,5 @@ mod tests {
 		assert_eq!(Words::negotiate(&asked("ja, VI;q=0.8, en")).lang, "vi");
 		assert_eq!(Words::negotiate(&asked("ja,zh;q=0.9")).lang, "en");
 		assert_eq!(Words::negotiate(&HeaderMap::new()).lang, "en");
-	}
-
-	#[test]
-	fn an_attribute_value_cannot_close_its_quotes() {
-		assert_eq!(escape(r#"/a"><script>&'"#), "/a&quot;&gt;&lt;script&gt;&amp;&#39;");
 	}
 }
