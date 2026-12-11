@@ -87,6 +87,8 @@ use crate::{
 /// Outlasts `/kyc/start`'s vendor call and its two statements, and a dead holder's lease.
 const KYC_START_WAIT: std::time::Duration = std::time::Duration::from_secs(crate::infrastructure::kyc::didit::SESSION_TIMEOUT.as_secs() + 5);
 
+const BRAND: &str = "EV Investment";
+
 /// Shared state for the auth HTTP routes. Cheaply cloneable.
 #[derive(Clone)]
 pub struct WebState {
@@ -393,8 +395,6 @@ struct Inner {
 	/// The relying-party registry and policy behind `/auth/authorize`.
 	relying_parties: Option<Arc<RelyingParties>>,
 }
-
-const BRAND: &str = "EV Investment";
 
 /// A page on THIS origin that says why nothing happened, and leads home.
 fn notice(status: axum::http::StatusCode, title: &str, message: &str) -> axum::response::Response {
