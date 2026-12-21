@@ -20,11 +20,24 @@ declare global {
 const SCRIPT = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
 let loading: Promise<TurnstileApi> | null = null;
 
+type Policy = { createScriptURL(url: string): unknown };
+const POLICY = Symbol.for("concierge.turnstile.policy");
+
+// A host enforcing Trusted Types takes no string as `script.src`: this policy hands out Turnstile's one URL. One per
+// page, though every element bundle carries this module: a second `createPolicy` of the name would throw.
+const shared = globalThis as { trustedTypes?: { createPolicy(name: string, rules: { createScriptURL(url: string): string }): Policy }; [POLICY]?: Policy };
+shared[POLICY] ??= shared.trustedTypes?.createPolicy("concierge-turnstile", {
+  createScriptURL: (url) => {
+    if (url !== SCRIPT) throw new TypeError(`concierge-turnstile: ${url} is not Turnstile's script`);
+    return url;
+  },
+});
+
 function loadTurnstile(): Promise<TurnstileApi> {
   loading ??= new Promise((resolve, reject) => {
     if (window.turnstile) return resolve(window.turnstile);
     const script = document.createElement("script");
-    script.src = SCRIPT;
+    script.src = (shared[POLICY]?.createScriptURL(SCRIPT) as string | undefined) ?? SCRIPT;
     script.async = true;
     script.onload = () => (window.turnstile ? resolve(window.turnstile) : reject(new Error("turnstile did not load")));
     script.onerror = () => {
