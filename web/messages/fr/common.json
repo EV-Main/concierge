@@ -907,6 +907,14 @@
     "en": "Platform",
     "t": "Plateforme"
   },
+  "notif.platformOnly": {
+    "en": "Platform notifications",
+    "t": "Notifications de la plateforme"
+  },
+  "notif.platformOnlySub": {
+    "en": "The switches for your whole account and the notifications of the platform itself are managed on evinvest.ltd.",
+    "t": "Les réglages de tout votre compte et les notifications de la plateforme elle-même se gèrent sur evinvest.ltd."
+  },
   "notif.product.deliverySub": {
     "en": "Where notifications from {product} reach you.",
     "t": "Où vous parviennent les notifications de {product}."

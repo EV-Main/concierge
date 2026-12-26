@@ -10,14 +10,14 @@ import { useElement } from "../element/element-context";
  * page, in a new tab. The plane accepts those actions from its origin only (§3.9 F), and
  * a new tab keeps the reader's place on the host.
  */
-export function ManageOnPlatform({ section, title }: { section: AccountSection; title: string }) {
+export function ManageOnPlatform({ section, title, description }: { section: AccountSection; title: string; description?: string }) {
   const t = useT();
   const { api } = useElement();
   return (
     <Card>
       <CardHeader>
         <CardTitle>{title}</CardTitle>
-        <CardDescription>{t("account.managedOnPlatform", "These settings are managed on evinvest.ltd, where your account lives.")}</CardDescription>
+        <CardDescription>{description ?? t("account.managedOnPlatform", "These settings are managed on evinvest.ltd, where your account lives.")}</CardDescription>
       </CardHeader>
       <CardContent>
         {/* `asChild`: the kit's `Button href` takes no `target`. The outline variant sets no

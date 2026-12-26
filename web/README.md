@@ -45,6 +45,8 @@ writes its topics and channels (`ScopeInboxService`, `ScopeChannelService`), and
 renders them itself. With `data-product-scope` on the account element the host does it
 inside the tab: `ev:product-section` hands it an empty node, shown first
 (`views/account/ui/host-product-section.tsx`; the host's side is in `../sdk/README.md`).
+Under it stays the card that leads to `evinvest.ltd`, named "Platform notifications" there:
+the account-wide switches win over the product's, and the host cannot change them.
 
 Sign-out on a scope host (the account page's Security tab, the chip in host mode) first
 fires `signout` for the host to end its own session, then navigates to

@@ -11,8 +11,21 @@ export function NotificationsTab({ title, productScope }: { title: string; produ
   return (
     <div className={platform || productScope ? "flex flex-col gap-8 pt-2" : undefined}>
       {productScope && <HostProductSection key={productScope} scope={productScope} />}
-      {platform ? <PlatformSections productScope={productScope} /> : <ManageOnPlatform section="notifications" title={title} />}
+      {platform ? <PlatformSections productScope={productScope} /> : <OnPlatform title={title} besideHost={productScope !== null} />}
     </div>
+  );
+}
+
+/** Under the host's own section the card says whose settings it leads to; alone, it speaks for all of them. */
+function OnPlatform({ title, besideHost }: { title: string; besideHost: boolean }) {
+  const t = useT();
+  if (!besideHost) return <ManageOnPlatform section="notifications" title={title} />;
+  return (
+    <ManageOnPlatform
+      section="notifications"
+      title={t("notif.platformOnly", "Platform notifications")}
+      description={t("notif.platformOnlySub", "The switches for your whole account and the notifications of the platform itself are managed on evinvest.ltd.")}
+    />
   );
 }
 
