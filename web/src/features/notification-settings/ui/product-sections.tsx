@@ -27,6 +27,8 @@ export function ProductSections({ model, except }: { model: ProductSettingsModel
     );
   }
   const { products, ...mailbox } = read.settings;
+  // A host that fills a section shows its product: "no product" under it would contradict it.
+  if (products.length === 0 && except !== null) return null;
   if (products.length === 0) return <p className="m-0 text-sm text-ink-soft">{t("notif.product.none", "You have not joined a product yet. Its notification settings will appear here.")}</p>;
   return products.filter((product) => product.scope !== except).map((product) => <ProductSection key={product.scope} product={product} mailbox={mailbox} model={model} />);
 }
