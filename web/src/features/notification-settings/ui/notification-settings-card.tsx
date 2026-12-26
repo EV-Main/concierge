@@ -9,8 +9,8 @@ import { TopicRows } from "./topic-rows";
 
 type Read = { kind: "loading" } | { kind: "ready"; settings: NotificationSettings } | { kind: "unavailable" } | { kind: "failed" };
 
-/** Delivery channels and followed topics. Platform pages only. */
-export function NotificationSettingsCard() {
+/** Delivery channels and followed topics. Platform pages only. `onSaved`: a change went through. */
+export function NotificationSettingsCard({ onSaved }: { onSaved: () => void }) {
   const t = useT();
   const { api } = useElement();
   const [read, setRead] = useState<Read>({ kind: "loading" });
@@ -33,8 +33,10 @@ export function NotificationSettingsCard() {
     setError(null);
     const answer = await request();
     setBusy(false);
-    if (answer.ok) setRead({ kind: "ready", settings: answer.body });
-    else setError(t("notif.saveFailed", "That change was not saved. Try again."));
+    if (answer.ok) {
+      setRead({ kind: "ready", settings: answer.body });
+      onSaved();
+    } else setError(t("notif.saveFailed", "That change was not saved. Try again."));
   }
 
   if (read.kind === "unavailable" || read.kind === "failed") {

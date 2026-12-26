@@ -30,7 +30,6 @@
           inherit pkgs pname rs js;
           enable = true;
           jobs.default = true;
-          jobs.errors.exclude = [ "web-test" ]; # web/ has no tests
           jobs.errors.augment = [ (js.script "web" "i18n:check") { name = "checks"; builds = checks; } ];
           jobs.warnings.exclude = [
             "sdk-lint" # sdk/ has no linter

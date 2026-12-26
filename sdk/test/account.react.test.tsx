@@ -365,3 +365,58 @@ describe('AccountPage section', () => {
     expect(onSection).not.toHaveBeenCalled();
   });
 });
+
+describe('AccountPage product section', () => {
+  function productSection(target: Element | null, detail: unknown): void {
+    target?.dispatchEvent(new CustomEvent('ev:product-section', { bubbles: true, composed: true, detail }));
+  }
+
+  it('should_name_the_hosts_scope_in_data_product_scope', async () => {
+    await render(<AccountPage scriptUrl="/mfe/concierge/account.js" productSection={{ scope: 'sa', onContainer: () => {} }} />);
+
+    expect(container.querySelector(PAGE)?.getAttribute('data-product-scope')).toBe('sa');
+  });
+
+  it('should_set_no_data_product_scope_without_the_prop', async () => {
+    await render(<AccountPage scriptUrl="/mfe/concierge/account.js" />);
+
+    expect(container.querySelector(PAGE)?.hasAttribute('data-product-scope')).toBe(false);
+  });
+
+  it('should_hand_the_elements_node_to_onContainer_and_null_once_it_is_gone', async () => {
+    const onContainer = vi.fn<(node: HTMLElement | null) => void>();
+    await render(<AccountPage scriptUrl="/mfe/concierge/account.js" productSection={{ scope: 'sa', onContainer }} />);
+    const node = document.createElement('div');
+
+    productSection(container.querySelector(PAGE), { scope: 'sa', container: node });
+    productSection(container.querySelector(PAGE), { scope: 'sa', container: null });
+
+    expect(onContainer.mock.calls).toEqual([[node], [null]]);
+  });
+
+  it.each([
+    ['missing detail', null],
+    ['string container', { container: '#host' }],
+    ['plain object container', { container: { appendChild: true } }],
+    ['text detail', 'sa'],
+    ['no container', { scope: 'sa' }],
+  ])('should_hand_null_for_a_malformed_event_with_a_%s', async (_label, detail) => {
+    const onContainer = vi.fn<(node: HTMLElement | null) => void>();
+    await render(<AccountPage scriptUrl="/mfe/concierge/account.js" productSection={{ scope: 'sa', onContainer }} />);
+
+    productSection(container.querySelector(PAGE), detail);
+
+    expect(onContainer.mock.calls).toEqual([[null]]);
+  });
+
+  it('should_ignore_the_event_without_the_prop', async () => {
+    const thrown = vi.fn();
+    window.addEventListener('error', thrown);
+    await render(<AccountPage scriptUrl="/mfe/concierge/account.js" />);
+
+    productSection(container.querySelector(PAGE), { scope: 'sa', container: document.createElement('div') });
+
+    window.removeEventListener('error', thrown);
+    expect(thrown).not.toHaveBeenCalled();
+  });
+});

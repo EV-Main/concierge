@@ -1,21 +1,13 @@
 // Delivery preferences (concierge runner/src/web/account.rs). Platform origin only, the
 // writes CSRF-checked. The plane picks the inbox by the request's Origin, so from here it is
-// the platform's: the two channels and the built-in and money-plane topics. A scope's own
-// topics never appear here; the scope's backend serves them (ScopeInboxService). A plane
+// the platform's: the two channels and the built-in and money-plane topics. The topics and
+// channels of the reader's products are read apart (product-settings-api.ts). A plane
 // without the routes answers 404, which the section shows as "not available yet" rather
 // than as a failure.
 
 import type { AuthApi } from "../../../shared/api/auth-api";
 import { bool, isRecord, listOf, str } from "../../../shared/lib/guard";
-
-export interface TopicSubscription {
-  topic: string;
-  /** Server-owned copy, rendered verbatim. */
-  label: string;
-  description: string;
-  subscribed: boolean;
-  emailEnabled: boolean;
-}
+import { parseTopic, type TopicSubscription } from "./topic";
 
 /** Both master channels may be off at once: "stop contacting me" is a supported state. */
 export interface NotificationSettings {
@@ -24,17 +16,6 @@ export interface NotificationSettings {
   email: string;
   emailVerified: boolean;
   topics: TopicSubscription[];
-}
-
-function parseTopic(raw: unknown): TopicSubscription | null {
-  if (!isRecord(raw)) return null;
-  const topic = str(raw, "topic");
-  const label = str(raw, "label");
-  const description = str(raw, "description");
-  const subscribed = bool(raw, "subscribed");
-  const emailEnabled = bool(raw, "email_enabled");
-  if (topic === null || label === null || description === null || subscribed === null || emailEnabled === null) return null;
-  return { topic, label, description, subscribed, emailEnabled };
 }
 
 function parseSettings(raw: unknown): NotificationSettings | null {

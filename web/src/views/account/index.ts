@@ -1,1 +1,1 @@
-export { AccountView, sectionOf } from "./ui/account-view";
+export { AccountView, productScopeOf, sectionOf } from "./ui/account-view";

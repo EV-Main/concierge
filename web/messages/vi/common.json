@@ -855,9 +855,21 @@
     "en": "Email copy for {topic}",
     "t": "Bản sao qua email cho {topic}"
   },
+  "notif.a11y.follow": {
+    "en": "Follow: {topic}",
+    "t": "Theo dõi: {topic}"
+  },
+  "notif.a11y.following": {
+    "en": "Following: {topic}",
+    "t": "Đã theo dõi: {topic}"
+  },
   "notif.a11y.inApp": {
     "en": "In-app notifications",
     "t": "Thông báo trong ứng dụng"
+  },
+  "notif.a11y.productChannel": {
+    "en": "{product}: {channel}",
+    "t": "{product}: {channel}"
   },
   "notif.delivery": {
     "en": "Delivery",
@@ -890,6 +902,50 @@
   "notif.inAppSub": {
     "en": "On by default. Turn this off and notifications stop appearing in your cabinet.",
     "t": "Bật mặc định. Tắt mục này và thông báo sẽ không còn hiện trong tài khoản của bạn."
+  },
+  "notif.platform": {
+    "en": "Platform",
+    "t": "Nền tảng"
+  },
+  "notif.product.deliverySub": {
+    "en": "Where notifications from {product} reach you.",
+    "t": "Nơi bạn nhận thông báo từ {product}."
+  },
+  "notif.product.inAppSub": {
+    "en": "Shown in your list of notifications.",
+    "t": "Hiển thị trong danh sách thông báo của bạn."
+  },
+  "notif.product.loadFailed": {
+    "en": "The settings of your products could not be loaded.",
+    "t": "Không thể tải cài đặt của các sản phẩm của bạn."
+  },
+  "notif.product.loading": {
+    "en": "Loading the settings of your products",
+    "t": "Đang tải cài đặt của các sản phẩm của bạn"
+  },
+  "notif.product.moreSettings": {
+    "en": "More settings in {product}",
+    "t": "Cài đặt khác trong {product}"
+  },
+  "notif.product.none": {
+    "en": "You have not joined a product yet. Its notification settings will appear here.",
+    "t": "Bạn chưa tham gia sản phẩm nào. Cài đặt thông báo của sản phẩm sẽ xuất hiện tại đây."
+  },
+  "notif.product.offForAccount": {
+    "en": "Off for your whole account. Turn it on under Platform to use it here.",
+    "t": "Đã tắt cho toàn bộ tài khoản. Hãy bật trong mục Nền tảng để dùng tại đây."
+  },
+  "notif.product.retry": {
+    "en": "Try again",
+    "t": "Thử lại"
+  },
+  "notif.required": {
+    "en": "Required, so it cannot be turned off.",
+    "t": "Bắt buộc nên không thể tắt."
+  },
+  "notif.requiredBecause": {
+    "en": "Required: {reason}",
+    "t": "Bắt buộc: {reason}"
   },
   "notif.saveFailed": {
     "en": "That change was not saved. Try again.",

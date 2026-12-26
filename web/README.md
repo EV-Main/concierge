@@ -30,11 +30,21 @@ the path here) with the account element and the chip, which is its sign-in when 
 A host that embeds the account element on its own route sets `data-profile-href` on the
 chip (either mode) and the profile row goes there instead of leaving for that page.
 
-Notification settings are per inbox: the plane picks it by the request's `Origin`. From
-the platform the account page shows the platform's inbox (the two delivery channels, the
-built-in and money-plane topics). A scope's own topics are not on that page and are not
-reachable from a scope host's browser either; the scope's backend reads and writes them
-through `ScopeInboxService`, and the host renders them itself.
+The Notifications tab on the platform has a Platform section (the two account-wide channel
+switches, the built-in and money-plane topics) and one section per product the reader is an
+active member of: its channel switches and its topics (`/auth/notifications/products*`,
+`docs/SCOPES-AND-APPROVALS.md` §6.1). A channel that is off for the account shows as off
+and locked in every product. A required topic shows as on and locked, with its reason.
+A product whose `settings_url` is not empty gets a link to its own settings screen; the
+plane builds that URL, and the element uses it as it is.
+Product writes are optimistic: `features/notification-settings/model/use-product-settings.ts`
+sends them one at a time and rolls back only the refused one.
+
+Those routes answer the platform origin only. On a scope host the scope's backend reads and
+writes its topics and channels (`ScopeInboxService`, `ScopeChannelService`), and the host
+renders them itself. With `data-product-scope` on the account element the host does it
+inside the tab: `ev:product-section` hands it an empty node, shown first
+(`views/account/ui/host-product-section.tsx`; the host's side is in `../sdk/README.md`).
 
 Sign-out on a scope host (the account page's Security tab, the chip in host mode) first
 fires `signout` for the host to end its own session, then navigates to
@@ -176,8 +186,10 @@ Each bundle inlines its own stylesheet, inserted once as `<style data-mfe="<tag>
 (hosts' CSP needs `style-src 'unsafe-inline'` or a hash, as for the old chip). Utilities
 are compiled `!important` and scoped to the element inside the `reamfe` layer, so the
 host's preflight cannot strip the forms and our utilities cannot reach the host's
-elements — `scripts/scope-css.mjs` has the reasoning. The bundles ship no preflight; the host brings it,
-and on the platform pages `styles/platform-page.css` does. Hosts declare
+elements, nor what the host renders into `[data-ev-host-section]` — `scripts/scope-css.mjs` has the reasoning. The bundles restyle no
+host page: the preflight is the host's, and on the platform pages `styles/platform-page.css`
+brings it. For a host without one, each sheet opens with a small reset of the element's own
+nodes, which any rule of the host overrides. Hosts declare
 `@layer reamfe, …` first, as the `@evinvest/mfe` README asks. Overlays (the sign-in
 dialog) portal into the element, so mount it outside any transformed ancestor.
 

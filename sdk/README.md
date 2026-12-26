@@ -197,6 +197,47 @@ fires per opening. `StepupDialog` calls `onProof` before `onOpenChange(false)`.
 />
 ```
 
+### Fill your product's section on the Notifications tab
+
+A product cabinet can show its own notification settings (alert rules, quiet
+hours, extra channels) on the account page, first on the Notifications tab.
+Name your scope and render into the node the element hands over:
+
+```tsx
+'use client';
+import { AccountPage } from '@evinvest/concierge/react';
+import { useState } from 'react';
+import { createPortal } from 'react-dom';
+
+const [slot, setSlot] = useState<HTMLElement | null>(null);
+
+<AccountPage scriptUrl={account.scriptUrl} productSection={{ scope: 'sa', onContainer: setSlot }} />
+{slot && createPortal(<AlertSettings />, slot)}
+```
+
+The section stays in the host's React tree, so its context, router and state
+work as usual. It reads and writes through the host's own backend
+(`ScopeInboxService` for topics, `ScopeChannelService` for the channel
+switches): concierge takes the browser's writes from evinvest.ltd only.
+
+| | Name | Meaning |
+| --- | --- | --- |
+| attribute | `data-product-scope` | the host's scope id, `[a-z][a-z0-9_]{0,31}`; absent or malformed, there is no such section |
+| event | `ev:product-section` | detail `{ scope, container }` (`PRODUCT_SECTION_EVENT`, `ProductSectionDetail`): an empty node when the tab opens, `container: null` when it closes |
+
+- Render the whole section, its heading (`h2`) included. The element adds no
+  text and puts none of its utility classes on what is inside the node.
+- The element shows no section of its own for that scope, so the node must be
+  filled. While it is empty it takes no space.
+- The node appears only for a signed-in reader. A bundle older than this
+  feature never fires the event, so keep another way to these settings until
+  the concierge release that has it is live.
+- A plain same-origin link inside the section is offered to `onNavigate`, as
+  the element's own links are.
+- Do not keep the node after `null`: the next opening of the tab brings a new one.
+
+A host that passes no `productSection` sees the page as before.
+
 ### Sign-out ends both sessions
 
 On `signout` both wrappers call the host's `onSignOut` (awaited when it returns

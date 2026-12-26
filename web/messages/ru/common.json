@@ -855,9 +855,21 @@
     "en": "Email copy for {topic}",
     "t": "Копия на эл. почту по теме «{topic}»"
   },
+  "notif.a11y.follow": {
+    "en": "Follow: {topic}",
+    "t": "Подписаться: {topic}"
+  },
+  "notif.a11y.following": {
+    "en": "Following: {topic}",
+    "t": "Вы подписаны: {topic}"
+  },
   "notif.a11y.inApp": {
     "en": "In-app notifications",
     "t": "Уведомления в кабинете"
+  },
+  "notif.a11y.productChannel": {
+    "en": "{product}: {channel}",
+    "t": "{product}: {channel}"
   },
   "notif.delivery": {
     "en": "Delivery",
@@ -890,6 +902,50 @@
   "notif.inAppSub": {
     "en": "On by default. Turn this off and notifications stop appearing in your cabinet.",
     "t": "Включено по умолчанию. Отключите — и уведомления перестанут появляться в кабинете."
+  },
+  "notif.platform": {
+    "en": "Platform",
+    "t": "Платформа"
+  },
+  "notif.product.deliverySub": {
+    "en": "Where notifications from {product} reach you.",
+    "t": "Куда приходят уведомления от {product}."
+  },
+  "notif.product.inAppSub": {
+    "en": "Shown in your list of notifications.",
+    "t": "Показываются в списке уведомлений."
+  },
+  "notif.product.loadFailed": {
+    "en": "The settings of your products could not be loaded.",
+    "t": "Не удалось загрузить настройки ваших продуктов."
+  },
+  "notif.product.loading": {
+    "en": "Loading the settings of your products",
+    "t": "Загружаются настройки ваших продуктов"
+  },
+  "notif.product.moreSettings": {
+    "en": "More settings in {product}",
+    "t": "Другие настройки в {product}"
+  },
+  "notif.product.none": {
+    "en": "You have not joined a product yet. Its notification settings will appear here.",
+    "t": "Вы ещё не подключили ни одного продукта. Настройки его уведомлений появятся здесь."
+  },
+  "notif.product.offForAccount": {
+    "en": "Off for your whole account. Turn it on under Platform to use it here.",
+    "t": "Отключено для всего аккаунта. Чтобы использовать здесь, включите в разделе «Платформа»."
+  },
+  "notif.product.retry": {
+    "en": "Try again",
+    "t": "Попробовать ещё раз"
+  },
+  "notif.required": {
+    "en": "Required, so it cannot be turned off.",
+    "t": "Обязательная тема, её нельзя отключить."
+  },
+  "notif.requiredBecause": {
+    "en": "Required: {reason}",
+    "t": "Обязательно: {reason}"
   },
   "notif.saveFailed": {
     "en": "That change was not saved. Try again.",

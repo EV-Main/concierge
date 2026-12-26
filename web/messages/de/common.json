@@ -855,9 +855,21 @@
     "en": "Email copy for {topic}",
     "t": "E-Mail-Kopie für {topic}"
   },
+  "notif.a11y.follow": {
+    "en": "Follow: {topic}",
+    "t": "Folgen: {topic}"
+  },
+  "notif.a11y.following": {
+    "en": "Following: {topic}",
+    "t": "Folge ich: {topic}"
+  },
   "notif.a11y.inApp": {
     "en": "In-app notifications",
     "t": "Benachrichtigungen in der App"
+  },
+  "notif.a11y.productChannel": {
+    "en": "{product}: {channel}",
+    "t": "{product}: {channel}"
   },
   "notif.delivery": {
     "en": "Delivery",
@@ -890,6 +902,50 @@
   "notif.inAppSub": {
     "en": "On by default. Turn this off and notifications stop appearing in your cabinet.",
     "t": "Standardmäßig an. Schalten Sie dies aus, erscheinen keine Meldungen mehr in Ihrem Cabinet."
+  },
+  "notif.platform": {
+    "en": "Platform",
+    "t": "Plattform"
+  },
+  "notif.product.deliverySub": {
+    "en": "Where notifications from {product} reach you.",
+    "t": "Wo Sie Meldungen von {product} erreichen."
+  },
+  "notif.product.inAppSub": {
+    "en": "Shown in your list of notifications.",
+    "t": "Erscheinen in Ihrer Liste der Meldungen."
+  },
+  "notif.product.loadFailed": {
+    "en": "The settings of your products could not be loaded.",
+    "t": "Die Einstellungen Ihrer Produkte konnten nicht geladen werden."
+  },
+  "notif.product.loading": {
+    "en": "Loading the settings of your products",
+    "t": "Einstellungen Ihrer Produkte werden geladen"
+  },
+  "notif.product.moreSettings": {
+    "en": "More settings in {product}",
+    "t": "Weitere Einstellungen in {product}"
+  },
+  "notif.product.none": {
+    "en": "You have not joined a product yet. Its notification settings will appear here.",
+    "t": "Sie nutzen noch kein Produkt. Dessen Benachrichtigungseinstellungen erscheinen dann hier."
+  },
+  "notif.product.offForAccount": {
+    "en": "Off for your whole account. Turn it on under Platform to use it here.",
+    "t": "Für Ihr ganzes Konto ausgeschaltet. Schalten Sie es unter „Plattform“ ein, um es hier zu nutzen."
+  },
+  "notif.product.retry": {
+    "en": "Try again",
+    "t": "Erneut versuchen"
+  },
+  "notif.required": {
+    "en": "Required, so it cannot be turned off.",
+    "t": "Erforderlich und daher nicht abschaltbar."
+  },
+  "notif.requiredBecause": {
+    "en": "Required: {reason}",
+    "t": "Erforderlich: {reason}"
   },
   "notif.saveFailed": {
     "en": "That change was not saved. Try again.",

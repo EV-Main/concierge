@@ -28,7 +28,8 @@ const CSS_TARGET = ["chrome111", "safari16.4", "firefox128"];
 
 const ELEMENTS = [
   { id: "sign-in", name: "concierge.sign-in", tag: "mfe-concierge-sign-in", kind: "component" },
-  { id: "account", name: "concierge.account", tag: "mfe-concierge-account", kind: "page" },
+  // `hostContent`: the host renders a section of its own inside this element.
+  { id: "account", name: "concierge.account", tag: "mfe-concierge-account", kind: "page", hostContent: true },
   { id: "account-chip", name: "concierge.account-chip", tag: "mfe-concierge-account-chip", kind: "component" },
   { id: "reauth", name: "concierge.reauth", tag: "mfe-concierge-reauth", kind: "component" },
   { id: "stepup", name: "concierge.stepup", tag: "mfe-concierge-stepup", kind: "component" },
@@ -123,7 +124,7 @@ const registry = [];
 for (const element of ELEMENTS) {
   const entry = path.join(ROOT, `src/entries/${element.id}.tsx`);
   const modules = await modulesOf(entry);
-  const scoped = scopeCss(tailwind(element, modules), element.tag, REMOTE_LAYER);
+  const scoped = scopeCss(tailwind(element, modules), element.tag, REMOTE_LAYER, { hostContent: element.hostContent ?? false });
   const { code: css } = await transform(scoped, { loader: "css", minify: true, target: CSS_TARGET, legalComments: "none" });
   const result = await build({
     ...common,
