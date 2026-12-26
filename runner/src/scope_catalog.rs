@@ -14,10 +14,10 @@
 
 use std::sync::Arc;
 
-use domain::scope_catalog::{ApprovalKind, ApprovalLevel, Escalation, EscalationTest, FieldSpec, FieldType, NotificationTopic, ScopeCatalog};
+use domain::scope_catalog::{ApprovalKind, ApprovalLevel, Escalation, EscalationTest, FieldSpec, FieldType, NotificationChannel, NotificationTopic, ScopeCatalog};
 use evconcierge_contracts::concierge::v1::{
-	self as cc, ApprovalEscalation, ApprovalFieldSpec, ApprovalKindSpec, GetScopeCatalogRequest, NotificationTopicSpec, PublishScopeCatalogRequest, PublishScopeCatalogResponse,
-	scope_catalog_service_server::ScopeCatalogService,
+	self as cc, ApprovalEscalation, ApprovalFieldSpec, ApprovalKindSpec, GetScopeCatalogRequest, NotificationChannelSpec, NotificationTopicSpec, PublishScopeCatalogRequest,
+	PublishScopeCatalogResponse, scope_catalog_service_server::ScopeCatalogService,
 };
 use tonic::{Request, Response, Status};
 
@@ -207,7 +207,21 @@ impl ScopeCatalogService for ScopeCatalogs {
 					required_reason: t.required_reason,
 				})
 				.collect(),
+			notification_channels: req
+				.notification_channels
+				.into_iter()
+				.map(|c: NotificationChannelSpec| NotificationChannel {
+					channel: c.channel,
+					label: c.label,
+					description: c.description,
+					default_enabled: c.default_enabled,
+				})
+				.collect(),
 		};
+		// The money plane has no members, so nobody could ever switch its channel.
+		if caller == ServiceCaller::Bridge && !catalog.notification_channels.is_empty() {
+			return Err(Status::invalid_argument("the `bank` namespace declares no notification channels: it has no members"));
+		}
 		let reserved: Vec<&str> = TOPICS.iter().map(|t| t.key).collect();
 		catalog.check(&namespace, &reserved).map_err(Status::invalid_argument)?;
 		let now = now_secs() as i64;
@@ -250,6 +264,16 @@ impl ScopeCatalogService for ScopeCatalogs {
 					default_subscribed: t.default_subscribed,
 					required: t.required,
 					required_reason: t.required_reason,
+				})
+				.collect(),
+			notification_channels: catalog
+				.notification_channels
+				.into_iter()
+				.map(|c| NotificationChannelSpec {
+					channel: c.channel,
+					label: c.label,
+					description: c.description,
+					default_enabled: c.default_enabled,
 				})
 				.collect(),
 		}))

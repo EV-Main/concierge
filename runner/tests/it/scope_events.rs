@@ -719,6 +719,7 @@ fn publication(version: u64, kinds: Vec<ApprovalKindSpec>, topics: Vec<Notificat
 	PublishScopeCatalogRequest {
 		version,
 		approval_kinds: kinds,
+		notification_channels: Vec::new(),
 		notification_topics: topics,
 	}
 }

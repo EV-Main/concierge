@@ -152,6 +152,7 @@ impl Fx {
 		let catalog = ScopeCatalog {
 			version,
 			approval_kinds: Vec::new(),
+			notification_channels: Vec::new(),
 			notification_topics: vec![news(&scope.topic, false, required)],
 		};
 		PgScopeCatalogs::new(self.db.pool.clone())
@@ -190,6 +191,7 @@ impl Fx {
 		let catalog = ScopeCatalog {
 			version: 1,
 			approval_kinds: Vec::new(),
+			notification_channels: Vec::new(),
 			notification_topics: vec![news(&scope.topic, default_subscribed, required)],
 		};
 		PgScopeCatalogs::new(self.db.pool.clone())
@@ -255,6 +257,7 @@ impl Fx {
 		let mut catalog = catalogs.current("bank").await.unwrap().unwrap_or(ScopeCatalog {
 			version: 0,
 			approval_kinds: Vec::new(),
+			notification_channels: Vec::new(),
 			notification_topics: Vec::new(),
 		});
 		catalog.notification_topics.retain(|t| topics.iter().all(|mine| mine.topic != t.topic));
@@ -1073,6 +1076,7 @@ async fn an_ordinary_topic_beside_a_required_one_keeps_the_member_s_choice() {
 	let catalog = ScopeCatalog {
 		version: 2,
 		approval_kinds: Vec::new(),
+		notification_channels: Vec::new(),
 		notification_topics: vec![news(&scope.topic, false, false), news(&notice, false, true)],
 	};
 	PgScopeCatalogs::new(fx.db.pool.clone()).publish(&scope.id, &scope.client, &catalog, now()).await.unwrap();

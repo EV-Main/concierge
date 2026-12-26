@@ -1623,6 +1623,7 @@ async fn a_real_client_token_from_a_trip_proves_the_initiator_and_a_plain_one_do
 			escalations: vec![],
 			proposer: String::new(),
 		}],
+		notification_channels: Vec::new(),
 		notification_topics: vec![],
 	});
 	publish.metadata_mut().insert("x-ev-client-id", MetadataValue::try_from(fx.client.id.as_str()).unwrap());

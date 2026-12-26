@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_KINDS: usize = 64;
 pub const MAX_TOPICS: usize = 64;
 pub const MAX_FIELDS: usize = 16;
+pub const MAX_CHANNELS: usize = 8;
 /// Required topics per catalog. A required topic reaches every member whatever they chose,
 /// so it is a scope's few legal notices, not a channel: a cap a reviewer can read at a
 /// glance keeps news from being published as one.
@@ -24,6 +25,14 @@ const TOPIC_BYTES: usize = 64;
 const TOPIC_LABEL_BYTES: usize = 60;
 const TOPIC_DESCRIPTION_BYTES: usize = 200;
 const REQUIRED_REASON_BYTES: usize = 120;
+const CHANNEL_LABEL_BYTES: usize = 60;
+const CHANNEL_DESCRIPTION_BYTES: usize = 200;
+
+/// The channels this plane delivers itself. Every product has them, so no catalog declares
+/// one; the keys share one namespace with the declared channels, on the wire and in
+/// `notification_channel_switches`.
+pub const IN_APP_CHANNEL: &str = "in_app";
+pub const EMAIL_CHANNEL: &str = "email";
 
 /// Whole digits an amount may carry: beyond any real sum, and a bound on what one field
 /// costs to store, hash and add up in the rolling window.
@@ -213,6 +222,30 @@ impl NotificationTopic {
 	}
 }
 
+/// A channel the namespace's own services deliver on (Telegram, push). This plane keeps the
+/// members' switch for it and sends nothing on it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NotificationChannel {
+	pub channel: String,
+	pub label: String,
+	pub description: String,
+	/// The switch of a member who never touched it.
+	pub default_enabled: bool,
+}
+impl NotificationChannel {
+	fn check(&self) -> Result<(), String> {
+		let channel = &self.channel;
+		if !is_key(channel) {
+			return Err(format!("notification channel `{channel}` is not a `[a-z][a-z0-9_]{{0,31}}` key"));
+		}
+		if channel == IN_APP_CHANNEL || channel == EMAIL_CHANNEL {
+			return Err(format!("notification channel `{channel}` is this plane's own"));
+		}
+		plain_text(&self.label, CHANNEL_LABEL_BYTES, false).map_err(|why| format!("notification channel `{channel}` label {why}"))?;
+		plain_text(&self.description, CHANNEL_DESCRIPTION_BYTES, true).map_err(|why| format!("notification channel `{channel}` description {why}"))
+	}
+}
+
 /// How an emit on a topic treats a member's choice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TopicDelivery {
@@ -232,6 +265,10 @@ pub struct ScopeCatalog {
 	pub version: u64,
 	pub approval_kinds: Vec<ApprovalKind>,
 	pub notification_topics: Vec<NotificationTopic>,
+	/// Left out of the JSON when empty, so a catalog without extra channels is stored as the
+	/// previous binary wrote it and its republication still reads as unchanged.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub notification_channels: Vec<NotificationChannel>,
 }
 
 impl ScopeCatalog {
@@ -256,6 +293,15 @@ impl ScopeCatalog {
 				return Err(format!("notification topic `{}` is this plane's own", topic.topic));
 			}
 			topic.check(namespace)?;
+		}
+		if self.notification_channels.len() > MAX_CHANNELS {
+			return Err(format!("a scope catalog declares at most {MAX_CHANNELS} notification channels"));
+		}
+		for (i, channel) in self.notification_channels.iter().enumerate() {
+			if self.notification_channels[..i].iter().any(|c| c.channel == channel.channel) {
+				return Err(format!("notification channel `{}` is declared twice", channel.channel));
+			}
+			channel.check()?;
 		}
 		let required = self.notification_topics.iter().filter(|t| t.required).count();
 		if required > MAX_REQUIRED_TOPICS {
@@ -382,7 +428,50 @@ mod tests {
 			version: 1,
 			approval_kinds: kinds,
 			notification_topics: topics,
+			notification_channels: Vec::new(),
 		}
+	}
+
+	fn channel(key: &str) -> NotificationChannel {
+		NotificationChannel {
+			channel: key.into(),
+			label: "Telegram".into(),
+			description: String::new(),
+			default_enabled: false,
+		}
+	}
+
+	fn declaring(channels: Vec<NotificationChannel>) -> ScopeCatalog {
+		ScopeCatalog {
+			notification_channels: channels,
+			..catalog(vec![], vec![])
+		}
+	}
+
+	#[test]
+	fn a_declared_channel_is_a_unique_key_that_is_not_this_planes_own() {
+		assert_eq!(declaring(vec![channel("telegram"), channel("push")]).check("sa", &[]), Ok(()));
+		for key in ["", "Telegram", "web-push", "sa:push", IN_APP_CHANNEL, EMAIL_CHANNEL] {
+			assert!(declaring(vec![channel(key)]).check("sa", &[]).is_err(), "{key:?}");
+		}
+		assert!(declaring(vec![channel("push"), channel("push")]).check("sa", &[]).is_err(), "twice");
+		assert!(
+			declaring((0..=MAX_CHANNELS).map(|i| channel(&format!("c{i}"))).collect()).check("sa", &[]).is_err(),
+			"over the cap"
+		);
+		let linked = NotificationChannel {
+			label: "www.evil.example".into(),
+			..channel("push")
+		};
+		assert!(declaring(vec![linked]).check("sa", &[]).is_err(), "a label is plain text");
+	}
+
+	#[test]
+	fn a_catalog_without_channels_is_stored_as_the_previous_binary_wrote_it() {
+		let old = serde_json::json!({"version": 1, "approval_kinds": [], "notification_topics": []});
+		let read: ScopeCatalog = serde_json::from_value(old.clone()).unwrap();
+		assert_eq!(read, catalog(vec![], vec![]));
+		assert_eq!(serde_json::to_value(&read).unwrap(), old);
 	}
 
 	#[test]

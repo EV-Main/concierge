@@ -74,6 +74,7 @@ async fn scope_with(pool: &PgPool, required: bool) -> Scope {
 	let catalog = ScopeCatalog {
 		version: 1,
 		approval_kinds: Vec::new(),
+		notification_channels: Vec::new(),
 		notification_topics: vec![NotificationTopic {
 			topic: scope.topic.clone(),
 			label: "News".into(),
@@ -115,6 +116,7 @@ async fn bank_topic(pool: &PgPool) -> String {
 	let mut catalog = catalogs.current("bank").await.unwrap().unwrap_or(ScopeCatalog {
 		version: 0,
 		approval_kinds: Vec::new(),
+		notification_channels: Vec::new(),
 		notification_topics: Vec::new(),
 	});
 	catalog.notification_topics.retain(|t| mine.iter().all(|m| m.topic != t.topic));

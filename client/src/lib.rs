@@ -171,6 +171,8 @@ pub struct ScopeCatalog {
 	pub version: u64,
 	pub approval_kinds: Vec<proto::ApprovalKindSpec>,
 	pub notification_topics: Vec<proto::NotificationTopicSpec>,
+	/// Channels the namespace delivers on itself, beside `in_app` and `email`.
+	pub notification_channels: Vec<proto::NotificationChannelSpec>,
 }
 
 /// A cheaply cloneable handle on concierge for one relying party. Connects on first use, so
@@ -287,6 +289,7 @@ impl ConciergeClient {
 			version: catalog.version,
 			approval_kinds: catalog.approval_kinds,
 			notification_topics: catalog.notification_topics,
+			notification_channels: catalog.notification_channels,
 		});
 		self.scope_catalog.clone().publish_scope_catalog(request).await?;
 		Ok(())

@@ -38,6 +38,7 @@ impl Fx {
 		let catalog = ScopeCatalog {
 			version: 1,
 			approval_kinds: Vec::new(),
+			notification_channels: Vec::new(),
 			notification_topics: vec![NotificationTopic {
 				topic: topic.clone(),
 				label: "News".into(),

@@ -126,6 +126,7 @@ fn a_published_kind_keeps_its_escalation_parameters() {
 		version: 1_700_000_000,
 		approval_kinds: vec![kind.clone()],
 		notification_topics: vec![],
+		notification_channels: vec![],
 	};
 	assert_eq!(round_trip(&request).approval_kinds, vec![kind]);
 }

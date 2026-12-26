@@ -129,6 +129,7 @@ impl Fx {
 				PublishScopeCatalogRequest {
 					version: 100,
 					approval_kinds: kinds,
+					notification_channels: Vec::new(),
 					notification_topics: vec![],
 				},
 				&scope,
@@ -394,6 +395,7 @@ impl Fx {
 			.publish_scope_catalog(as_bridge(PublishScopeCatalogRequest {
 				version,
 				approval_kinds: kinds,
+				notification_channels: Vec::new(),
 				notification_topics: vec![],
 			}))
 			.await
@@ -1610,6 +1612,7 @@ async fn a_policy_is_checked_again_when_it_is_executed() {
 			PublishScopeCatalogRequest {
 				version: 200,
 				approval_kinds: vec![],
+				notification_channels: Vec::new(),
 				notification_topics: vec![],
 			},
 			&scope,
@@ -2450,6 +2453,7 @@ async fn a_kind_escalates_on_a_count() {
 					}],
 					proposer: String::new(),
 				}],
+				notification_channels: Vec::new(),
 				notification_topics: vec![],
 			},
 			&scope,
