@@ -81,6 +81,22 @@ describe("product sections", () => {
     expect(headings()).toEqual(["Platform"]);
   });
 
+  it("says nothing about products to a non-member whose host fills the section", async () => {
+    identity = plane([]);
+    let section: HTMLElement | null = null;
+
+    mount({ "data-product-scope": "sa" }, (host) => host.addEventListener("ev:product-section", (event) => (section = (event as CustomEvent<{ container: HTMLElement | null }>).detail.container)));
+    // The skeleton goes once the products have answered: only then is silence a verdict.
+    await until(() => {
+      expect(section).not.toBeNull();
+      control("Email notifications");
+      expect(element?.querySelector('[role="status"]')).toBeNull();
+    });
+
+    expect(element?.textContent).not.toContain("You have not joined a product yet.");
+    expect(headings()).toEqual(["Platform"]);
+  });
+
   it("locks a required topic on, with its reason", async () => {
     mount();
     await shown();
