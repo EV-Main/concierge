@@ -1,7 +1,7 @@
 export { AccountChip } from './account-chip';
 export type { AccountChipProps } from './account-chip';
 export { AccountPage } from './account-page';
-export type { AccountPageProps } from './account-page';
+export type { AccountPageProps, ProductSection } from './account-page';
 export type { NavigateHandler } from '@evinvest/mfe/react';
 export type { SignOutHandler } from './sign-out-listener';
 export { ReauthDialog } from './reauth-dialog';
