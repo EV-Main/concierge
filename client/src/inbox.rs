@@ -25,8 +25,8 @@ use uuid::Uuid;
 use super::{
 	ConciergeClient, ConciergeError,
 	proto::{
-		EmitRequest, EmitResponse, GetScopeNotificationSettingsRequest, GetScopeUnreadCountRequest, ListNotificationsResponse, ListScopeNotificationsRequest, MarkReadResponse,
-		MarkScopeNotificationsReadRequest, NotificationSettings, SetScopeTopicSubscriptionRequest,
+		EmitRequest, EmitResponse, GetScopeChannelsRequest, GetScopeNotificationSettingsRequest, GetScopeUnreadCountRequest, ListNotificationsResponse, ListScopeNotificationsRequest,
+		MarkReadResponse, MarkScopeNotificationsReadRequest, NotificationSettings, ProductChannel, SetScopeChannelRequest, SetScopeTopicSubscriptionRequest,
 	},
 };
 
@@ -132,6 +132,29 @@ impl ConciergeClient {
 	pub async fn emit_scope_notification(&self, notification: EmitRequest) -> Result<EmitResponse, ConciergeError> {
 		let request = self.with_credential(notification);
 		Ok(self.inbox.clone().emit_scope_notification(request).await?.into_inner())
+	}
+
+	/// The user's channel switches for this product: `in_app`, `email`, then the channels its
+	/// catalog declares. Deliver on a declared channel only when it is here with `enabled` and
+	/// `account_enabled` both true. Empty for a user who is not an active member.
+	pub async fn scope_channels(&self, user_id: Uuid) -> Result<Vec<ProductChannel>, ConciergeError> {
+		let request = self.with_credential(GetScopeChannelsRequest { user_id: user_id.to_string() });
+		Ok(self.channels.clone().get_scope_channels(request).await?.into_inner().channels)
+	}
+
+	/// Switch one channel of this product for the user. A channel the product does not have is
+	/// [`ConciergeError::Rejected`] with INVALID_ARGUMENT and a message that starts
+	/// `unknown_channel:`.
+	pub async fn set_scope_channel(&self, user_access_token: &str, channel: &str, enabled: bool) -> Result<Vec<ProductChannel>, ConciergeError> {
+		let request = self.as_user(
+			user_access_token,
+			SetScopeChannelRequest {
+				user_id: String::new(),
+				channel: channel.to_owned(),
+				enabled,
+			},
+		)?;
+		Ok(self.channels.clone().set_scope_channel(request).await?.into_inner().channels)
 	}
 
 	/// The client credential plus the user's token. `user_id` stays empty: concierge takes

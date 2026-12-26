@@ -11,6 +11,8 @@
 //!   [`ConciergeClient::publish_scope_catalog`] (approval kinds and notification topics).
 //! - The direction's own inbox (`ScopeInboxService`): reads by `user_id` under the client
 //!   credential alone, writes with the user's access token as well — see [`inbox`].
+//! - The user's channel switches for this product (`ScopeChannelService`), under the same
+//!   rules: what a direction asks before it delivers on Telegram or push.
 //! - A staff user's connections (`ConnectionService`): their GitHub login, and a token to act
 //!   on GitHub as them — see [`connections`].
 //!
@@ -48,7 +50,7 @@ pub use pkce::{Authorize, Prompt};
 use proto::{
 	CatalogAlias, ClientTokenResponse, ExchangeCodeRequest, GetMeRequest, PublishCatalogRequest, PublishScopeCatalogRequest, RefreshClientTokenRequest, UserProfile,
 	auth_service_client::AuthServiceClient, connection_service_client::ConnectionServiceClient, scope_catalog_service_client::ScopeCatalogServiceClient,
-	scope_inbox_service_client::ScopeInboxServiceClient, user_directory_client::UserDirectoryClient,
+	scope_channel_service_client::ScopeChannelServiceClient, scope_inbox_service_client::ScopeInboxServiceClient, user_directory_client::UserDirectoryClient,
 };
 use tonic::{
 	Request,
@@ -183,6 +185,7 @@ pub struct ConciergeClient {
 	directory: UserDirectoryClient<Channel>,
 	scope_catalog: ScopeCatalogServiceClient<Channel>,
 	inbox: ScopeInboxServiceClient<Channel>,
+	channels: ScopeChannelServiceClient<Channel>,
 	connections_service: ConnectionServiceClient<Channel>,
 	client_id: String,
 	client_secret: String,
@@ -212,6 +215,7 @@ impl ConciergeClient {
 			directory: UserDirectoryClient::new(channel.clone()),
 			scope_catalog: ScopeCatalogServiceClient::new(channel.clone()),
 			inbox: ScopeInboxServiceClient::new(channel.clone()),
+			channels: ScopeChannelServiceClient::new(channel.clone()),
 			connections_service: ConnectionServiceClient::new(channel),
 			client_id,
 			client_secret,
