@@ -186,8 +186,10 @@ Each bundle inlines its own stylesheet, inserted once as `<style data-mfe="<tag>
 (hosts' CSP needs `style-src 'unsafe-inline'` or a hash, as for the old chip). Utilities
 are compiled `!important` and scoped to the element inside the `reamfe` layer, so the
 host's preflight cannot strip the forms and our utilities cannot reach the host's
-elements, nor what the host renders into `[data-ev-host-section]` — `scripts/scope-css.mjs` has the reasoning. The bundles ship no preflight; the host brings it,
-and on the platform pages `styles/platform-page.css` does. Hosts declare
+elements, nor what the host renders into `[data-ev-host-section]` — `scripts/scope-css.mjs` has the reasoning. The bundles restyle no
+host page: the preflight is the host's, and on the platform pages `styles/platform-page.css`
+brings it. For a host without one, each sheet opens with a small reset of the element's own
+nodes, which any rule of the host overrides. Hosts declare
 `@layer reamfe, …` first, as the `@evinvest/mfe` README asks. Overlays (the sign-in
 dialog) portal into the element, so mount it outside any transformed ancestor.
 
