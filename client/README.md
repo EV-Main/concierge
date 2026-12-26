@@ -12,12 +12,18 @@ the EV identity plane. Server-side only: the client secret never reaches a brows
   (approval kinds and notification topics), under the client credential. A topic is a
   `proto::NotificationTopicSpec`: `topic`, `label`, `description`, `default_subscribed`,
   and `required` with its `required_reason` — a notice members cannot switch off, at most
-  3 per catalog (concierge `docs/SCOPES-AND-APPROVALS.md` §6).
+  3 per catalog (concierge `docs/SCOPES-AND-APPROVALS.md` §6). A catalog may also declare up
+  to 8 `notification_channels` that the party delivers itself, such as Telegram, and name its own settings
+  screen by a path in its cabinet, `notification_settings_path` (§6.1).
 - **The direction's inbox** (`ScopeInboxService`): `list_scope_notifications` (an
   `InboxQuery`, 20 per page unless told otherwise), `scope_unread_count` and
   `scope_notification_settings` by concierge's `user_id`; `mark_scope_notifications_read`
   and `set_scope_topic_subscription` with the access token this client holds for the
   user, sent as `x-ev-user-token` beside the client credential.
+- **The user's channel switches in this product** (`ScopeChannelService`): `scope_channels` by
+  concierge's `user_id`, and `set_scope_channel` with the user's access token. Read them before
+  you send over a channel that you declared: send only when `enabled` and `account_enabled`
+  are both true. Concierge applies `in_app` and `email` itself.
 - **A user's connections** (`ConnectionService`, concierge `docs/CONNECTIONS.md`), for a
   client whose registry row lists the provider — a staff user's by their seat, anyone's once
   they consented to the client: `connection_token(user_id, provider,

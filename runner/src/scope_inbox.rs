@@ -21,18 +21,21 @@
 //! `NotificationService.Emit` names no namespace, so this credential is what binds an
 //! emitter to "only its own topics". A scope's topic reaches its active members only.
 //!
+//! CHANNELS (`ScopeChannelService`, §6.1) are the same scope's switches under the same rules:
+//! the product shows them in its cabinet, and reads the ones it delivers on itself.
+//!
 //! `Result<_, Status>` is tonic's mandated handler signature; `Status` is a large type
 //! we don't control, so the large-err lint does not apply in this module.
 #![allow(clippy::result_large_err)]
 
 use std::sync::Arc;
 
-use domain::users::UserId;
+use domain::users::{User, UserId};
 use evconcierge_auth::{AuthError, Authenticate};
 use evconcierge_contracts::concierge::v1::{
-	EmitRequest, EmitResponse, GetScopeNotificationSettingsRequest, GetScopeUnreadCountRequest, GetUnreadCountResponse, ListNotificationsRequest, ListNotificationsResponse,
-	ListScopeNotificationsRequest, MarkReadResponse, MarkScopeNotificationsReadRequest, NotificationSettings, SetScopeTopicSubscriptionRequest,
-	scope_inbox_service_server::ScopeInboxService,
+	EmitRequest, EmitResponse, GetScopeChannelsRequest, GetScopeNotificationSettingsRequest, GetScopeUnreadCountRequest, GetUnreadCountResponse, ListNotificationsRequest,
+	ListNotificationsResponse, ListScopeNotificationsRequest, MarkReadResponse, MarkScopeNotificationsReadRequest, NotificationSettings, ScopeChannels, SetScopeChannelRequest,
+	SetScopeTopicSubscriptionRequest, scope_channel_service_server::ScopeChannelService, scope_inbox_service_server::ScopeInboxService,
 };
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -41,6 +44,7 @@ use crate::{
 	notice_link::NoticeLinkBases,
 	notification::{EmitTarget, InboxView, check_topic_change, emit_to, inbox_mark_read, inbox_page, inbox_unread, scope_topic, settings_of, subscriber_of, topic, topic_change_status},
 	ports::{NotificationRepository, UserDirectoryRepository},
+	product_notifications::{channels_of, product_status, set_channel},
 	relying_party::ClientTokenAuthenticator,
 	service_caller::{ClientCaller, ServiceCaller, ServiceCallers},
 	support::domain_to_status,
@@ -97,6 +101,7 @@ impl ScopeInbox {
 		let member = self.notifications.is_active_scope_member(&client.scope, user).await.map_err(domain_to_status)?;
 		Ok(Reader {
 			view: InboxView::Scope { namespace: client.namespace },
+			scope: client.scope,
 			member: member.then_some(user),
 		})
 	}
@@ -104,7 +109,7 @@ impl ScopeInbox {
 	/// The inbox a write goes to and whose it is: the user the token was issued for, by THIS
 	/// client. `user_id`, when the request sets it, must name the same user — a mismatch is
 	/// a backend acting for someone the token does not speak for.
-	async fn writer<T>(&self, request: &Request<T>, user_id: &str) -> Result<(InboxView, Uuid), Status> {
+	async fn writer<T>(&self, request: &Request<T>, user_id: &str) -> Result<Writer, Status> {
 		let client = self.client(request).await?;
 		let Some(tokens) = &self.user_tokens else {
 			return Err(Status::unauthenticated("no user token can be verified on this plane"));
@@ -129,7 +134,26 @@ impl ScopeInbox {
 		if !self.notifications.is_active_scope_member(&client.scope, user).await.map_err(domain_to_status)? {
 			return Err(Status::failed_precondition("not an active member of this scope"));
 		}
-		Ok((InboxView::Scope { namespace: client.namespace }, user))
+		Ok(Writer {
+			view: InboxView::Scope { namespace: client.namespace },
+			scope: client.scope,
+			user,
+		})
+	}
+
+	/// The account behind a write, whose membership [`Self::writer`] has already checked.
+	async fn member(&self, user: Uuid) -> Result<User, Status> {
+		self.users
+			.find_by_id(UserId::from_raw(user))
+			.await
+			.map_err(domain_to_status)?
+			.ok_or_else(|| Status::failed_precondition("not an active member of this scope"))
+	}
+
+	async fn channels(&self, scope: &str, user: Uuid) -> Result<ScopeChannels, Status> {
+		let sub = self.notifications.subscriber_of_user(user).await.map_err(domain_to_status)?;
+		let channels = channels_of(self.notifications.as_ref(), scope, sub.as_ref()).await.map_err(domain_to_status)?;
+		Ok(ScopeChannels { channels })
 	}
 
 	async fn settings(&self, view: &InboxView, user: Uuid) -> Result<NotificationSettings, Status> {
@@ -150,7 +174,15 @@ impl ScopeInbox {
 /// one to — an unknown id, a non-member and a disabled account are deliberately one case.
 struct Reader {
 	view: InboxView,
+	scope: String,
 	member: Option<Uuid>,
+}
+
+/// Whom a write acts for, in which scope: an active member who gave the client their token.
+struct Writer {
+	view: InboxView,
+	scope: String,
+	user: Uuid,
 }
 
 #[tonic::async_trait]
@@ -187,12 +219,12 @@ impl ScopeInboxService for ScopeInbox {
 	}
 
 	async fn mark_scope_notifications_read(&self, request: Request<MarkScopeNotificationsReadRequest>) -> Result<Response<MarkReadResponse>, Status> {
-		let (view, user) = self.writer(&request, &request.get_ref().user_id).await?;
+		let Writer { view, user, .. } = self.writer(&request, &request.get_ref().user_id).await?;
 		let req = request.get_ref();
 		let Some(sub) = self.notifications.subscriber_of_user(user).await.map_err(domain_to_status)? else {
 			return Ok(Response::new(MarkReadResponse::default()));
 		};
-		Ok(Response::new(inbox_mark_read(self.notifications.as_ref(), sub.id, &view, &req.ids, req.all).await?))
+		Ok(Response::new(inbox_mark_read(self.notifications.as_ref(), &sub, &view, &req.ids, req.all).await?))
 	}
 
 	async fn get_scope_notification_settings(&self, request: Request<GetScopeNotificationSettingsRequest>) -> Result<Response<NotificationSettings>, Status> {
@@ -206,18 +238,13 @@ impl ScopeInboxService for ScopeInbox {
 	}
 
 	async fn set_scope_topic_subscription(&self, request: Request<SetScopeTopicSubscriptionRequest>) -> Result<Response<NotificationSettings>, Status> {
-		let (view, user) = self.writer(&request, &request.get_ref().user_id).await?;
+		let Writer { view, user, .. } = self.writer(&request, &request.get_ref().user_id).await?;
 		let req = request.get_ref();
 		check_topic_change(self.notifications.as_ref(), &view, &req.topic, req.subscribed, req.email_enabled)
 			.await
 			.map_err(domain_to_status)?
 			.map_err(topic_change_status)?;
-		let account = self
-			.users
-			.find_by_id(UserId::from_raw(user))
-			.await
-			.map_err(domain_to_status)?
-			.ok_or_else(|| Status::failed_precondition("not an active member of this scope"))?;
+		let account = self.member(user).await?;
 		let sub = subscriber_of(self.notifications.as_ref(), &account).await.map_err(domain_to_status)?;
 		self.notifications
 			.set_topic_subscription(sub.id, &req.topic, req.subscribed, req.email_enabled)
@@ -256,5 +283,27 @@ impl ScopeInboxService for ScopeInbox {
 			delivery: published.delivery(),
 		};
 		Ok(Response::new(emit_to(self.notifications.as_ref(), &self.links, &target, &req).await?))
+	}
+}
+
+#[tonic::async_trait]
+impl ScopeChannelService for ScopeInbox {
+	async fn get_scope_channels(&self, request: Request<GetScopeChannelsRequest>) -> Result<Response<ScopeChannels>, Status> {
+		let reader = self.reader(&request, &request.get_ref().user_id).await?;
+		let Some(user) = reader.member else {
+			return Ok(Response::new(ScopeChannels::default()));
+		};
+		Ok(Response::new(self.channels(&reader.scope, user).await?))
+	}
+
+	async fn set_scope_channel(&self, request: Request<SetScopeChannelRequest>) -> Result<Response<ScopeChannels>, Status> {
+		let Writer { user, scope, .. } = self.writer(&request, &request.get_ref().user_id).await?;
+		let req = request.get_ref();
+		let account = self.member(user).await?;
+		set_channel(self.notifications.as_ref(), &account, &scope, &req.channel, req.enabled)
+			.await
+			.map_err(domain_to_status)?
+			.map_err(product_status)?;
+		Ok(Response::new(self.channels(&scope, user).await?))
 	}
 }

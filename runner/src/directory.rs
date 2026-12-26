@@ -213,7 +213,7 @@ pub async fn run_provisioner(mut rx: mpsc::Receiver<ProvisionRequest>, users: Ar
 }
 
 /// The transport facts a command arrived with, for its audit row.
-fn audit_of<T>(request: &Request<T>) -> Audit {
+pub(crate) fn audit_of<T>(request: &Request<T>) -> Audit {
 	Audit {
 		client_ip: request.remote_addr().map(|addr| addr.ip().to_string()).unwrap_or_default(),
 		user_agent: request.metadata().get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned(),

@@ -126,6 +126,10 @@ fn a_published_kind_keeps_its_escalation_parameters() {
 		version: 1_700_000_000,
 		approval_kinds: vec![kind.clone()],
 		notification_topics: vec![],
+		notification_channels: vec![],
+		notification_settings_path: "/settings/notifications".to_string(),
 	};
-	assert_eq!(round_trip(&request).approval_kinds, vec![kind]);
+	let read = round_trip(&request);
+	assert_eq!(read.approval_kinds, vec![kind]);
+	assert_eq!(read.notification_settings_path, "/settings/notifications");
 }

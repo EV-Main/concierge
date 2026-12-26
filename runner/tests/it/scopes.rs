@@ -290,6 +290,8 @@ async fn sign_in_surface(pool: &PgPool) -> (Router, String, Arc<SignInAllowlist>
 			users,
 			cases: Arc::new(PgKycCases::new(pool.clone())),
 			notifications: Arc::new(PgNotifications::new(pool.clone())),
+			announcer: common::announcer(pool),
+			notice_links: common::notice_links(),
 			governance: Arc::new(PgGovernance::new(pool.clone())),
 			provider: None,
 			support_email: "support@evinvest.test".into(),

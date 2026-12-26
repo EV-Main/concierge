@@ -178,6 +178,21 @@ message NotificationTopicSpec {
   string required_reason = 6;
 }
 
+// One extra channel a product delivers notifications on itself, beside `in_app` and
+// `email`, which every product has and none may declare. This plane keeps the user's
+// switch for it and shows it on the settings screen; it sends nothing on it
+// (ScopeChannelService.GetScopeChannels is how the product reads the switch).
+message NotificationChannelSpec {
+  // `[a-z][a-z0-9_]{0,31}`, e.g. `telegram`.
+  string channel = 1;
+  // Plain text, at most 60 bytes.
+  string label = 2;
+  // Plain text, at most 200 bytes.
+  string description = 3;
+  // The switch of a member who never touched it.
+  bool default_enabled = 4;
+}
+
 message ScopeCatalog {
   // The publisher's namespace (`bank`, `invest`, `sa`).
   string namespace = 1;
@@ -185,6 +200,8 @@ message ScopeCatalog {
   uint64 version = 2;
   repeated ApprovalKindSpec approval_kinds = 3;
   repeated NotificationTopicSpec notification_topics = 4;
+  repeated NotificationChannelSpec notification_channels = 5;
+  string notification_settings_path = 6;
 }
 
 message PublishScopeCatalogRequest {
@@ -192,6 +209,17 @@ message PublishScopeCatalogRequest {
   uint64 version = 1;
   repeated ApprovalKindSpec approval_kinds = 2;
   repeated NotificationTopicSpec notification_topics = 3;
+  // At most 8, else INVALID_ARGUMENT, as is `in_app`, `email` or a channel named twice. A
+  // withdrawn channel leaves the settings screen; the members' switches are kept and count
+  // again if it returns. The `bank` namespace has no members and declares none.
+  repeated NotificationChannelSpec notification_channels = 4;
+  // The product's own screen of notification settings, for a product that keeps more there
+  // than this plane knows (rules, quiet hours); empty for none. A path in the publisher's OWN
+  // cabinet and never a URL, by the rule of EmitRequest.link: one leading `/`, printable
+  // ASCII, no `.` or `..` segment, at most 512 bytes; else INVALID_ARGUMENT. This plane puts
+  // the scope's configured cabinet in front (ProductNotifications.settings_url). The `bank`
+  // namespace has no cabinet and names none.
+  string notification_settings_path = 5;
 }
 
 message PublishScopeCatalogResponse {}

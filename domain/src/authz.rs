@@ -106,10 +106,14 @@ pub enum Own {
 /// `concierge:notifications:read_all` — the summary inbox: every namespace's topics in one
 /// view, on `PUBLIC_ORIGIN` only. Each direction otherwise has its own inbox (D21), and
 /// an account's own inbox needs no permission beyond [`Own::Notifications`].
+///
+/// `concierge:notifications:send` — write to other people's inboxes and mailboxes as staff
+/// (`NotificationAdminService`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Permission)]
 #[permission("concierge:notifications")]
 pub enum Notifications {
 	ReadAll,
+	Send,
 }
 
 /// Feature flags, maintenance, announcements, the client registry.
@@ -275,6 +279,7 @@ alias!(
 		Users::Revoke,
 		Kyc::Manage,
 		Notifications::ReadAll,
+		Notifications::Send,
 		Platform::Read,
 		Platform::Manage,
 		Iam::Grant,
@@ -312,6 +317,7 @@ alias!(
 		Users::Revoke,
 		Kyc::Manage,
 		Notifications::ReadAll,
+		Notifications::Send,
 		Roles::Grant,
 		Platform::Read,
 		Platform::Manage,
@@ -417,6 +423,15 @@ mod tests {
 		assert!(Role::Admin.may(Notifications::ReadAll));
 		assert!(!Role::Operator.may(Notifications::ReadAll));
 		assert!(!Role::Investor.may(Notifications::ReadAll));
+	}
+
+	#[test]
+	fn only_an_admin_or_an_owner_sends_notifications() {
+		assert_eq!(Notifications::Send.as_str(), "concierge:notifications:send");
+		assert!(Role::Owner.may(Notifications::Send));
+		assert!(Role::Admin.may(Notifications::Send));
+		assert!(!Role::Operator.may(Notifications::Send));
+		assert!(!Role::Investor.may(Notifications::Send));
 	}
 
 	#[test]

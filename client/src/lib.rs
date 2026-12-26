@@ -11,6 +11,8 @@
 //!   [`ConciergeClient::publish_scope_catalog`] (approval kinds and notification topics).
 //! - The direction's own inbox (`ScopeInboxService`): reads by `user_id` under the client
 //!   credential alone, writes with the user's access token as well — see [`inbox`].
+//! - The user's channel switches for this product (`ScopeChannelService`), under the same
+//!   rules: what a direction asks before it delivers on Telegram or push.
 //! - A staff user's connections (`ConnectionService`): their GitHub login, and a token to act
 //!   on GitHub as them — see [`connections`].
 //!
@@ -48,7 +50,7 @@ pub use pkce::{Authorize, Prompt};
 use proto::{
 	CatalogAlias, ClientTokenResponse, ExchangeCodeRequest, GetMeRequest, PublishCatalogRequest, PublishScopeCatalogRequest, RefreshClientTokenRequest, UserProfile,
 	auth_service_client::AuthServiceClient, connection_service_client::ConnectionServiceClient, scope_catalog_service_client::ScopeCatalogServiceClient,
-	scope_inbox_service_client::ScopeInboxServiceClient, user_directory_client::UserDirectoryClient,
+	scope_channel_service_client::ScopeChannelServiceClient, scope_inbox_service_client::ScopeInboxServiceClient, user_directory_client::UserDirectoryClient,
 };
 use tonic::{
 	Request,
@@ -171,6 +173,11 @@ pub struct ScopeCatalog {
 	pub version: u64,
 	pub approval_kinds: Vec<proto::ApprovalKindSpec>,
 	pub notification_topics: Vec<proto::NotificationTopicSpec>,
+	/// Channels the namespace delivers on itself, beside `in_app` and `email`.
+	pub notification_channels: Vec<proto::NotificationChannelSpec>,
+	/// The path of the product's own settings screen in its cabinet, `/settings/notifications`;
+	/// empty for none. Never a URL.
+	pub notification_settings_path: String,
 }
 
 /// A cheaply cloneable handle on concierge for one relying party. Connects on first use, so
@@ -181,6 +188,7 @@ pub struct ConciergeClient {
 	directory: UserDirectoryClient<Channel>,
 	scope_catalog: ScopeCatalogServiceClient<Channel>,
 	inbox: ScopeInboxServiceClient<Channel>,
+	channels: ScopeChannelServiceClient<Channel>,
 	connections_service: ConnectionServiceClient<Channel>,
 	client_id: String,
 	client_secret: String,
@@ -210,6 +218,7 @@ impl ConciergeClient {
 			directory: UserDirectoryClient::new(channel.clone()),
 			scope_catalog: ScopeCatalogServiceClient::new(channel.clone()),
 			inbox: ScopeInboxServiceClient::new(channel.clone()),
+			channels: ScopeChannelServiceClient::new(channel.clone()),
 			connections_service: ConnectionServiceClient::new(channel),
 			client_id,
 			client_secret,
@@ -287,6 +296,8 @@ impl ConciergeClient {
 			version: catalog.version,
 			approval_kinds: catalog.approval_kinds,
 			notification_topics: catalog.notification_topics,
+			notification_channels: catalog.notification_channels,
+			notification_settings_path: catalog.notification_settings_path,
 		});
 		self.scope_catalog.clone().publish_scope_catalog(request).await?;
 		Ok(())

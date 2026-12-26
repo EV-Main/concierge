@@ -244,6 +244,29 @@ async fn delivery_queue_claims_leases_and_backs_off() {
 	assert!(repo.sent_last_24h().await.expect("budget read") >= 1, "the daily send budget can see what was sent");
 }
 
+/// A sign-in code queued behind an announcement to hundreds of people still goes first.
+#[tokio::test]
+async fn mail_somebody_waits_on_is_claimed_before_the_copies_of_notices() {
+	let Some(db) = common::Db::migrated().await else { return };
+	let repo = setup(&db);
+	let user = Uuid::new_v4();
+	let sub = repo.subscriber_for_user(user, "order@example.com", true).await.expect("subscriber");
+	repo.set_topic_subscription(sub.id, TOPIC, true, true).await.expect("follow");
+	for key in ["a", "b", "c"] {
+		repo.emit(user, TOPIC, "k", "t", "", "", key, 1, TopicDelivery::OptIn).await.expect("emit");
+	}
+	for kind in ["email_code", "security_notice"] {
+		sqlx::query("INSERT INTO notification_deliveries (kind, recipient, payload) VALUES ($1, 'someone@example.com', '{}')")
+			.bind(kind)
+			.execute(&db.pool)
+			.await
+			.expect("queue");
+	}
+	let kinds = |jobs: Vec<concierge::infrastructure::notifications::DeliveryJob>| jobs.into_iter().map(|j| j.kind).collect::<Vec<_>>();
+	assert_eq!(kinds(repo.claim_due(3, 300).await.unwrap()), ["email_code", "security_notice", "notification"]);
+	assert_eq!(kinds(repo.claim_due(3, 300).await.unwrap()), ["notification", "notification"], "the rest keeps its order");
+}
+
 #[tokio::test]
 async fn switching_a_topic_off_is_remembered_and_following_it_again_clears_that() {
 	let Some(db) = common::Db::migrated().await else { return };

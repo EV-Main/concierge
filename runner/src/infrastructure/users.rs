@@ -824,6 +824,14 @@ async fn reset_notification_settings(conn: &mut PgConnection, user: UserId) -> R
 	.await
 	.map_err(repo_err)?;
 	sqlx::query(
+		"DELETE FROM notification_channel_switches WHERE subscriber_id IN \
+		 (SELECT id FROM notification_subscribers WHERE user_id = $1)",
+	)
+	.bind(user.raw())
+	.execute(&mut *conn)
+	.await
+	.map_err(repo_err)?;
+	sqlx::query(
 		"UPDATE notification_subscribers SET in_app_enabled = TRUE, email_enabled = TRUE, email_verified = TRUE, updated_at = now() \
 		 WHERE user_id = $1",
 	)

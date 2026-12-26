@@ -8,14 +8,16 @@ use evconcierge_client::{
 	Authorize, ClientConfig, ClientTokens, ConciergeClient, ConciergeError, ConnectionUnusable, DEFAULT_INBOX_LIMIT, InboxQuery, MarkRead, Me, Prompt, ScopeCatalog, proto,
 };
 use proto::{
-	ClientTokenResponse, ConnectionProvider, EmitRequest, EmitResponse, ExchangeCodeRequest, GetConnectionTokenRequest, GetScopeCatalogRequest, GetScopeNotificationSettingsRequest,
-	GetScopeUnreadCountRequest, GetUnreadCountResponse, JwksRequest, JwksResponse, ListConnectionsRequest, ListConnectionsResponse, ListNotificationsResponse, ListScopeNotificationsRequest,
-	ListSessionsRequest, ListSessionsResponse, LogoutRequest, LogoutResponse, MarkReadResponse, MarkScopeNotificationsReadRequest, NotificationSettings, PublishCatalogRequest,
-	PublishCatalogResponse, PublishScopeCatalogRequest, PublishScopeCatalogResponse, PullConnectionEventsRequest, PullConnectionEventsResponse, RefreshClientTokenRequest, RefreshRequest,
-	RevokeSessionRequest, RevokeSessionResponse, SetScopeTopicSubscriptionRequest, TokenResponse, UserProfile,
+	ClientTokenResponse, ConnectionProvider, EmitRequest, EmitResponse, ExchangeCodeRequest, GetConnectionTokenRequest, GetScopeCatalogRequest, GetScopeChannelsRequest,
+	GetScopeNotificationSettingsRequest, GetScopeUnreadCountRequest, GetUnreadCountResponse, JwksRequest, JwksResponse, ListConnectionsRequest, ListConnectionsResponse,
+	ListNotificationsResponse, ListScopeNotificationsRequest, ListSessionsRequest, ListSessionsResponse, LogoutRequest, LogoutResponse, MarkReadResponse, MarkScopeNotificationsReadRequest,
+	NotificationSettings, ProductChannel, PublishCatalogRequest, PublishCatalogResponse, PublishScopeCatalogRequest, PublishScopeCatalogResponse, PullConnectionEventsRequest,
+	PullConnectionEventsResponse, RefreshClientTokenRequest, RefreshRequest, RevokeSessionRequest, RevokeSessionResponse, ScopeChannels, SetScopeChannelRequest,
+	SetScopeTopicSubscriptionRequest, TokenResponse, UserProfile,
 	auth_service_server::{AuthService, AuthServiceServer},
 	connection_service_server::{ConnectionService, ConnectionServiceServer},
 	scope_catalog_service_server::{ScopeCatalogService, ScopeCatalogServiceServer},
+	scope_channel_service_server::{ScopeChannelService, ScopeChannelServiceServer},
 	scope_inbox_service_server::{ScopeInboxService, ScopeInboxServiceServer},
 };
 use tonic::{
@@ -371,6 +373,7 @@ async fn serve(fake: FakeConcierge) -> ConciergeClient {
 			.add_service(AuthServiceServer::new(fake.clone()))
 			.add_service(ScopeCatalogServiceServer::new(fake.clone()))
 			.add_service(ScopeInboxServiceServer::new(fake.clone()))
+			.add_service(ScopeChannelServiceServer::new(fake.clone()))
 			.add_service(ConnectionServiceServer::new(fake))
 			.serve_with_incoming(TcpIncoming::from(listener)),
 	);
@@ -516,6 +519,25 @@ impl ScopeInboxService for FakeConcierge {
 			delivered: true,
 			channels: vec![1],
 		}))
+	}
+}
+
+#[async_trait::async_trait]
+impl ScopeChannelService for FakeConcierge {
+	async fn get_scope_channels(&self, request: Request<GetScopeChannelsRequest>) -> Result<Response<ScopeChannels>, Status> {
+		self.inbox_call("channels", &request)?;
+		Ok(Response::new(ScopeChannels {
+			channels: vec![ProductChannel {
+				channel: "telegram".into(),
+				enabled: true,
+				..ProductChannel::default()
+			}],
+		}))
+	}
+
+	async fn set_scope_channel(&self, request: Request<SetScopeChannelRequest>) -> Result<Response<ScopeChannels>, Status> {
+		self.inbox_call("switch", &request)?;
+		Ok(Response::new(ScopeChannels::default()))
 	}
 }
 
@@ -806,4 +828,31 @@ async fn a_connection_concierge_cannot_use_should_be_an_answer_and_anything_else
 	let client = serve(fake).await;
 	let error = client.connection_token(ann(), ConnectionProvider::Github, false).await.unwrap_err();
 	assert!(error.is_transient(), "{error:?}");
+}
+
+#[tokio::test]
+async fn scope_channels_should_name_the_user_and_a_switch_should_carry_their_token() {
+	let fake = FakeConcierge::default();
+	let client = serve(fake.clone()).await;
+
+	let channels = client.scope_channels(ann()).await.unwrap();
+	client.set_scope_channel("user-ACCESS", "telegram", false).await.unwrap();
+
+	assert_eq!((channels[0].channel.as_str(), channels[0].enabled), ("telegram", true));
+	let calls = fake.inbox_calls();
+	assert_eq!((calls[0].rpc, calls[0].user_token.as_deref()), ("channels", None), "{calls:?}");
+	assert_eq!(calls[0].message, format!("{:?}", GetScopeChannelsRequest { user_id: ANN.into() }));
+	assert_eq!((calls[1].rpc, calls[1].user_token.as_deref()), ("switch", Some("user-ACCESS")), "{calls:?}");
+	assert!(calls.iter().all(|c| c.authorization.as_deref() == Some("Bearer client-SECRET")), "{calls:?}");
+	assert_eq!(
+		calls[1].message,
+		format!(
+			"{:?}",
+			SetScopeChannelRequest {
+				user_id: String::new(),
+				channel: "telegram".into(),
+				enabled: false,
+			}
+		)
+	);
 }

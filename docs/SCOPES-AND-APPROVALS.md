@@ -10,7 +10,8 @@ bundles under `/mfe/concierge/*` (§3.1), the relying-party streams (§4: `Scope
 `UserEvents` read by a client credential, migration 0034), the scope catalog's storage
 (`ScopeCatalogService`, §5.1, §6), the scope topics in every inbox (§6: emit by namespace,
 `default_subscribed`, the account-less subscribe, the move of the fund and money topics;
-migrations 0041–0042) and the approvals of the kinds a namespace publishes
+migrations 0041–0042), the settings per product and an operator's send (§6.1, §6.2;
+migration 0055) and the approvals of the kinds a namespace publishes
 (§5.7: both approval services, this plane's own `concierge:*` kinds and their executor,
 stored scope policies, the proven initiator and the pause after the owners change (D24(1),
 (2)), the floor on the known money kinds and `ESCALATION_TEST_COUNT_ABOVE` (§5.3);
@@ -30,6 +31,9 @@ says so and why.
 | `ScopeCatalogService` | scopes.proto | service credential (§2) | outside the layer, `BIND` and the TLS listener | served (`runner/src/scope_catalog.rs`) |
 | `ScopeEvents` | scopes.proto | service credential (§2) | outside the layer, `BIND` and the TLS listener | served (`runner/src/scope_events.rs`) |
 | `ScopeInboxService` | scope_inbox.proto | a relying party's client credential (§2); the bridge token on `EmitScopeNotification` only | outside the layer, `BIND` and the TLS listener | served (`runner/src/scope_inbox.rs`, §6) |
+| `ScopeChannelService` | product_notifications.proto | a relying party's client credential (§2); the bridge token is refused | outside the layer, `BIND` and the TLS listener | served (`runner/src/scope_inbox.rs`, §6.1) |
+| `ProductNotificationService` | product_notifications.proto | first-party session | inside the user auth layer | served (`runner/src/product_notifications.rs`, §6.1) |
+| `NotificationAdminService` | product_notifications.proto | first-party session of an `admin` or `owner` seat | inside the user auth layer | served (`runner/src/notification_admin.rs`, §6.2) |
 | `ApprovalService` | approvals.proto | first-party session | inside the user auth layer | served (`runner/src/approvals.rs`) |
 | `ApprovalExecutionService` | approvals.proto | service credential (§2) | outside the layer, `BIND` and the TLS listener | served (`runner/src/approvals.rs`) |
 | `ConnectionService` | connections.proto | a relying party's client credential (§2) whose registry row lists the provider (`rp_clients.{staff,consent}_connection_providers`); the bridge token is refused | outside the layer, `BIND` and the TLS listener | served (`runner/src/connections.rs`, `docs/CONNECTIONS.md`) |
@@ -138,7 +142,7 @@ They widen CORS for a **closed list** of sign-in routes and nothing else:
 
 | Accepts a scope origin | `PUBLIC_ORIGIN` only |
 | ---------------------- | -------------------- |
-| `/auth/code/request`, `/auth/code/verify`, `/auth/password/signin`, `/auth/password/signup`, `/auth/password/signup/confirm`, `/auth/password/signup/resend`, `/auth/passkey/signin/*`, `GET /auth/session` (answers `{authenticated, user, permissions}`, never a token), `POST /auth/notifications/subscribe` (account-less; acts for no account) | everything acting on an open session or reading the account: `/auth/email/verify/*`, `/auth/password/set`, `/auth/passkey/register/*`, `/auth/passkey/remove`, `/auth/second-factor/*`, `/auth/connections/*`, `/auth/sessions`, `/auth/username`, `/auth/methods`, `/auth/me`, `/auth/notifications/settings*`, `/auth/logout`, `/auth/logout/confirm`, `/auth/cli`, `/kyc/*` |
+| `/auth/code/request`, `/auth/code/verify`, `/auth/password/signin`, `/auth/password/signup`, `/auth/password/signup/confirm`, `/auth/password/signup/resend`, `/auth/passkey/signin/*`, `GET /auth/session` (answers `{authenticated, user, permissions}`, never a token), `POST /auth/notifications/subscribe` (account-less; acts for no account) | everything acting on an open session or reading the account: `/auth/email/verify/*`, `/auth/password/set`, `/auth/passkey/register/*`, `/auth/passkey/remove`, `/auth/second-factor/*`, `/auth/connections/*`, `/auth/sessions`, `/auth/username`, `/auth/methods`, `/auth/me`, `/auth/notifications/settings*`, `/auth/notifications/products*`, `/auth/notifications/send`, `/auth/logout`, `/auth/logout/confirm`, `/auth/cli`, `/kyc/*` |
 
 Signing out on a scope host ends the `evinvest.ltd` session too when the host sends the
 browser — a top-level navigation, not a call — to
@@ -921,7 +925,8 @@ client's secret, never a credential on its own.
   `FAILED_PRECONDITION`, the bridge token `PERMISSION_DENIED` (`bank:` topics are the
   platform inbox's).
 - The master channel switches are not offered: they act on every inbox, so they stay on
-  `PUBLIC_ORIGIN` (`NotificationService.SetChannelEnabled`, the account MFE).
+  `PUBLIC_ORIGIN` (`NotificationService.SetChannelEnabled`, the account MFE). The scope's own
+  channel switches are a service of their own, `ScopeChannelService` (§6.1).
 - Pages are explicit: `limit` 0 means 20, at most 100, `next_cursor` empty on the last. A
   mark-read names at most 500 ids, here and on `NotificationService.MarkRead`.
 - The gRPC summary (`x-ev-inbox-view: all`) reads the PERSISTED seat, as the web does:
@@ -942,7 +947,8 @@ the offer when a later catalog withdraws them.
   `typ=service` token keeps this plane's own topics and refuses a scope's
   (`PERMISSION_DENIED`): that token names no namespace.
 - **A notice links into the cabinet of the scope it names** (banking#580). `link` is empty or a
-  cabinet path: one leading `/` (not `//` or `/\`), printable ASCII without spaces, else
+  cabinet path: one leading `/` (not `//` or `/\`), printable ASCII without spaces, no `.` or
+  `..` segment in the path, also percent-encoded, because it would lead out of the cabinet; else
   `INVALID_ARGUMENT` — the rule the money plane's fee notice link already had
   (`notice_link::cabinet_path`), so an emitter never names a host. `link_scope` names the
   cabinet (`[a-z][a-z0-9_]{0,31}`, else `INVALID_ARGUMENT`). A relying party may name only
@@ -1028,6 +1034,138 @@ the offer when a later catalog withdraws them.
   payment consent, a fee notice, a payment outcome or a decision opened in someone's name is
   filed there whatever they follow, so it is shown and filterable in the platform inbox but
   neither offered to follow nor emitted on.
+
+### 6.1 Settings per product
+
+The account page on `evinvest.ltd` shows every product of the person on one screen, so it
+must not need a product's host. `ProductNotificationService` (and
+`/auth/notifications/products*`) answers for the signed-in person alone.
+
+**What is listed.** The scopes where the account is an ACTIVE member (`scope_members`,
+§4.1), except a `CLOSED` one, each with the topics and channels of its catalog in force.
+Nothing says that another scope exists: a write that names a foreign, closed or made-up
+scope is one refusal, `unknown_scope`. The `bank:` topics are the platform's and are not
+listed here. A read creates no row.
+
+**Channels.** Every product has `in_app` and `email`. Its catalog may declare up to **8**
+more (`NotificationChannelSpec`: a key `[a-z][a-z0-9_]{0,31}`, a label, a description,
+`default_enabled`), for example Telegram or push for `sa`. `bank` may declare none: it has no
+members and no section on the screen.
+
+| The channel | Who delivers it | Before the person chose |
+| ----------- | --------------- | ----------------------- |
+| `in_app`, `email` | this plane | on |
+| a declared one | the product: it reads the switch with `ScopeChannelService.GetScopeChannels` before it sends | `default_enabled` |
+
+A channel goes out only when the account's switch AND the product's are on. The answer
+gives both (`enabled`, `account_enabled`), so a screen can say why nothing comes. A declared
+channel has no account switch, so its `account_enabled` is always true. On top of that:
+
+- *Email* is decided on emit: a product with the switch off queues no mail.
+- *In-app* is applied on read. The row is always written, as it is under the account's
+  switch. The channel off hides the product's rows from the list and the count, and the
+  channel on brings them all back.
+- A *required* topic passes every switch, as it passes the account's.
+- *Deploy concierge first.* A concierge from before migration 0055 drops
+  `notification_channels` from a publication without an error (an unknown proto field) and
+  stores the catalog without them. So deploy concierge before a product that publishes
+  channels, and let the product check that `GetScopeCatalog` reads them back. If a product
+  published too early, it must publish again under a higher `version`.
+- A withdrawn channel disappears from the offer. Its row stays and counts again when a later
+  catalog declares the channel again.
+
+**A product's own settings screen.** A product may keep settings that this plane does not know
+(`sa`: rules, tiers, quiet hours). Its catalog then names the screen in
+`notification_settings_path`, and the snapshot answers `settings_url` for that product, so the
+account page can link to it. It must not become an open redirect:
+
+- The catalog holds a **path**, never a URL, by the rule of a notice link above
+  (`notice_link::cabinet_path`: one leading `/`, printable ASCII, no `.` or `..` segment, at
+  most 512 bytes). Anything else is `INVALID_ARGUMENT` at publish. `bank` names none.
+- The host comes only from this plane's `NOTICE_LINK_BASES` entry of the SAME scope. The path is
+  checked again on each read, and `settings_url` is the base plus the path.
+- `settings_url` is empty when the catalog names no path, and also when the scope has no entry.
+  There is no fallback to `CABINET_URL`: that is the page the link is shown on.
+- Deploy concierge first, as for channels: an older one drops the field without an error.
+
+A switch is a row of `notification_channel_switches` (migration 0055), and no row means
+"never touched". A person whose account is taken over by the real owner of the mailbox
+loses these rows with their other settings.
+
+**The product's backend** reads and writes the same switches for its own scope:
+`GetScopeChannels` by `user_id`, and `SetScopeChannel` with the user's access token beside
+the client credential, exactly as `ScopeInboxService` does above.
+
+| Web route (`PUBLIC_ORIGIN` only, `x-ev-csrf` on a write) | Body |
+| -------------------------------------------------------- | ---- |
+| `GET /auth/notifications/products` | — |
+| `POST /auth/notifications/products/channel` | `{scope, channel, enabled}` |
+| `POST /auth/notifications/products/topic` | `{scope, topic, subscribed, email_enabled}` |
+
+Each answers the whole snapshot; `settings_url` is always there and may be `""`. Refusals: `400 unknown_scope | unknown_channel |
+unknown_topic`, `409 required_topic`.
+
+### 6.2 An operator writes to users
+
+`NotificationAdminService.SendNotification` and `POST /auth/notifications/send` send one
+message to named accounts or to all active members of a scope.
+
+- **Permission:** `concierge:notifications:send`, on the seats `admin` and `owner`
+  (`domain::authz`). It is read from the PERSISTED seat. Break-glass elevation does not open
+  it: that exists to repair the owner register, not to write to people.
+- **A recent proof of the person:** the session's `auth_time` must be at most 300 seconds old,
+  else `reauth_required`: send the person through `/auth/reauth/*` and retry with the same
+  idempotency key. The seat is asked first. The web route also checks that the session was not
+  revoked. A gRPC call carries only the access token, so there a revoked session can send
+  until its `auth_time` is too old, but no longer.
+- **Audience:** 1–500 user ids, or one scope. A scope with more than 500 active members is
+  refused whole (`audience_too_large`); nobody gets a cut-off list. One unknown id refuses the
+  call.
+- **Topic:** `platform:announcements`, or a topic that a scope publishes. `account:*` and
+  `bank:*` are `unknown_topic`: they speak of one person's account or money, and only the
+  service that knows the facts writes on them. A scope's topic reaches only that scope's active
+  members; anyone else in the audience counts as `ineligible`, and so does a disabled account.
+  A required topic is refused, because it would override the reader's choice.
+- **The reader's choice holds.** A person who left the topic, or switched the channel off for
+  the account or the product, does not get it and counts as `suppressed`. A person who never
+  touched an opt-in topic gets the in-app copy and no mail.
+- **Text:** title 1–200 characters on one line, body up to 2000. Both refuse control and
+  direction characters, `@`, and anything a mail client turns into a link: `://`, `www.`, and
+  a dot with no space on either side and two letters after it (`evil.example`). The
+  platform's own host is refused by name too: a list of allowed names is one more thing to
+  get wrong, and the message has `link` for that. The rule also refuses some honest text:
+  file names (`report.pdf`), names such as `Node.js`, and a missing space after a full stop
+  (`Done.Next`). Numbers, dates, versions, `e.g.` and `U.S.` pass.
+- **Link:** a cabinet path, under the same rule as an emit. On a scope's topic `link_scope` is
+  empty or that scope, as for a relying party's own emit; else `invalid_link`.
+- **Idempotency:** the key belongs to one operator. The same key with the same message
+  answers the first result with `replayed`; with another message it is `idempotency_conflict`.
+- **Limits:** 20 sends an hour per operator. All operators together may queue half of
+  `NOTIFICATION_DAILY_EMAIL_BUDGET` in 24 hours, and none once mail of every kind, waiting or
+  sent in the last 24 hours, passes three quarters of it: past the whole budget the
+  dispatcher stops every mail, sign-in codes included. These are counted in the database, so
+  a restart or a second replica does not reset them. An operator also has 60 attempts an
+  hour, refused sends and retries included; that count is per process.
+- **Order of mail:** the dispatcher sends copies of notices and confirmations last, after
+  codes, security notices and approval mail.
+- **One send at a time.** Others wait without a database connection. A send that cannot get
+  the lock of another replica within 3 seconds fails with `UNAVAILABLE` (500 `internal` on
+  the web), and a retry with the same key is safe.
+- **Record:** `notification_sends` keeps who sent what, from where and to which audience.
+  `notification_send_recipients` keeps the outcome for each person. The record, the inbox rows
+  and the queued mails are one transaction. A rollback of migration 0055 keeps both tables. A
+  refused send leaves a `warn` log line with the sender and the code.
+
+| Refusal | gRPC | Web |
+| ------- | ---- | --- |
+| `invalid_audience`, `unknown_topic`, `invalid_title`, `invalid_body`, `invalid_link`, `invalid_idempotency_key` | `INVALID_ARGUMENT` | 400 |
+| no permission | `PERMISSION_DENIED` | 403 `forbidden` |
+| `reauth_required` | `FAILED_PRECONDITION` | 403 |
+| the session is over or revoked | `UNAUTHENTICATED` | 401 `unauthenticated` |
+| `unknown_user`, `unknown_scope` | `NOT_FOUND` | 404 |
+| `scope_closed`, `audience_too_large`, `required_topic` | `FAILED_PRECONDITION` | 409 |
+| `idempotency_conflict` | `ALREADY_EXISTS` | 409 |
+| `throttled`, `mail_quota` | `RESOURCE_EXHAUSTED` | 429 |
 
 ---
 

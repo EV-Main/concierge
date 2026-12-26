@@ -39,9 +39,12 @@ use evconcierge_contracts::concierge::v1::{
 	connection_service_server::ConnectionServiceServer,
 	health_service_server::{HealthService, HealthServiceServer},
 	log_service_server::LogServiceServer,
+	notification_admin_service_server::NotificationAdminServiceServer,
 	notification_service_server::NotificationServiceServer,
 	platform_service_server::PlatformServiceServer,
+	product_notification_service_server::ProductNotificationServiceServer,
 	scope_catalog_service_server::ScopeCatalogServiceServer,
+	scope_channel_service_server::ScopeChannelServiceServer,
 	scope_events_server::ScopeEventsServer,
 	scope_inbox_service_server::ScopeInboxServiceServer,
 	scope_registry_server::ScopeRegistryServer,
@@ -401,7 +404,14 @@ async fn run(config: config::AppConfig) -> Result<()> {
 	let pg_notifications = Arc::new(infrastructure::notifications::PgNotifications::new(pool.clone()));
 	let notification_repo: Arc<dyn concierge::ports::NotificationRepository> = pg_notifications.clone();
 	let dispatch_repo: Arc<dyn concierge::ports::NotificationDispatchRepository> = pg_notifications;
-	// A direction's own inbox, read by its backend with its client credential (D21).
+	// An operator's send, one for both of its doors (gRPC and web).
+	let announcer = concierge::notification_admin::Announcer::new(
+		Arc::new(infrastructure::notification_sends::PgNotificationSends::new(pool.clone())),
+		notice_links.clone(),
+		config.notification_daily_email_budget,
+	);
+	// A direction's own inbox and channel switches, reached by its backend with its client
+	// credential (D21).
 	let scope_inbox = concierge::scope_inbox::ScopeInbox::new(service_callers.clone(), notification_repo.clone(), users.clone(), client_tokens, notice_links.clone());
 	// An account's provider grants, brokered to staff tools by client credential.
 	let connections = concierge::connections::Connections::new(service_callers, connection_store, custody.clone(), config.public_origin.clone());
@@ -488,6 +498,8 @@ async fn run(config: config::AppConfig) -> Result<()> {
 			users: users.clone(),
 			cases: kyc_cases,
 			notifications: notification_repo.clone(),
+			announcer: announcer.clone(),
+			notice_links: notice_links.clone(),
 			governance: pg_governance,
 			provider: kyc_provider,
 			support_email: config.support_email.clone(),
@@ -541,6 +553,7 @@ async fn run(config: config::AppConfig) -> Result<()> {
 			.add_service(ScopeEventsServer::new(tls_scope_events))
 			.add_service(ScopeCatalogServiceServer::new(tls_scope_catalogs))
 			.add_service(ApprovalExecutionServiceServer::new(tls_approval_execution))
+			.add_service(ScopeChannelServiceServer::new(tls_scope_inbox.clone()))
 			.add_service(ScopeInboxServiceServer::new(tls_scope_inbox))
 			.add_service(ConnectionServiceServer::new(tls_connections))
 			.serve_with_shutdown(listener.bind, await_signal())
@@ -558,12 +571,22 @@ async fn run(config: config::AppConfig) -> Result<()> {
 			.add_service(ScopeEventsServer::new(scope_events))
 			.add_service(ScopeCatalogServiceServer::new(scope_catalogs))
 			.add_service(ApprovalExecutionServiceServer::new(approval_execution))
+			.add_service(ScopeChannelServiceServer::new(scope_inbox.clone()))
 			.add_service(ScopeInboxServiceServer::new(scope_inbox))
 			.add_service(ConnectionServiceServer::new(connections))
 			.add_service(auth.layer(UserDirectoryServer::new(
 				directory::Directory::new(users.clone(), grants, break_glass.clone()).with_grant_write_limiter(grant_write_limiter),
 			)))
 			.add_service(auth.layer(PlatformServiceServer::new(platform::Platform::new(users.clone(), break_glass.clone(), platform_repo))))
+			.add_service(auth.layer(ProductNotificationServiceServer::new(concierge::product_notifications::ProductSettings::new(
+				notification_repo.clone(),
+				users.clone(),
+				notice_links.clone(),
+			))))
+			.add_service(auth.layer(NotificationAdminServiceServer::new(concierge::notification_admin::NotificationAdmin::new(
+				users.clone(),
+				announcer,
+			))))
 			.add_service(auth.layer(NotificationServiceServer::new(notification::Notifications::new(
 				notification_repo,
 				users.clone(),

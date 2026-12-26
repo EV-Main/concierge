@@ -1,0 +1,199 @@
+syntax = "proto3";
+
+package concierge.v1;
+
+import "concierge/v1/notification.proto";
+
+// Notification settings per PRODUCT (a scope the user is an active member of: `invest`,
+// `sa`), and an operator's send. Policy: docs/SCOPES-AND-APPROVALS.md §6.1, §6.2.
+//
+// CHANNELS. A product has the channels `in_app` and `email`, which this plane delivers, and
+// any extra ones its catalog in force declares (PublishScopeCatalogRequest.
+// notification_channels: `telegram`, `push`), which the product delivers itself. A channel
+// is a string key and not an enum: the set is open.
+//
+// Two switches decide whether a notice of a product goes out on `in_app` or `email`: the
+// ACCOUNT's (NotificationService.SetChannelEnabled) and the PRODUCT's (here). It goes out
+// only when both are on, so an account switch that is off wins. An extra channel has the
+// product's switch alone. A `required` topic ignores them all (NotificationTopicSpec).
+//
+// These are services of their own and not RPCs of NotificationService or ScopeInboxService,
+// because a new RPC breaks every consumer that implements those server traits in a fake.
+
+// The signed-in user's own settings, on `evinvest.ltd`. Inside the user auth layer: a
+// first-party access token. A relying party's user token does not open it.
+//
+// Only a scope the caller is an ACTIVE member of is ever answered or written, and never a
+// CLOSED one. Any other scope — unknown, closed, or simply not the caller's — is one
+// INVALID_ARGUMENT `unknown_scope: …`, so an answer never says that a scope exists.
+//
+// Every mutation answers the whole snapshot.
+service ProductNotificationService {
+  rpc GetProductNotificationSettings(GetProductNotificationSettingsRequest) returns (ProductNotificationSettings);
+  // A channel the product does not have is INVALID_ARGUMENT `unknown_channel: …`.
+  rpc SetProductChannel(SetProductChannelRequest) returns (ProductNotificationSettings);
+  // A topic outside that scope's catalog in force is INVALID_ARGUMENT `unknown topic`.
+  // Switching a `required` topic off, or its email copy off, is FAILED_PRECONDITION
+  // `required_topic: …`; following it is accepted.
+  rpc SetProductTopic(SetProductTopicRequest) returns (ProductNotificationSettings);
+}
+
+// The same channel switches for the product's own BACKEND: its cabinet shows them, and its
+// sender reads an extra channel's switch before it delivers there. Caller, namespace and
+// user rules are ScopeInboxService's word for word: the client credential, always the
+// client's own scope, a read by `user_id`, a write with the user's access token for this
+// client in `x-ev-user-token`. A user who is not an active member reads an empty answer
+// (no channels: deliver nothing) and writes FAILED_PRECONDITION. The bridge token is
+// PERMISSION_DENIED.
+service ScopeChannelService {
+  rpc GetScopeChannels(GetScopeChannelsRequest) returns (ScopeChannels);
+  rpc SetScopeChannel(SetScopeChannelRequest) returns (ScopeChannels);
+}
+
+// An operator writes to people. Inside the user auth layer; needs the permission
+// `concierge:notifications:send` on the caller's PERSISTED seat (`admin`, `owner`), else
+// PERMISSION_DENIED: break-glass elevation does not open it. The token's `auth_time` must be
+// at most 300 seconds old, else FAILED_PRECONDITION `reauth_required`: send the person
+// through `/auth/reauth/*` and retry with the same idempotency key.
+service NotificationAdminService {
+  // One notification to each of the audience, all or nothing, recorded with its sender,
+  // text and every recipient in the same transaction.
+  //
+  // WHAT REACHES A PERSON. Never more than they chose:
+  //   * a topic they switched off: nothing;
+  //   * in-app: unless the account's or the product's in-app switch is off;
+  //   * email: only when they FOLLOW the topic (or its catalog follows it by default) with
+  //     its email copy on, both email switches are on and the address is verified. Someone
+  //     who never touched an ordinary topic therefore gets the in-app copy alone.
+  // A scope's topic reaches only that scope's active members.
+  //
+  // Refusals start with a stable code, `<code>: …`, and write nothing:
+  //   INVALID_ARGUMENT     invalid_audience, unknown_topic, invalid_title, invalid_body,
+  //                        invalid_link, invalid_idempotency_key
+  //   NOT_FOUND            unknown_user (some id names no account), unknown_scope
+  //   FAILED_PRECONDITION  reauth_required (see above), required_topic (such a topic overrides preferences, so only its
+  //                        own service emits on it), scope_closed, audience_too_large
+  //   ALREADY_EXISTS       idempotency_conflict (the key was used for another message)
+  //   RESOURCE_EXHAUSTED   throttled (20 sends and 60 attempts per operator per hour),
+  //                        mail_quota (within 24 h all operators' mail is at most half the
+  //                        daily budget, and all mail of the plane at most 3/4 of it)
+  rpc SendNotification(SendNotificationRequest) returns (SendNotificationResponse);
+}
+
+message GetProductNotificationSettingsRequest {}
+
+message ProductNotificationSettings {
+  // The account-wide switches, as NotificationSettings has them.
+  bool in_app_enabled = 1;
+  bool email_enabled = 2;
+  string email = 3;
+  bool email_verified = 4;
+  // By scope id. Empty for someone who is a member of nothing.
+  repeated ProductNotifications products = 5;
+}
+
+message ProductNotifications {
+  // The scope id, `invest`.
+  string scope = 1;
+  // The registry's name for it; may be empty.
+  string display_name = 2;
+  // `in_app`, `email`, then the declared ones in the catalog's order.
+  repeated ProductChannel channels = 3;
+  // In the catalog's order. `required` ones are shown on and locked.
+  repeated TopicSubscription topics = 4;
+  // The product's own settings screen: an absolute URL inside that scope's cabinet as THIS
+  // plane configures it (`NOTICE_LINK_BASES`) plus the catalog's notification_settings_path.
+  // Empty when the catalog names no path or this plane has no cabinet for the scope: show no
+  // link then.
+  string settings_url = 5;
+}
+
+message ProductChannel {
+  // `[a-z][a-z0-9_]{0,31}`.
+  string channel = 1;
+  string label = 2;
+  string description = 3;
+  // The user's switch for this product; the default when they never touched it.
+  bool enabled = 4;
+  // False while the account-wide switch of this channel is off: nothing goes out whatever
+  // `enabled` says. Always true for a declared channel.
+  bool account_enabled = 5;
+}
+
+message SetProductChannelRequest {
+  string scope = 1;
+  string channel = 2;
+  bool enabled = 3;
+}
+
+message SetProductTopicRequest {
+  string scope = 1;
+  string topic = 2;
+  bool subscribed = 3;
+  bool email_enabled = 4;
+}
+
+message GetScopeChannelsRequest {
+  string user_id = 1;
+}
+
+message SetScopeChannelRequest {
+  // Empty, or the user the token was issued for.
+  string user_id = 1;
+  string channel = 2;
+  bool enabled = 3;
+}
+
+message ScopeChannels {
+  // Deliver on a channel only when both its `enabled` and `account_enabled` are true. A
+  // channel missing here is not to be delivered on.
+  repeated ProductChannel channels = 1;
+}
+
+// Users named one by one: 1 to 500 concierge user ids. A repeated id counts once.
+message UserAudience {
+  repeated string user_ids = 1;
+}
+
+message SendNotificationRequest {
+  oneof audience {
+    UserAudience users = 1;
+    // Every ACTIVE member of this scope. More than 500 is `audience_too_large`: nothing is
+    // cut short silently.
+    string scope = 2;
+  }
+  // `platform:announcements`, or a topic of a product's catalog in force. `account:*` and
+  // `bank:*` are unknown_topic: only their own services write on them.
+  string topic = 3;
+  // 1-200 characters, one line. Neither title nor body may hold a control or invisible
+  // character, `@`, a link (`://`, `www.`) or a bare host name (`evil.example`; so also
+  // `report.pdf` and `Done.Next`): the link goes into `link`.
+  string title = 4;
+  // At most 2000 characters; line breaks are allowed.
+  string body = 5;
+  // As EmitRequest.link and EmitRequest.link_scope. For a product's topic link_scope is empty
+  // or that product.
+  string link = 6;
+  string link_scope = 7;
+  // 1-64 characters of `[A-Za-z0-9_-]`, unique per operator. The same key with the same
+  // message answers the first send's result again and sends nothing.
+  string idempotency_key = 8;
+}
+
+message SendNotificationResponse {
+  // Names the send in the audit record.
+  string send_id = 1;
+  // True when this is the stored answer of an earlier call with the same key.
+  bool replayed = 2;
+  // The audience after repeated ids are dropped: `delivered + suppressed + ineligible`.
+  uint32 recipients = 3;
+  // Reached on at least one channel.
+  uint32 delivered = 4;
+  uint32 in_app = 5;
+  // Email copies queued.
+  uint32 email = 6;
+  // Their own preferences left no channel.
+  uint32 suppressed = 7;
+  // A disabled account, or not an active member of the topic's scope.
+  uint32 ineligible = 8;
+}

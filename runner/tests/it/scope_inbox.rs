@@ -26,6 +26,7 @@ use concierge::{
 	notification::{MAX_MARK_IDS, Notifications, RateLimiter, TOPICS},
 	ports::{NotificationRepository, RelyingPartyRepository, ScopeCatalogRepository, UserDirectoryRepository},
 	relying_party::{Admission, ClientTokenAuthenticator, RelyingParties, Requester},
+	scope_catalog::ScopeCatalogs,
 	scope_inbox::{ScopeInbox, USER_TOKEN_HEADER},
 	service_caller::ServiceCallers,
 };
@@ -37,10 +38,13 @@ use domain::{
 use ev::accounts_server::s256;
 use evconcierge_auth::{AuthConfig, AuthService, Claims, SigningConfig, TokenType, Verifier, VerifierConfig, provisioner_channel};
 use evconcierge_contracts::concierge::v1::{
-	EmitRequest, ExchangeCodeRequest, GetScopeNotificationSettingsRequest, GetScopeUnreadCountRequest, ListScopeNotificationsRequest, MarkScopeNotificationsReadRequest,
-	NotificationSettings as NotificationSettingsMsg, SetScopeTopicSubscriptionRequest,
+	EmitRequest, ExchangeCodeRequest, GetScopeCatalogRequest, GetScopeChannelsRequest, GetScopeNotificationSettingsRequest, GetScopeUnreadCountRequest, ListScopeNotificationsRequest,
+	MarkScopeNotificationsReadRequest, NotificationChannelSpec, NotificationSettings as NotificationSettingsMsg, PublishScopeCatalogRequest, SetScopeChannelRequest,
+	SetScopeTopicSubscriptionRequest,
 	auth_service_server::{AuthService as AuthRpc, AuthServiceServer},
 	notification_service_server::NotificationService,
+	scope_catalog_service_server::ScopeCatalogService,
+	scope_channel_service_server::ScopeChannelService,
 	scope_inbox_service_server::ScopeInboxService,
 };
 use sha2::{Digest, Sha256};
@@ -152,6 +156,8 @@ impl Fx {
 		let catalog = ScopeCatalog {
 			version,
 			approval_kinds: Vec::new(),
+			notification_channels: Vec::new(),
+			notification_settings_path: String::new(),
 			notification_topics: vec![news(&scope.topic, false, required)],
 		};
 		PgScopeCatalogs::new(self.db.pool.clone())
@@ -190,6 +196,8 @@ impl Fx {
 		let catalog = ScopeCatalog {
 			version: 1,
 			approval_kinds: Vec::new(),
+			notification_channels: Vec::new(),
+			notification_settings_path: String::new(),
 			notification_topics: vec![news(&scope.topic, default_subscribed, required)],
 		};
 		PgScopeCatalogs::new(self.db.pool.clone())
@@ -255,6 +263,8 @@ impl Fx {
 		let mut catalog = catalogs.current("bank").await.unwrap().unwrap_or(ScopeCatalog {
 			version: 0,
 			approval_kinds: Vec::new(),
+			notification_channels: Vec::new(),
+			notification_settings_path: String::new(),
 			notification_topics: Vec::new(),
 		});
 		catalog.notification_topics.retain(|t| topics.iter().all(|mine| mine.topic != t.topic));
@@ -1073,6 +1083,8 @@ async fn an_ordinary_topic_beside_a_required_one_keeps_the_member_s_choice() {
 	let catalog = ScopeCatalog {
 		version: 2,
 		approval_kinds: Vec::new(),
+		notification_channels: Vec::new(),
+		notification_settings_path: String::new(),
 		notification_topics: vec![news(&scope.topic, false, false), news(&notice, false, true)],
 	};
 	PgScopeCatalogs::new(fx.db.pool.clone()).publish(&scope.id, &scope.client, &catalog, now()).await.unwrap();
@@ -1110,4 +1122,127 @@ async fn an_ordinary_topic_beside_a_required_one_keeps_the_member_s_choice() {
 		.unwrap()
 		.into_inner();
 	assert!(filtered.notifications.is_empty(), "the ordinary topic stays hidden: {filtered:?}");
+}
+
+fn telegram() -> NotificationChannelSpec {
+	NotificationChannelSpec {
+		channel: "telegram".into(),
+		label: "Telegram".into(),
+		description: "The bot writes to you".into(),
+		default_enabled: false,
+	}
+}
+
+fn catalog_with(channels: Vec<NotificationChannelSpec>) -> PublishScopeCatalogRequest {
+	PublishScopeCatalogRequest {
+		version: now() as u64 + 10,
+		approval_kinds: Vec::new(),
+		notification_topics: Vec::new(),
+		notification_channels: channels,
+		notification_settings_path: String::new(),
+	}
+}
+
+#[tokio::test]
+async fn a_catalog_declares_the_channels_a_product_delivers_itself() {
+	let Some(fx) = setup().await else { return };
+	let scope = fx.scope(&[]).await;
+	let catalogs = ScopeCatalogs::new(fx.callers.clone(), Arc::new(PgScopeCatalogs::new(fx.db.pool.clone())));
+
+	for bad in ["email", "in_app", "Tele gram", ""] {
+		let spec = NotificationChannelSpec { channel: bad.into(), ..telegram() };
+		let refused = catalogs.publish_scope_catalog(as_client(catalog_with(vec![spec]), &scope)).await.unwrap_err();
+		assert_eq!(refused.code(), Code::InvalidArgument, "{bad}");
+	}
+	catalogs.publish_scope_catalog(as_client(catalog_with(vec![telegram()]), &scope)).await.expect("publish");
+	let read = catalogs.get_scope_catalog(as_client(GetScopeCatalogRequest {}, &scope)).await.unwrap().into_inner();
+	assert_eq!(read.notification_channels, [telegram()], "read back as published");
+
+	let mut bridge = Request::new(catalog_with(vec![telegram()]));
+	bridge.metadata_mut().insert("authorization", MetadataValue::try_from(format!("Bearer {BRIDGE_TOKEN}")).unwrap());
+	assert_eq!(catalogs.publish_scope_catalog(bridge).await.unwrap_err().code(), Code::InvalidArgument, "`bank` has no members");
+}
+
+/// The path ends up as a link on the account page, so a catalog must not name a host.
+#[tokio::test]
+async fn a_catalog_names_its_settings_screen_by_a_path_in_its_own_cabinet() {
+	let Some(fx) = setup().await else { return };
+	let scope = fx.scope(&[]).await;
+	let catalogs = ScopeCatalogs::new(fx.callers.clone(), Arc::new(PgScopeCatalogs::new(fx.db.pool.clone())));
+	let naming = |path: &str| PublishScopeCatalogRequest {
+		notification_settings_path: path.to_owned(),
+		..catalog_with(Vec::new())
+	};
+
+	for bad in [
+		"https://evil.example/settings",
+		"//evil.example",
+		"/\\evil.example",
+		"@evil.example",
+		"settings",
+		"javascript:alert(1)",
+		"/../admin",
+		"/%2e%2e/admin",
+		"/a/..\\admin",
+		"/a b",
+		"/a\u{200b}",
+		&format!("/{}", "a".repeat(512)),
+	] {
+		let refused = catalogs.publish_scope_catalog(as_client(naming(bad), &scope)).await.expect_err(bad);
+		assert_eq!(refused.code(), Code::InvalidArgument, "{bad}");
+		assert!(refused.message().starts_with("notification_settings_path: "), "{refused:?}");
+	}
+	catalogs.publish_scope_catalog(as_client(naming("/settings/notifications"), &scope)).await.expect("publish");
+	let read = catalogs.get_scope_catalog(as_client(GetScopeCatalogRequest {}, &scope)).await.unwrap().into_inner();
+	assert_eq!(read.notification_settings_path, "/settings/notifications", "read back as published");
+
+	let mut bridge = Request::new(naming("/settings"));
+	bridge.metadata_mut().insert("authorization", MetadataValue::try_from(format!("Bearer {BRIDGE_TOKEN}")).unwrap());
+	assert_eq!(catalogs.publish_scope_catalog(bridge).await.unwrap_err().code(), Code::InvalidArgument, "`bank` has no cabinet");
+}
+
+/// A product reads its members' switches with its client credential, and changes one only
+/// with that member's own token: a leaked client secret must not silence or unmute anyone.
+#[tokio::test]
+async fn a_product_reads_and_changes_only_its_own_members_channels() {
+	let Some(fx) = setup().await else { return };
+	let (mine, other) = (fx.scope(&[]).await, fx.scope(&[]).await);
+	let catalogs = ScopeCatalogs::new(fx.callers.clone(), Arc::new(PgScopeCatalogs::new(fx.db.pool.clone())));
+	catalogs.publish_scope_catalog(as_client(catalog_with(vec![telegram()]), &mine)).await.unwrap();
+	let service = fx.inbox(&[&mine, &other]);
+	let (member, _) = fx.user("channels-member").await;
+	let (outsider, _) = fx.user("channels-outsider").await;
+	let token = fx.token(&mine, member).await;
+	let elsewhere = fx.token(&other, member).await;
+	let read = async |user: Uuid, scope: &Scope| {
+		let request = GetScopeChannelsRequest { user_id: user.to_string() };
+		let channels = service.get_scope_channels(as_client(request, scope)).await.unwrap().into_inner().channels;
+		channels.into_iter().map(|c| (c.channel, c.enabled)).collect::<Vec<_>>()
+	};
+	let set = |user: &str, channel: &str| SetScopeChannelRequest {
+		user_id: user.to_owned(),
+		channel: channel.to_owned(),
+		enabled: true,
+	};
+	let own = [("in_app".to_owned(), true), ("email".to_owned(), true)];
+
+	assert_eq!(read(member, &mine).await, [own.as_slice(), &[("telegram".to_owned(), false)]].concat());
+	assert!(read(outsider, &mine).await.is_empty(), "a non-member reads as nobody");
+	assert!(read(Uuid::new_v4(), &mine).await.is_empty(), "and so does an unknown id");
+
+	let done = service.set_scope_channel(on_behalf(set("", "telegram"), &mine, &token)).await.unwrap().into_inner();
+	assert!(done.channels.iter().any(|c| c.channel == "telegram" && c.enabled), "{done:?}");
+	assert_eq!(read(member, &other).await, own, "the other product hears nothing of it");
+
+	for (request, code, why) in [
+		(as_client(set(&member.to_string(), "telegram"), &mine), Code::Unauthenticated, "no user token"),
+		(on_behalf(set("", "telegram"), &mine, &elsewhere), Code::PermissionDenied, "a token of another client"),
+		(on_behalf(set(&outsider.to_string(), "telegram"), &mine, &token), Code::PermissionDenied, "someone else's id"),
+		(on_behalf(set("", "telegram"), &other, &elsewhere), Code::InvalidArgument, "a channel this product does not have"),
+	] {
+		assert_eq!(service.set_scope_channel(request).await.unwrap_err().code(), code, "{why}");
+	}
+	let mut bridge = Request::new(GetScopeChannelsRequest { user_id: member.to_string() });
+	bridge.metadata_mut().insert("authorization", MetadataValue::try_from(format!("Bearer {BRIDGE_TOKEN}")).unwrap());
+	assert_eq!(service.get_scope_channels(bridge).await.unwrap_err().code(), Code::PermissionDenied);
 }
