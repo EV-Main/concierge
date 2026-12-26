@@ -30,6 +30,11 @@ use uuid::Uuid;
 use crate::common;
 
 const CABINET: &str = "https://evinvest.test/cabinet";
+/// An ordinary topic of the money plane, which nobody but its own service writes on.
+const BANK_TOPIC: &str = "bank:send_test";
+/// `SEND_ADVISORY_LOCK` of `infrastructure::notification_sends`: what another replica holds
+/// while it sends.
+const SEND_LOCK: i64 = 0x4e4f_5449_4659;
 
 /// One product, with an opt-in topic, a default one, a required one and two channels of its
 /// own: `telegram` off until asked for, `push` on.
@@ -212,7 +217,12 @@ async fn count(pool: &PgPool, table: &'static str) -> i64 {
 	sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}"))).fetch_one(pool).await.unwrap()
 }
 
+/// `user`'s first-party token, from a session that proved who they are just now.
 fn as_user<T>(body: T, user: Uuid) -> Request<T> {
+	as_user_since(body, user, now() as u64)
+}
+
+fn as_user_since<T>(body: T, user: Uuid, authenticated_at: u64) -> Request<T> {
 	let mut request = Request::new(body);
 	request.extensions_mut().insert(Claims {
 		iss: "https://auth.concierge.test".into(),
@@ -223,7 +233,7 @@ fn as_user<T>(body: T, user: Uuid) -> Request<T> {
 		typ: TokenType::Access,
 		jti: None,
 		token_version: 0,
-		auth_time: None,
+		auth_time: Some(authenticated_at),
 	});
 	request
 }
@@ -672,6 +682,16 @@ async fn a_send_outside_its_bounds_writes_nothing() {
 	let fx = fx!();
 	let (p, closed) = (product(&fx.db.pool).await, product(&fx.db.pool).await);
 	close(&fx.db.pool, &closed).await;
+	let bank = ScopeCatalog {
+		version: now() as u64 + 1000,
+		approval_kinds: Vec::new(),
+		notification_topics: vec![topic(BANK_TOPIC.into(), true, false), topic("bank:send_required".into(), true, true)],
+		notification_channels: Vec::new(),
+	};
+	PgScopeCatalogs::new(fx.db.pool.clone())
+		.publish("bank", "bridge", &bank, now())
+		.await
+		.expect("publish the bank's topic");
 	let admin = fx.staff("admin").await;
 	let member = fx.member("member", &p).await;
 	let base = message(to(&[member]), &p.topic("news"));
@@ -701,12 +721,18 @@ async fn a_send_outside_its_bounds_writes_nothing() {
 		(with(&|r| r.topic = p.topic("terms")), Code::FailedPrecondition, "required_topic:"),
 		(with(&|r| r.topic = p.topic("made-up")), Code::InvalidArgument, "unknown_topic:"),
 		(with(&|r| r.topic = "account:money-movement".into()), Code::InvalidArgument, "unknown_topic:"),
+		(with(&|r| r.topic = "account:verification".into()), Code::InvalidArgument, "unknown_topic:"),
+		(with(&|r| r.topic = BANK_TOPIC.into()), Code::InvalidArgument, "unknown_topic:"),
+		(with(&|r| r.topic = "bank:send_required".into()), Code::InvalidArgument, "unknown_topic:"),
 		(with(&|r| r.title = " ".into()), Code::InvalidArgument, "invalid_title:"),
 		(with(&|r| r.title = "x".repeat(201)), Code::InvalidArgument, "invalid_title:"),
 		(with(&|r| r.title = "two\nlines".into()), Code::InvalidArgument, "invalid_title:"),
 		(with(&|r| r.body = "x".repeat(2001)), Code::InvalidArgument, "invalid_body:"),
 		(with(&|r| r.body = "log in at https://evil.example".into()), Code::InvalidArgument, "invalid_body:"),
+		(with(&|r| r.title = "Sign in at evil.example".into()), Code::InvalidArgument, "invalid_title:"),
+		(with(&|r| r.body = "write to help@evil".into()), Code::InvalidArgument, "invalid_body:"),
 		(with(&|r| r.link = "//evil.example".into()), Code::InvalidArgument, "invalid_link:"),
+		(with(&|r| r.link = "/%2E./admin".into()), Code::InvalidArgument, "invalid_link:"),
 		(with(&|r| r.link_scope = "Not A Scope".into()), Code::InvalidArgument, "invalid_link:"),
 		(with(&|r| r.idempotency_key = String::new()), Code::InvalidArgument, "invalid_idempotency_key:"),
 		(with(&|r| r.idempotency_key = "a b".into()), Code::InvalidArgument, "invalid_idempotency_key:"),
@@ -788,4 +814,238 @@ async fn sends_are_limited_per_operator_and_their_mail_across_all_of_them() {
 		.await
 		.unwrap();
 	fx.send(admin, message(to(&[a]), &news)).await.expect("the hour passes");
+}
+
+/// The daily budget is one for every kind of mail, and past it the dispatcher sends
+/// nothing: operators must stop while there is still room for the codes people sign in with.
+#[tokio::test]
+async fn a_send_leaves_room_for_the_mail_people_wait_on() {
+	let fx = fx!();
+	let p = product(&fx.db.pool).await;
+	let news = p.topic("news");
+	let admin = fx.staff("admin").await;
+	let (follower, quiet) = (fx.member("follower", &p).await, fx.member("quiet", &p).await);
+	fx.choose(follower, &p, &news, true, true).await.unwrap();
+	// Of 8 mails a day operators may queue 4, and none once 6 of any kind are taken.
+	let sender = NotificationAdmin::new(
+		fx.users.clone(),
+		Announcer::new(Arc::new(PgNotificationSends::new(fx.db.pool.clone())), Arc::new(NoticeLinkBases::cabinet_only(CABINET)), 8),
+	);
+	let mail = async |n: i32, status: &str, age: &str| {
+		sqlx::query(
+			"INSERT INTO notification_deliveries (kind, recipient, payload, status, sent_at) \
+			 SELECT 'email_code', 'someone@example.com', '{}', $2, CASE WHEN $2 = 'sent' THEN now() - $3::INTERVAL END FROM generate_series(1, $1)",
+		)
+		.bind(n)
+		.bind(status)
+		.bind(age)
+		.execute(&fx.db.pool)
+		.await
+		.expect("queue other mail");
+	};
+
+	mail(50, "sent", "25 hours").await;
+	mail(3, "sent", "1 hour").await;
+	mail(2, "pending", "0").await;
+	sender
+		.send_notification(as_user(message(to(&[follower]), &news), admin))
+		.await
+		.expect("the sixth mail of the day fits, and yesterday's do not count");
+	refused(
+		sender.send_notification(as_user(message(to(&[follower]), &news), admin)).await,
+		Code::ResourceExhausted,
+		"mail_quota:",
+	);
+	sender
+		.send_notification(as_user(message(to(&[quiet]), &news), admin))
+		.await
+		.expect("a send that queues no mail takes nothing from anyone");
+}
+
+/// Another replica may hold the send lock for as long as its send takes. Whoever waits here
+/// must not wait with a database connection in hand, or every other request waits too.
+#[tokio::test]
+async fn waiting_sends_leave_the_database_to_everyone_else() {
+	let fx = fx!();
+	let p = product(&fx.db.pool).await;
+	let member = fx.member("member", &p).await;
+	let admin = fx.staff("admin").await;
+	let mut other = <sqlx::PgConnection as sqlx::Connection>::connect(&fx.db.url).await.unwrap();
+	sqlx::query("SELECT pg_advisory_lock($1)").bind(SEND_LOCK).execute(&mut other).await.unwrap();
+
+	let mut waiting = tokio::task::JoinSet::new();
+	for _ in 0..15 {
+		let (sender, request) = (fx.admin.clone(), message(to(&[member]), &p.topic("news")));
+		waiting.spawn(async move { sender.send_notification(as_user(request, admin)).await });
+	}
+	tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+	let answered = tokio::time::timeout(std::time::Duration::from_secs(2), fx.count("users")).await;
+	assert!(answered.is_ok(), "the pool is spent on sends that wait");
+	let first = tokio::time::timeout(std::time::Duration::from_secs(10), waiting.join_next()).await;
+	let first = first.expect("a send gives up on a lock it cannot have").unwrap().unwrap();
+	assert_eq!(first.unwrap_err().code(), Code::Unavailable);
+	waiting.shutdown().await;
+
+	sqlx::query("SELECT pg_advisory_unlock($1)").bind(SEND_LOCK).execute(&mut other).await.unwrap();
+	assert_eq!(fx.count("notifications").await, 0);
+	fx.send(admin, message(to(&[member]), &p.topic("news"))).await.expect("and sends again once it is free");
+}
+
+#[tokio::test]
+async fn an_operators_attempts_are_limited_even_when_none_of_them_sends() {
+	let fx = fx!();
+	let member = fx.user("member").await;
+	let (admin, owner) = (fx.staff("admin").await, fx.staff("owner").await);
+	let first = message(to(&[member]), "platform:announcements");
+	fx.send(admin, first.clone()).await.unwrap();
+	// Twice the limit and more, so a window that turns in the middle does not matter.
+	let mut stopped = None;
+	for _ in 0..130 {
+		if let Err(status) = fx.send(admin, first.clone()).await {
+			stopped = Some(status);
+			break;
+		}
+	}
+	refused::<()>(Err(stopped.expect("retries without end")), Code::ResourceExhausted, "throttled:");
+	fx.send(owner, first).await.expect("another operator is not held up");
+}
+
+/// Who sent what to whom outlives a rollback of the feature.
+#[tokio::test]
+async fn rolling_the_migration_back_keeps_the_record_of_sends() {
+	let fx = fx!();
+	let p = product(&fx.db.pool).await;
+	let member = fx.member("member", &p).await;
+	fx.switch(member, &p, "email", false).await.unwrap();
+	let admin = fx.staff("admin").await;
+	let request = message(to(&[member]), &p.topic("news"));
+	fx.send(admin, request.clone()).await.unwrap();
+
+	let run = async |sql: &'static str| {
+		let mut tx = fx.db.pool.begin().await.unwrap();
+		sqlx::raw_sql(sql).execute(&mut *tx).await.expect("the migration runs");
+		tx.commit().await.unwrap();
+	};
+	run(include_str!("../../migrations/0055_product_notifications.down.sql")).await;
+	assert_eq!((fx.count("notification_sends").await, fx.count("notification_send_recipients").await), (1, 1));
+	run(include_str!("../../migrations/0055_product_notifications.up.sql")).await;
+	assert_eq!(fx.count("notification_channel_switches").await, 0, "the switches are what a rollback forgets");
+	assert!(fx.send(admin, request).await.unwrap().replayed, "the record still answers a retry");
+}
+
+/// A message reaches mailboxes under the platform's name, so an old session is not enough.
+#[tokio::test]
+async fn a_send_wants_a_recent_proof_of_who_asks() {
+	let fx = fx!();
+	let member = fx.user("member").await;
+	let (admin, operator) = (fx.staff("admin").await, fx.staff("operator").await);
+	let request = || message(to(&[member]), "platform:announcements");
+	let old = now() as u64 - 3600;
+
+	refused(
+		fx.admin.send_notification(as_user_since(request(), admin, old)).await,
+		Code::FailedPrecondition,
+		"reauth_required:",
+	);
+	let mut unclaimed = as_user(request(), admin);
+	unclaimed.extensions_mut().get_mut::<Claims>().unwrap().auth_time = None;
+	refused(fx.admin.send_notification(unclaimed).await, Code::FailedPrecondition, "reauth_required:");
+	refused(
+		fx.admin.send_notification(as_user_since(request(), operator, old)).await,
+		Code::PermissionDenied,
+		"insufficient role",
+	);
+	assert_eq!(fx.count("notification_sends").await, 0);
+}
+
+#[tokio::test]
+async fn a_web_send_wants_a_live_and_recently_proven_session() {
+	let Some(db) = common::Db::migrated().await else { return };
+	let fx = surface_on(Arc::new(db)).await;
+	let email = address("reauth");
+	let (mut browser, mut other) = (Browser::default(), Browser::default());
+	fx.sign_in_with_code(&email, &mut browser).await;
+	fx.sign_in_with_code(&email, &mut other).await;
+	let id = Uuid::parse_str(fx.get("/auth/me", &mut browser).await.body["id"].as_str().unwrap()).unwrap();
+	let body = json!({ "user_ids": [id], "topic": "platform:announcements", "title": "Hello", "idempotency_key": "k" });
+	if !common::web::age_session(&browser, 3600).await {
+		return;
+	}
+
+	let stale = fx.post("/auth/notifications/send", ORIGIN, body.clone(), &mut browser).await;
+	assert_eq!((stale.status, stale.body), (StatusCode::FORBIDDEN, json!({ "error": "forbidden" })), "the seat is asked first");
+	seat(&fx.db.pool, id, "admin").await;
+	let stale = fx.post("/auth/notifications/send", ORIGIN, body.clone(), &mut browser).await;
+	assert_eq!((stale.status, stale.body), (StatusCode::FORBIDDEN, json!({ "error": "reauth_required" })));
+
+	// Signed out from another device: the access token this session holds is still good.
+	let (mut victim, mut other) = (other, browser);
+	let listed = fx.get("/auth/sessions", &mut other).await;
+	let session = listed.body["sessions"].as_array().unwrap().iter().find(|s| s["current"] == false).expect("the other session")["id"].clone();
+	let revoked = fx.send(Method::DELETE, "/auth/sessions", ORIGIN, Some(json!({ "session_id": session })), &mut other, true).await;
+	assert_eq!(revoked.status, StatusCode::OK);
+	let refused = fx.post("/auth/notifications/send", ORIGIN, body, &mut victim).await;
+	assert_eq!((refused.status, refused.body), (StatusCode::UNAUTHORIZED, json!({ "error": "unauthenticated" })));
+	assert_eq!(count(&fx.db.pool, "notification_sends").await, 0);
+}
+
+/// A product's notice must not carry its members into another product's cabinet.
+#[tokio::test]
+async fn a_products_notice_links_into_that_product_alone() {
+	let fx = fx!();
+	let (mine, other) = (product(&fx.db.pool).await, product(&fx.db.pool).await);
+	let admin = fx.staff("admin").await;
+	let member = fx.member("member", &mine).await;
+	let linked = |topic: &str, scope: &str| SendNotificationRequest {
+		link_scope: scope.into(),
+		..message(to(&[member]), topic)
+	};
+	refused(fx.send(admin, linked(&mine.topic("news"), &other.id)).await, Code::InvalidArgument, "invalid_link:");
+	fx.send(admin, linked(&mine.topic("news"), &mine.id)).await.expect("its own cabinet");
+	fx.send(admin, linked("platform:announcements", &other.id)).await.expect("the platform speaks of any product");
+}
+
+/// What the plane logs, kept for a test to read.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for Captured {
+	fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+		self.0.lock().unwrap().extend_from_slice(bytes);
+		Ok(bytes.len())
+	}
+
+	fn flush(&mut self) -> std::io::Result<()> {
+		Ok(())
+	}
+}
+
+#[tokio::test]
+async fn a_refused_send_is_logged_with_who_asked_and_why() {
+	let fx = fx!();
+	let (admin, operator) = (fx.staff("admin").await, fx.staff("operator").await);
+	let surface = surface_on(fx.db.clone()).await;
+	let (mut browser, visitor) = signed_in(&surface, "visitor").await;
+	let logged = Captured::default();
+	let sink = logged.clone();
+	// With one dispatcher alive, tracing asks only the thread that reaches a log line first
+	// whether anyone listens, and that may be another test's. With two it asks them all.
+	let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+	let _guard = tracing::subscriber::set_default(tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish());
+
+	let unknown = SendNotificationRequest {
+		title: " ".into(),
+		..message(to(&[operator]), "platform:announcements")
+	};
+	refused(fx.send(admin, unknown).await, Code::InvalidArgument, "invalid_title:");
+	refused(fx.send(operator, message(to(&[admin]), "platform:announcements")).await, Code::PermissionDenied, "");
+	let body = json!({ "user_ids": [admin], "topic": "platform:announcements", "title": "Hello", "idempotency_key": "k" });
+	assert_eq!(surface.post("/auth/notifications/send", ORIGIN, body, &mut browser).await.status, StatusCode::FORBIDDEN);
+
+	let text = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+	for (who, code) in [(admin, "invalid_title"), (operator, "forbidden"), (visitor, "forbidden")] {
+		assert!(
+			text.lines().any(|l| l.contains("WARN") && l.contains(&who.to_string()) && l.contains(code)),
+			"{who} {code}: {text}"
+		);
+	}
 }

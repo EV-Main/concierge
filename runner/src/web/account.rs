@@ -38,12 +38,12 @@ use tonic::Code;
 use crate::{
 	infrastructure::users::Audit,
 	notification::{InboxView, TopicChangeRefusal, check_topic_change, settings_json, settings_of, subscriber_of},
-	notification_admin::{Audience, Draft, SendRefusal},
+	notification_admin::{Audience, Draft, SendRefusal, log_refused},
 	product_notifications::{ProductRefusal, product_settings, product_settings_json, set_product_channel, set_product_topic},
 	web::{
 		WebState,
 		routes::{Caller, ClientIp, session_user},
-		sign_in::{Answered, Body, Denied, Refusal, Signed, end_session, gate, internal, signed_in},
+		sign_in::{Answered, Body, Denied, Refusal, Signed, end_session, gate, internal, require_fresh, signed_in, signed_in_live},
 	},
 };
 
@@ -264,15 +264,19 @@ pub struct SendBody {
 }
 
 /// `POST /auth/notifications/send` — an operator writes to users
-/// ([`crate::notification_admin`]). The PERSISTED seat decides, as for the summary inbox.
+/// ([`crate::notification_admin`]). The PERSISTED seat decides, as for the summary inbox. A
+/// message cannot be taken back, so the session must be live and proven just now, as for a
+/// route that plants a credential.
 pub async fn send(State(st): State<WebState>, jar: CookieJar, ClientIp(client_ip): ClientIp, headers: HeaderMap, Body(body): Body<SendBody>) -> Answered {
 	let st = &st.inner;
-	let Signed { caller, user } = signed_in(st, &jar, &headers).await?;
+	let Signed { caller, user } = signed_in_live(st, &jar, &headers).await?;
 	let answer = async {
 		on_platform(st, &headers)?;
 		if !user.role().may(NotificationPermission::Send) {
+			log_refused(user.id().raw(), "forbidden");
 			return Err(Refusal::new(StatusCode::FORBIDDEN, "forbidden"));
 		}
+		require_fresh(&caller).inspect_err(|_| log_refused(user.id().raw(), "reauth_required"))?;
 		let audit = Audit {
 			client_ip,
 			user_agent: headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned(),

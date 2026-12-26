@@ -56,6 +56,8 @@ pub struct NewSend {
 	pub hourly_sends: i64,
 	/// Mails every operator together may queue in 24 hours.
 	pub daily_mails: i64,
+	/// Mails of every kind, waiting or sent in the last 24 hours, past which a send may add none.
+	pub mail_ceiling: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, sqlx::FromRow)]
@@ -151,6 +153,9 @@ impl NotificationSendRepository for PgNotificationSends {
 	async fn send(&self, send: &NewSend) -> Result<SendOutcome, DomainError> {
 		// Every early return drops the transaction, which rolls it back.
 		let mut tx = self.pool.begin().await.map_err(repo_err)?;
+		// Another replica's send, or a row someone else is writing: the connection held here
+		// is one the rest of the plane needs, and a retry with the same key is safe.
+		sqlx::query("SET LOCAL lock_timeout = '3s'").execute(&mut *tx).await.map_err(repo_err)?;
 		sqlx::query("SELECT pg_advisory_xact_lock($1)")
 			.bind(SEND_ADVISORY_LOCK)
 			.execute(&mut *tx)
@@ -238,7 +243,16 @@ impl NotificationSendRepository for PgNotificationSends {
 				.fetch_one(&mut *tx)
 				.await
 				.map_err(repo_err)?;
-			if queued + i64::from(receipt.email) > send.daily_mails {
+			// Two counts, so that each reads its own partial index. The first already holds
+			// what this send queued.
+			let all_mail: i64 = sqlx::query_scalar(
+				"SELECT (SELECT count(*) FROM notification_deliveries WHERE status = 'pending') \
+				      + (SELECT count(*) FROM notification_deliveries WHERE status = 'sent' AND sent_at > now() - interval '24 hours')",
+			)
+			.fetch_one(&mut *tx)
+			.await
+			.map_err(repo_err)?;
+			if queued + i64::from(receipt.email) > send.daily_mails || all_mail > send.mail_ceiling {
 				return Ok(SendOutcome::MailQuota);
 			}
 		}

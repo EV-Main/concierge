@@ -65,7 +65,19 @@ use evconcierge_auth::{Claims, claims_of};
 use tonic::{Request, Status};
 use uuid::Uuid;
 
-use crate::{infrastructure::users::AuthzRecord, ports::UserDirectoryRepository};
+use crate::{infrastructure::users::AuthzRecord, notification::now_secs, ports::UserDirectoryRepository};
+
+/// How recent a session's `auth_time` must be for an act that adds or removes a way to sign
+/// in, or writes to people in the platform's name. A stolen session that has not just proved
+/// itself again can do neither.
+pub(crate) const REAUTH_FRESH_SECS: u64 = 300;
+
+/// Whether a session authenticated at `auth_time` proved its person within
+/// [`REAUTH_FRESH_SECS`]. One that predates the claim has none and counts as stale.
+pub(crate) fn recently_authenticated(auth_time: Option<u64>) -> bool {
+	let now = now_secs().max(0) as u64;
+	auth_time.is_some_and(|at| now.saturating_sub(at) <= REAUTH_FRESH_SECS)
+}
 
 /// The verified caller after the live-record gate: the raw token `sub`, its parse as
 /// a canonical user id, and the persisted record — already enforced for status and
