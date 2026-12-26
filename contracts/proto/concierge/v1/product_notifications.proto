@@ -52,7 +52,9 @@ service ScopeChannelService {
 
 // An operator writes to people. Inside the user auth layer; needs the permission
 // `concierge:notifications:send` on the caller's PERSISTED seat (`admin`, `owner`), else
-// PERMISSION_DENIED: break-glass elevation does not open it.
+// PERMISSION_DENIED: break-glass elevation does not open it. The token's `auth_time` must be
+// at most 300 seconds old, else FAILED_PRECONDITION `reauth_required`: send the person
+// through `/auth/reauth/*` and retry with the same idempotency key.
 service NotificationAdminService {
   // One notification to each of the audience, all or nothing, recorded with its sender,
   // text and every recipient in the same transaction.
@@ -69,11 +71,12 @@ service NotificationAdminService {
   //   INVALID_ARGUMENT     invalid_audience, unknown_topic, invalid_title, invalid_body,
   //                        invalid_link, invalid_idempotency_key
   //   NOT_FOUND            unknown_user (some id names no account), unknown_scope
-  //   FAILED_PRECONDITION  required_topic (such a topic overrides preferences, so only its
+  //   FAILED_PRECONDITION  reauth_required (see above), required_topic (such a topic overrides preferences, so only its
   //                        own service emits on it), scope_closed, audience_too_large
   //   ALREADY_EXISTS       idempotency_conflict (the key was used for another message)
-  //   RESOURCE_EXHAUSTED   throttled (20 sends per operator per hour), mail_quota (all
-  //                        operators' mail within 24 h is at most half the daily budget)
+  //   RESOURCE_EXHAUSTED   throttled (20 sends and 60 attempts per operator per hour),
+  //                        mail_quota (within 24 h all operators' mail is at most half the
+  //                        daily budget, and all mail of the plane at most 3/4 of it)
   rpc SendNotification(SendNotificationRequest) returns (SendNotificationResponse);
 }
 
@@ -154,15 +157,17 @@ message SendNotificationRequest {
     // cut short silently.
     string scope = 2;
   }
-  // One of this plane's topics that can be followed (`platform:announcements`), or one a
-  // catalog in force publishes.
+  // `platform:announcements`, or a topic of a product's catalog in force. `account:*` and
+  // `bank:*` are unknown_topic: only their own services write on them.
   string topic = 3;
   // 1-200 characters, one line. Neither title nor body may hold a control or invisible
-  // character or a link (`://`, `www.`): the link goes into `link`.
+  // character, `@`, a link (`://`, `www.`) or a bare host name (`evil.example`; so also
+  // `report.pdf` and `Done.Next`): the link goes into `link`.
   string title = 4;
   // At most 2000 characters; line breaks are allowed.
   string body = 5;
-  // As EmitRequest.link and EmitRequest.link_scope.
+  // As EmitRequest.link and EmitRequest.link_scope. For a product's topic link_scope is empty
+  // or that product.
   string link = 6;
   string link_scope = 7;
   // 1-64 characters of `[A-Za-z0-9_-]`, unique per operator. The same key with the same
