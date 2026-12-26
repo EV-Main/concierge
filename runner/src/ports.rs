@@ -753,6 +753,9 @@ pub trait NotificationRepository: Send + Sync {
 	/// The channels `scope`'s catalog in force declares beside `in_app` and `email`.
 	async fn scope_channels(&self, scope: &str) -> Result<Vec<NotificationChannel>, DomainError>;
 
+	/// The path of `scope`'s own settings screen that its catalog in force names, or empty.
+	async fn scope_settings_path(&self, scope: &str) -> Result<String, DomainError>;
+
 	/// Every per-product channel switch the subscriber ever touched.
 	async fn channel_switches(&self, subscriber_id: Uuid) -> Result<Vec<ChannelSwitchRow>, DomainError>;
 

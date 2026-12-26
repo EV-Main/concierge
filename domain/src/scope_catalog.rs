@@ -269,6 +269,10 @@ pub struct ScopeCatalog {
 	/// previous binary wrote it and its republication still reads as unchanged.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub notification_channels: Vec<NotificationChannel>,
+	/// The path of the product's own settings screen in its cabinet; empty for none, and then
+	/// left out of the JSON for the same reason. The runner holds it to its rule for links.
+	#[serde(default, skip_serializing_if = "String::is_empty")]
+	pub notification_settings_path: String,
 }
 
 impl ScopeCatalog {
@@ -330,7 +334,10 @@ pub(crate) fn plain_text(text: &str, max_bytes: usize, may_be_empty: bool) -> Re
 
 /// The text of a message a person on staff writes to users: characters, not bytes, and a
 /// body may break lines. Otherwise the rule of a catalog's own texts: it is mailed under
-/// this plane's name, so it must not carry a link of its own or hide what it says.
+/// this plane's name, so it must not carry a link of its own or hide what it says. Here a
+/// bare host and an address are links too, this platform's own included: mail clients make
+/// them so, and the message has a checked link beside the text. A catalog's texts are not held
+/// to that part, because the ones in force were published before it.
 pub fn message_text(text: &str, max_chars: usize, line_breaks: bool) -> Result<(), &'static str> {
 	if text.chars().count() > max_chars {
 		return Err("is too long");
@@ -338,7 +345,30 @@ pub fn message_text(text: &str, max_chars: usize, line_breaks: bool) -> Result<(
 	if text.chars().any(|c| c.is_control() && !(line_breaks && c == '\n')) {
 		return Err("carries a control character");
 	}
-	no_disguise(text)
+	no_disguise(text)?;
+	if text.contains(['@', '\u{ff20}']) {
+		return Err("carries an address (`@`)");
+	}
+	if names_a_host(text) {
+		return Err("carries a host name, or a full stop with no space after it");
+	}
+	Ok(())
+}
+
+/// A dot with no space on either side and two letters after it, as in `evil.example`. A
+/// sentence puts a space after its full stop, a number a digit, `e.g.` a single letter.
+fn names_a_host(text: &str) -> bool {
+	let chars: Vec<char> = text.chars().collect();
+	chars.windows(4).any(|w| {
+		let [before, dot, first, second] = *w else { return false };
+		match dot {
+			'.' => !before.is_whitespace() && before != '.' && first.is_alphabetic() && second.is_alphabetic(),
+			// Browsers read these as a dot. Chinese and Japanese end a sentence with the first
+			// one and put no space after it, so only between Latin letters.
+			'\u{3002}' | '\u{ff61}' | '\u{ff0e}' | '\u{2024}' => before.is_ascii_alphanumeric() && first.is_ascii_alphabetic() && second.is_ascii_alphabetic(),
+			_ => false,
+		}
+	})
 }
 
 fn no_disguise(text: &str) -> Result<(), &'static str> {
@@ -446,6 +476,7 @@ mod tests {
 			approval_kinds: kinds,
 			notification_topics: topics,
 			notification_channels: Vec::new(),
+			notification_settings_path: String::new(),
 		}
 	}
 
@@ -595,6 +626,42 @@ mod tests {
 		}
 		for bad in ["one\r\ntwo", "a\u{200b}b", "see https://evil.example"] {
 			assert!(message_text(bad, 200, true).is_err(), "{bad:?}");
+		}
+	}
+
+	/// Mail and chat clients turn a bare host into a link on their own.
+	#[test]
+	fn a_staff_message_names_no_host_and_no_address_but_reads_as_ordinary_text() {
+		for bad in [
+			"Sign in at evil.example",
+			"evil.example/login",
+			"(evil.example)",
+			"evil.example.",
+			"login.evil-site.com:8443",
+			"foo_bar.com",
+			"evil.xn--p1ai",
+			"пример.рф",
+			"evil\u{3002}com",
+			"evil\u{ff0e}com",
+			"write to help@evil",
+			"write to help\u{ff20}evil",
+			"evinvest.ltd",
+			"see report.pdf",
+			"Done.Next",
+		] {
+			assert!(message_text(bad, 200, true).is_err(), "{bad:?}");
+		}
+		for ok in [
+			"Trading stops at 22:00. It is back at 23:00.",
+			"One.\nTwo.",
+			"Wait... what? And so on...",
+			"Fees fall to 1.5% on 26.12.2026, from 1.000.000 to 2.5bn.",
+			"Version 2.1.0 is out, e.g. for the U.S., i.e. today at 9 a.m.",
+			"Работы с 22:00 до 23:00, т.е. ночью. Вклады и т.д. в порядке.",
+			"Wartung, z.B. heute Nacht. Alles bleibt sicher.",
+			"\u{5b8c}\u{6210}\u{3002}\u{4e0b}\u{4e00}\u{6b65}",
+		] {
+			assert_eq!(message_text(ok, 200, true), Ok(()), "{ok:?}");
 		}
 	}
 

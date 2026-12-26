@@ -947,7 +947,8 @@ the offer when a later catalog withdraws them.
   `typ=service` token keeps this plane's own topics and refuses a scope's
   (`PERMISSION_DENIED`): that token names no namespace.
 - **A notice links into the cabinet of the scope it names** (banking#580). `link` is empty or a
-  cabinet path: one leading `/` (not `//` or `/\`), printable ASCII without spaces, else
+  cabinet path: one leading `/` (not `//` or `/\`), printable ASCII without spaces, no `.` or
+  `..` segment in the path, also percent-encoded, because it would lead out of the cabinet; else
   `INVALID_ARGUMENT` — the rule the money plane's fee notice link already had
   (`notice_link::cabinet_path`), so an emitter never names a host. `link_scope` names the
   cabinet (`[a-z][a-z0-9_]{0,31}`, else `INVALID_ARGUMENT`). A relying party may name only
@@ -1065,8 +1066,27 @@ channel has no account switch, so its `account_enabled` is always true. On top o
   switch. The channel off hides the product's rows from the list and the count, and the
   channel on brings them all back.
 - A *required* topic passes every switch, as it passes the account's.
+- *Deploy concierge first.* A concierge from before migration 0055 drops
+  `notification_channels` from a publication without an error (an unknown proto field) and
+  stores the catalog without them. So deploy concierge before a product that publishes
+  channels, and let the product check that `GetScopeCatalog` reads them back. If a product
+  published too early, it must publish again under a higher `version`.
 - A withdrawn channel disappears from the offer. Its row stays and counts again when a later
   catalog declares the channel again.
+
+**A product's own settings screen.** A product may keep settings that this plane does not know
+(`sa`: rules, tiers, quiet hours). Its catalog then names the screen in
+`notification_settings_path`, and the snapshot answers `settings_url` for that product, so the
+account page can link to it. It must not become an open redirect:
+
+- The catalog holds a **path**, never a URL, by the rule of a notice link above
+  (`notice_link::cabinet_path`: one leading `/`, printable ASCII, no `.` or `..` segment, at
+  most 512 bytes). Anything else is `INVALID_ARGUMENT` at publish. `bank` names none.
+- The host comes only from this plane's `NOTICE_LINK_BASES` entry of the SAME scope. The path is
+  checked again on each read, and `settings_url` is the base plus the path.
+- `settings_url` is empty when the catalog names no path, and also when the scope has no entry.
+  There is no fallback to `CABINET_URL`: that is the page the link is shown on.
+- Deploy concierge first, as for channels: an older one drops the field without an error.
 
 A switch is a row of `notification_channel_switches` (migration 0055), and no row means
 "never touched". A person whose account is taken over by the real owner of the mailbox
@@ -1082,7 +1102,7 @@ the client credential, exactly as `ScopeInboxService` does above.
 | `POST /auth/notifications/products/channel` | `{scope, channel, enabled}` |
 | `POST /auth/notifications/products/topic` | `{scope, topic, subscribed, email_enabled}` |
 
-Each answers the whole snapshot. Refusals: `400 unknown_scope | unknown_channel |
+Each answers the whole snapshot; `settings_url` is always there and may be `""`. Refusals: `400 unknown_scope | unknown_channel |
 unknown_topic`, `409 required_topic`.
 
 ### 6.2 An operator writes to users
@@ -1093,32 +1113,55 @@ message to named accounts or to all active members of a scope.
 - **Permission:** `concierge:notifications:send`, on the seats `admin` and `owner`
   (`domain::authz`). It is read from the PERSISTED seat. Break-glass elevation does not open
   it: that exists to repair the owner register, not to write to people.
+- **A recent proof of the person:** the session's `auth_time` must be at most 300 seconds old,
+  else `reauth_required`: send the person through `/auth/reauth/*` and retry with the same
+  idempotency key. The seat is asked first. The web route also checks that the session was not
+  revoked. A gRPC call carries only the access token, so there a revoked session can send
+  until its `auth_time` is too old, but no longer.
 - **Audience:** 1–500 user ids, or one scope. A scope with more than 500 active members is
   refused whole (`audience_too_large`); nobody gets a cut-off list. One unknown id refuses the
   call.
-- **Topic:** one that a person can follow. A scope's topic reaches only that scope's active
+- **Topic:** `platform:announcements`, or a topic that a scope publishes. `account:*` and
+  `bank:*` are `unknown_topic`: they speak of one person's account or money, and only the
+  service that knows the facts writes on them. A scope's topic reaches only that scope's active
   members; anyone else in the audience counts as `ineligible`, and so does a disabled account.
   A required topic is refused, because it would override the reader's choice.
 - **The reader's choice holds.** A person who left the topic, or switched the channel off for
   the account or the product, does not get it and counts as `suppressed`. A person who never
   touched an opt-in topic gets the in-app copy and no mail.
 - **Text:** title 1–200 characters on one line, body up to 2000. Both refuse control and
-  direction characters and web addresses. A link is a cabinet path, under the same rule as an
-  emit.
+  direction characters, `@`, and anything a mail client turns into a link: `://`, `www.`, and
+  a dot with no space on either side and two letters after it (`evil.example`). The
+  platform's own host is refused by name too: a list of allowed names is one more thing to
+  get wrong, and the message has `link` for that. The rule also refuses some honest text:
+  file names (`report.pdf`), names such as `Node.js`, and a missing space after a full stop
+  (`Done.Next`). Numbers, dates, versions, `e.g.` and `U.S.` pass.
+- **Link:** a cabinet path, under the same rule as an emit. On a scope's topic `link_scope` is
+  empty or that scope, as for a relying party's own emit; else `invalid_link`.
 - **Idempotency:** the key belongs to one operator. The same key with the same message
   answers the first result with `replayed`; with another message it is `idempotency_conflict`.
 - **Limits:** 20 sends an hour per operator. All operators together may queue half of
-  `NOTIFICATION_DAILY_EMAIL_BUDGET` in 24 hours, because past the whole budget the
-  dispatcher stops every mail, sign-in codes included. Both are counted in the database, so
-  a restart or a second replica does not reset them.
+  `NOTIFICATION_DAILY_EMAIL_BUDGET` in 24 hours, and none once mail of every kind, waiting or
+  sent in the last 24 hours, passes three quarters of it: past the whole budget the
+  dispatcher stops every mail, sign-in codes included. These are counted in the database, so
+  a restart or a second replica does not reset them. An operator also has 60 attempts an
+  hour, refused sends and retries included; that count is per process.
+- **Order of mail:** the dispatcher sends copies of notices and confirmations last, after
+  codes, security notices and approval mail.
+- **One send at a time.** Others wait without a database connection. A send that cannot get
+  the lock of another replica within 3 seconds fails with `UNAVAILABLE` (500 `internal` on
+  the web), and a retry with the same key is safe.
 - **Record:** `notification_sends` keeps who sent what, from where and to which audience.
   `notification_send_recipients` keeps the outcome for each person. The record, the inbox rows
-  and the queued mails are one transaction.
+  and the queued mails are one transaction. A rollback of migration 0055 keeps both tables. A
+  refused send leaves a `warn` log line with the sender and the code.
 
 | Refusal | gRPC | Web |
 | ------- | ---- | --- |
 | `invalid_audience`, `unknown_topic`, `invalid_title`, `invalid_body`, `invalid_link`, `invalid_idempotency_key` | `INVALID_ARGUMENT` | 400 |
 | no permission | `PERMISSION_DENIED` | 403 `forbidden` |
+| `reauth_required` | `FAILED_PRECONDITION` | 403 |
+| the session is over or revoked | `UNAUTHENTICATED` | 401 `unauthenticated` |
 | `unknown_user`, `unknown_scope` | `NOT_FOUND` | 404 |
 | `scope_closed`, `audience_too_large`, `required_topic` | `FAILED_PRECONDITION` | 409 |
 | `idempotency_conflict` | `ALREADY_EXISTS` | 409 |

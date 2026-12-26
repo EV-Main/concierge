@@ -130,6 +130,7 @@ impl Fx {
 					version: 100,
 					approval_kinds: kinds,
 					notification_channels: Vec::new(),
+					notification_settings_path: String::new(),
 					notification_topics: vec![],
 				},
 				&scope,
@@ -396,6 +397,7 @@ impl Fx {
 				version,
 				approval_kinds: kinds,
 				notification_channels: Vec::new(),
+				notification_settings_path: String::new(),
 				notification_topics: vec![],
 			}))
 			.await
@@ -1613,6 +1615,7 @@ async fn a_policy_is_checked_again_when_it_is_executed() {
 				version: 200,
 				approval_kinds: vec![],
 				notification_channels: Vec::new(),
+				notification_settings_path: String::new(),
 				notification_topics: vec![],
 			},
 			&scope,
@@ -2454,6 +2457,7 @@ async fn a_kind_escalates_on_a_count() {
 					proposer: String::new(),
 				}],
 				notification_channels: Vec::new(),
+				notification_settings_path: String::new(),
 				notification_topics: vec![],
 			},
 			&scope,

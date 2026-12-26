@@ -12,7 +12,7 @@
 //! we don't control, so the large-err lint does not apply in this module.
 #![allow(clippy::result_large_err)]
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use domain::{
 	authz::Notifications as NotificationPermission,
@@ -20,20 +20,22 @@ use domain::{
 	scope_catalog::{TopicDelivery, message_text},
 	scopes::{ScopeState, is_scope_name},
 };
+use evconcierge_auth::claims_of;
 use evconcierge_contracts::concierge::v1::{SendNotificationRequest, SendNotificationResponse, notification_admin_service_server::NotificationAdminService, send_notification_request};
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 use tonic::{Code, Request, Response, Status};
 use uuid::Uuid;
 
 use crate::{
-	authz::caller_gate,
+	authz::{REAUTH_FRESH_SECS, caller_gate, recently_authenticated},
 	directory::audit_of,
 	infrastructure::{
 		notification_sends::{NewSend, SendOutcome, SendReceipt, SendTo, StoredSend},
 		users::Audit,
 	},
 	notice_link::{NoticeLinkBases, cabinet_path},
-	notification::{product_of, topic},
+	notification::{RateLimiter, product_of, topic},
 	ports::{NotificationSendRepository, UserDirectoryRepository},
 	support::domain_to_status,
 };
@@ -42,6 +44,12 @@ use crate::{
 pub const MAX_RECIPIENTS: usize = 500;
 /// The most sends one operator makes in an hour.
 pub const SENDS_PER_HOUR: i64 = 20;
+/// The most calls one operator makes in an hour that get as far as the database, sent or not:
+/// a refused send and a retry cost it as much as a send does.
+const ATTEMPTS_PER_HOUR: u32 = 60;
+/// The one topic of this plane's own an operator writes on. The others speak of one person's
+/// account, in words only this plane knows to be true.
+const ANNOUNCEMENTS: &str = "platform:announcements";
 const TITLE_CHARS: usize = 200;
 const BODY_CHARS: usize = 2000;
 const KEY_CHARS: usize = 64;
@@ -104,15 +112,16 @@ impl SendRefusal {
 			Self::UnknownScope => "no such scope".into(),
 			Self::ScopeClosed => "the scope is closed".into(),
 			Self::AudienceTooLarge => format!("the scope has more than {MAX_RECIPIENTS} active members"),
-			Self::UnknownTopic => "no topic of this name can be followed".into(),
+			Self::UnknownTopic => "operators write on `platform:announcements` or on a topic that a product publishes".into(),
 			Self::RequiredTopic => "a required topic overrides its reader's choice, so only its own service writes on it".into(),
 			Self::InvalidTitle(why) => format!("the title {why} (1-{TITLE_CHARS} characters, one line)"),
 			Self::InvalidBody(why) => format!("the body {why} (at most {BODY_CHARS} characters)"),
-			Self::InvalidLink => "a link is a cabinet path that starts with one `/`, and link_scope a scope name".into(),
+			Self::InvalidLink =>
+				"a link is a cabinet path that starts with one `/` and has no `.` or `..` segment, and link_scope a scope name — for a product's topic, that product's".into(),
 			Self::InvalidIdempotencyKey => format!("1-{KEY_CHARS} characters of [A-Za-z0-9_-]"),
 			Self::IdempotencyConflict => "the key was already used for another message".into(),
-			Self::Throttled => format!("at most {SENDS_PER_HOUR} sends an hour"),
-			Self::MailQuota => "the mails operators may queue in 24 hours are used up".into(),
+			Self::Throttled => format!("at most {SENDS_PER_HOUR} sends and {ATTEMPTS_PER_HOUR} attempts an hour"),
+			Self::MailQuota => "no more mail fits in these 24 hours: the operators' share is used up, or the plane's own mail needs the rest".into(),
 		}
 	}
 }
@@ -152,24 +161,44 @@ pub struct Announcer {
 	sends: Arc<dyn NotificationSendRepository>,
 	links: Arc<NoticeLinkBases>,
 	daily_mails: i64,
+	mail_ceiling: i64,
+	attempts: Arc<RateLimiter>,
+	/// Whoever waits for another send waits here, before it holds a connection.
+	turn: Arc<Semaphore>,
 }
 impl Announcer {
-	/// Operators may queue half of `daily_mail_budget`: past the whole of it the dispatcher
-	/// stops sending ANY mail, sign-in codes included.
+	/// Operators may queue half of `daily_mail_budget` in 24 hours, and nothing more once
+	/// three quarters of it are taken by mail of any kind. The dispatcher counts every mail
+	/// against the whole budget and at the end of it stops sign-in codes too, so half alone
+	/// would not do: the other half may already be spent.
 	pub fn new(sends: Arc<dyn NotificationSendRepository>, links: Arc<NoticeLinkBases>, daily_mail_budget: i64) -> Self {
 		Self {
 			sends,
 			links,
 			daily_mails: daily_mail_budget.div_euclid(2),
+			mail_ceiling: daily_mail_budget.saturating_mul(3).div_euclid(4),
+			attempts: Arc::new(RateLimiter::new(Duration::from_secs(3600), ATTEMPTS_PER_HOUR)),
+			turn: Arc::new(Semaphore::new(1)),
 		}
 	}
 
 	/// Send `draft` as `sender`, whose permission the caller has already checked.
 	pub async fn send(&self, sender: Uuid, audit: Audit, draft: Draft) -> Result<Result<Sent, SendRefusal>, DomainError> {
+		let outcome = self.attempt(sender, audit, draft).await;
+		if let Ok(Err(refusal)) = &outcome {
+			log_refused(sender, refusal.code());
+		}
+		outcome
+	}
+
+	async fn attempt(&self, sender: Uuid, audit: Audit, draft: Draft) -> Result<Result<Sent, SendRefusal>, DomainError> {
 		let (to, link) = match self.checked(&draft) {
 			Ok(checked) => checked,
 			Err(refusal) => return Ok(Err(refusal)),
 		};
+		if !self.attempts.check(&sender.to_string()) {
+			return Ok(Err(SendRefusal::Throttled));
+		}
 		let digest = digest_of(&to, &draft);
 		// Before anything that may have changed since: a retry is answered from the record
 		// even when the topic was withdrawn or the scope closed in between.
@@ -185,6 +214,14 @@ impl Announcer {
 			Ok(resolved) => resolved,
 			Err(refusal) => return Ok(Err(refusal)),
 		};
+		// As a relying party's own emit: a product speaks for itself, so its notice must not
+		// carry its members into another product's cabinet.
+		if let Some(scope) = &topic_scope
+			&& !draft.link_scope.is_empty()
+			&& draft.link_scope != *scope
+		{
+			return Ok(Err(SendRefusal::InvalidLink));
+		}
 		let send = NewSend {
 			sender,
 			to,
@@ -201,7 +238,9 @@ impl Announcer {
 			max_recipients: MAX_RECIPIENTS,
 			hourly_sends: SENDS_PER_HOUR,
 			daily_mails: self.daily_mails,
+			mail_ceiling: self.mail_ceiling,
 		};
+		let _turn = self.turn.acquire().await.map_err(|e| DomainError::Repository(e.to_string()))?;
 		Ok(match self.sends.send(&send).await? {
 			SendOutcome::Sent(receipt) => {
 				tracing::info!(send = %receipt.id, %sender, topic = %send.topic, recipients = receipt.recipients, delivered = receipt.delivered, email = receipt.email, "operator notification sent");
@@ -260,7 +299,7 @@ impl Announcer {
 	/// The scope whose members alone `key` reaches, and how it treats who never chose.
 	async fn topic(&self, key: &str) -> Result<Result<(Option<String>, TopicDelivery), SendRefusal>, DomainError> {
 		if let Some(built_in) = topic(key) {
-			return Ok(if built_in.followable {
+			return Ok(if built_in.key == ANNOUNCEMENTS {
 				Ok((None, TopicDelivery::OptIn))
 			} else {
 				Err(SendRefusal::UnknownTopic)
@@ -269,17 +308,24 @@ impl Announcer {
 		let Some(published) = self.sends.scope_topics().await?.into_iter().find(|t| t.topic == key) else {
 			return Ok(Err(SendRefusal::UnknownTopic));
 		};
+		// What is no product's is the money plane's: only it may say what happened to money.
+		let Some(scope) = product_of(key) else {
+			return Ok(Err(SendRefusal::UnknownTopic));
+		};
 		if published.required {
 			return Ok(Err(SendRefusal::RequiredTopic));
 		}
-		let scope = product_of(key).map(str::to_owned);
-		if let Some(scope) = &scope
-			&& let Err(refusal) = self.open_scope(scope).await?
-		{
+		if let Err(refusal) = self.open_scope(scope).await? {
 			return Ok(Err(refusal));
 		}
-		Ok(Ok((scope, published.delivery())))
+		Ok(Ok((Some(scope.to_owned()), published.delivery())))
 	}
+}
+
+/// A refused send leaves no row, so this line is the only trace of who tried and why it
+/// failed. Never the text: a log is read by more people than the message was meant for.
+pub(crate) fn log_refused(sender: impl std::fmt::Display, code: &str) {
+	tracing::warn!(%sender, code, "operator notification refused");
 }
 
 fn replay(earlier: StoredSend, digest: &[u8]) -> Result<Sent, SendRefusal> {
@@ -321,8 +367,17 @@ impl NotificationAdminService for NotificationAdmin {
 		let gate = caller_gate(self.users.as_ref(), &request).await?;
 		let sender = match (gate.id, gate.record) {
 			(Some(id), Some(record)) if record.role.may(NotificationPermission::Send) => id.raw(),
-			_ => return Err(Status::permission_denied("insufficient role")),
+			_ => {
+				log_refused(&gate.sub, "forbidden");
+				return Err(Status::permission_denied("insufficient role"));
+			}
 		};
+		if !recently_authenticated(claims_of(&request).and_then(|claims| claims.auth_time)) {
+			log_refused(sender, "reauth_required");
+			return Err(Status::failed_precondition(format!(
+				"reauth_required: the session was last proven more than {REAUTH_FRESH_SECS} seconds ago; re-authenticate and retry"
+			)));
+		}
 		let audit = audit_of(&request);
 		let req = request.into_inner();
 		let draft = Draft {

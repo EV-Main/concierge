@@ -201,6 +201,7 @@ message ScopeCatalog {
   repeated ApprovalKindSpec approval_kinds = 3;
   repeated NotificationTopicSpec notification_topics = 4;
   repeated NotificationChannelSpec notification_channels = 5;
+  string notification_settings_path = 6;
 }
 
 message PublishScopeCatalogRequest {
@@ -212,6 +213,13 @@ message PublishScopeCatalogRequest {
   // withdrawn channel leaves the settings screen; the members' switches are kept and count
   // again if it returns. The `bank` namespace has no members and declares none.
   repeated NotificationChannelSpec notification_channels = 4;
+  // The product's own screen of notification settings, for a product that keeps more there
+  // than this plane knows (rules, quiet hours); empty for none. A path in the publisher's OWN
+  // cabinet and never a URL, by the rule of EmitRequest.link: one leading `/`, printable
+  // ASCII, no `.` or `..` segment, at most 512 bytes; else INVALID_ARGUMENT. This plane puts
+  // the scope's configured cabinet in front (ProductNotifications.settings_url). The `bank`
+  // namespace has no cabinet and names none.
+  string notification_settings_path = 5;
 }
 
 message PublishScopeCatalogResponse {}

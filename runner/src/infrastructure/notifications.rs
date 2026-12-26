@@ -513,6 +513,10 @@ impl NotificationRepository for PgNotifications {
 		super::scope_catalogs::current_channels(&self.pool, scope).await
 	}
 
+	async fn scope_settings_path(&self, scope: &str) -> Result<String, DomainError> {
+		super::scope_catalogs::current_settings_path(&self.pool, scope).await
+	}
+
 	async fn channel_switches(&self, subscriber_id: Uuid) -> Result<Vec<ChannelSwitchRow>, DomainError> {
 		sqlx::query_as::<_, ChannelSwitchRow>("SELECT scope, channel, enabled FROM notification_channel_switches WHERE subscriber_id = $1")
 			.bind(subscriber_id)
@@ -549,11 +553,13 @@ impl NotificationDispatchRepository for PgNotifications {
 		// SKIP LOCKED lets N dispatchers drain the same queue without coordinating.
 		// Pushing `next_attempt_at` forward is the visibility lease: the row stays
 		// 'pending', so a dispatcher that dies mid-send simply lets it come due again.
+		// Copies of notices and confirmations go last: one announcement queues hundreds of
+		// them, and a sign-in code behind those would expire unread.
 		let claimed = sqlx::query(
 			"WITH due AS ( \
 			   SELECT id FROM notification_deliveries \
 			   WHERE status = 'pending' AND next_attempt_at <= now() \
-			   ORDER BY next_attempt_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED \
+			   ORDER BY kind IN ('notification', 'confirm'), next_attempt_at, id LIMIT $1 FOR UPDATE SKIP LOCKED \
 			 ) \
 			 UPDATE notification_deliveries d \
 			 SET attempts = d.attempts + 1, next_attempt_at = now() + make_interval(secs => $2) \
@@ -577,7 +583,7 @@ impl NotificationDispatchRepository for PgNotifications {
 			 FROM notification_deliveries d \
 			 LEFT JOIN notification_subscribers s ON s.id = d.subscriber_id \
 			 LEFT JOIN notifications n ON n.id = d.notification_id \
-			 WHERE d.id = ANY($1) ORDER BY d.id ASC",
+			 WHERE d.id = ANY($1) ORDER BY d.kind IN ('notification', 'confirm'), d.id",
 		)
 		.bind(&ids)
 		.fetch_all(&mut *tx)

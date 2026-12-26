@@ -720,6 +720,7 @@ fn publication(version: u64, kinds: Vec<ApprovalKindSpec>, topics: Vec<Notificat
 		version,
 		approval_kinds: kinds,
 		notification_channels: Vec::new(),
+		notification_settings_path: String::new(),
 		notification_topics: topics,
 	}
 }

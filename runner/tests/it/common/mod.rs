@@ -88,6 +88,12 @@ pub fn google_as(subject: &str, email: &str, verified: bool) -> domain::auth::Pr
 	}
 }
 
+/// The cabinets a notice or a settings screen links into: the platform's and invest's.
+pub fn notice_links() -> Arc<concierge::notice_link::NoticeLinkBases> {
+	let bases = ["invest=https://invest.evinvest.test/cabinet".to_owned()];
+	Arc::new(concierge::notice_link::NoticeLinkBases::parse(&bases, "https://evinvest.test/cabinet", WEBAUTHN_ORIGIN, true).expect("the test bases parse"))
+}
+
 /// The operator's sender, with room for far more mail than a test queues.
 pub fn announcer(pool: &sqlx::PgPool) -> concierge::notification_admin::Announcer {
 	concierge::notification_admin::Announcer::new(

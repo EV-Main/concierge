@@ -236,6 +236,7 @@ async fn build(db: Arc<super::Db>, stepup: Option<web::stepup::StepupDeps>, seco
 			cases: Arc::new(PgKycCases::new(pool.clone())),
 			notifications: Arc::new(PgNotifications::new(pool.clone())),
 			announcer: super::announcer(&pool),
+			notice_links: super::notice_links(),
 			governance: Arc::new(PgGovernance::new(pool.clone())),
 			provider: None,
 			support_email: "support@evinvest.test".into(),

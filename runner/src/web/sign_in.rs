@@ -27,6 +27,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
+	authz::recently_authenticated,
 	ports::{CodeIssue, CodePurpose, CodeRefusal, ConnectionRepository, SignUp, VerifyRefusal},
 	web::{
 		WebState, now_secs,
@@ -35,10 +36,6 @@ use crate::{
 };
 
 const INTERNAL: Refusal = Refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal");
-
-/// How recent the session's `auth_time` must be for an act that adds or removes a way to
-/// sign in. A stolen session that has not just proved itself again can plant nothing.
-pub(super) const REAUTH_FRESH_SECS: u64 = 300;
 
 /// Long enough to resist guessing behind the lockout, short enough that argon2 never
 /// hashes a megabyte on a stranger's behalf.
@@ -474,13 +471,14 @@ pub(super) async fn gate(st: &super::Inner, caller: &Caller) -> Result<User, Den
 }
 
 /// Refuse `403 reauth_required` unless the caller authenticated within
-/// [`REAUTH_FRESH_SECS`]: the client sends the person through `/auth/reauth/*` and retries.
-/// A family that predates the claim has no `auth_time` and counts as stale.
+/// [`crate::authz::REAUTH_FRESH_SECS`]: the client sends the person through
+/// `/auth/reauth/*` and retries. A family that predates the claim has no `auth_time` and
+/// counts as stale.
 pub(super) fn require_fresh(caller: &Caller) -> Result<(), Refusal> {
-	let now = now_secs().max(0) as u64;
-	match caller.auth_time {
-		Some(at) if now.saturating_sub(at) <= REAUTH_FRESH_SECS => Ok(()),
-		_ => Err(Refusal(StatusCode::FORBIDDEN, "reauth_required")),
+	if recently_authenticated(caller.auth_time) {
+		Ok(())
+	} else {
+		Err(Refusal(StatusCode::FORBIDDEN, "reauth_required"))
 	}
 }
 

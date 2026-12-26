@@ -157,6 +157,7 @@ impl Fx {
 			version,
 			approval_kinds: Vec::new(),
 			notification_channels: Vec::new(),
+			notification_settings_path: String::new(),
 			notification_topics: vec![news(&scope.topic, false, required)],
 		};
 		PgScopeCatalogs::new(self.db.pool.clone())
@@ -196,6 +197,7 @@ impl Fx {
 			version: 1,
 			approval_kinds: Vec::new(),
 			notification_channels: Vec::new(),
+			notification_settings_path: String::new(),
 			notification_topics: vec![news(&scope.topic, default_subscribed, required)],
 		};
 		PgScopeCatalogs::new(self.db.pool.clone())
@@ -262,6 +264,7 @@ impl Fx {
 			version: 0,
 			approval_kinds: Vec::new(),
 			notification_channels: Vec::new(),
+			notification_settings_path: String::new(),
 			notification_topics: Vec::new(),
 		});
 		catalog.notification_topics.retain(|t| topics.iter().all(|mine| mine.topic != t.topic));
@@ -1081,6 +1084,7 @@ async fn an_ordinary_topic_beside_a_required_one_keeps_the_member_s_choice() {
 		version: 2,
 		approval_kinds: Vec::new(),
 		notification_channels: Vec::new(),
+		notification_settings_path: String::new(),
 		notification_topics: vec![news(&scope.topic, false, false), news(&notice, false, true)],
 	};
 	PgScopeCatalogs::new(fx.db.pool.clone()).publish(&scope.id, &scope.client, &catalog, now()).await.unwrap();
@@ -1135,6 +1139,7 @@ fn catalog_with(channels: Vec<NotificationChannelSpec>) -> PublishScopeCatalogRe
 		approval_kinds: Vec::new(),
 		notification_topics: Vec::new(),
 		notification_channels: channels,
+		notification_settings_path: String::new(),
 	}
 }
 
@@ -1156,6 +1161,44 @@ async fn a_catalog_declares_the_channels_a_product_delivers_itself() {
 	let mut bridge = Request::new(catalog_with(vec![telegram()]));
 	bridge.metadata_mut().insert("authorization", MetadataValue::try_from(format!("Bearer {BRIDGE_TOKEN}")).unwrap());
 	assert_eq!(catalogs.publish_scope_catalog(bridge).await.unwrap_err().code(), Code::InvalidArgument, "`bank` has no members");
+}
+
+/// The path ends up as a link on the account page, so a catalog must not name a host.
+#[tokio::test]
+async fn a_catalog_names_its_settings_screen_by_a_path_in_its_own_cabinet() {
+	let Some(fx) = setup().await else { return };
+	let scope = fx.scope(&[]).await;
+	let catalogs = ScopeCatalogs::new(fx.callers.clone(), Arc::new(PgScopeCatalogs::new(fx.db.pool.clone())));
+	let naming = |path: &str| PublishScopeCatalogRequest {
+		notification_settings_path: path.to_owned(),
+		..catalog_with(Vec::new())
+	};
+
+	for bad in [
+		"https://evil.example/settings",
+		"//evil.example",
+		"/\\evil.example",
+		"@evil.example",
+		"settings",
+		"javascript:alert(1)",
+		"/../admin",
+		"/%2e%2e/admin",
+		"/a/..\\admin",
+		"/a b",
+		"/a\u{200b}",
+		&format!("/{}", "a".repeat(512)),
+	] {
+		let refused = catalogs.publish_scope_catalog(as_client(naming(bad), &scope)).await.expect_err(bad);
+		assert_eq!(refused.code(), Code::InvalidArgument, "{bad}");
+		assert!(refused.message().starts_with("notification_settings_path: "), "{refused:?}");
+	}
+	catalogs.publish_scope_catalog(as_client(naming("/settings/notifications"), &scope)).await.expect("publish");
+	let read = catalogs.get_scope_catalog(as_client(GetScopeCatalogRequest {}, &scope)).await.unwrap().into_inner();
+	assert_eq!(read.notification_settings_path, "/settings/notifications", "read back as published");
+
+	let mut bridge = Request::new(naming("/settings"));
+	bridge.metadata_mut().insert("authorization", MetadataValue::try_from(format!("Bearer {BRIDGE_TOKEN}")).unwrap());
+	assert_eq!(catalogs.publish_scope_catalog(bridge).await.unwrap_err().code(), Code::InvalidArgument, "`bank` has no cabinet");
 }
 
 /// A product reads its members' switches with its client credential, and changes one only
