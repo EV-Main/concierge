@@ -329,8 +329,8 @@ pub(crate) fn plain_text(text: &str, max_bytes: usize, may_be_empty: bool) -> Re
 }
 
 /// The text of a message a person on staff writes to users: characters, not bytes, and a
-/// body may break lines. Otherwise [`plain_text`]'s rule: it is mailed under this plane's
-/// name, so it must not carry a link of its own or hide what it says.
+/// body may break lines. Otherwise the rule of a catalog's own texts: it is mailed under
+/// this plane's name, so it must not carry a link of its own or hide what it says.
 pub fn message_text(text: &str, max_chars: usize, line_breaks: bool) -> Result<(), &'static str> {
 	if text.chars().count() > max_chars {
 		return Err("is too long");
