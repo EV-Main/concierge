@@ -184,8 +184,8 @@ impl NoticeLinkBases {
 /// so both are refused, and so is a path without the `/` (`@host/x`), which a reader that
 /// writes origin + link turns into another host. ASCII, because the mail's text part
 /// prints the link bare on its own line: an invisible character (U+200B, U+202E) folds
-/// to a space there and starts a second, foreign link on that line. The empty path means
-/// the cabinet's front page.
+/// to a space there and starts a second, foreign link on that line. No dot segments either
+/// (`climbs`). The empty path means the cabinet's front page.
 pub fn cabinet_path(raw: &str) -> Result<String, Status> {
 	if raw.is_empty() {
 		return Ok(String::new());
@@ -200,7 +200,18 @@ pub fn cabinet_path(raw: &str) -> Result<String, Status> {
 	if chars.next() != Some('/') || matches!(chars.next(), Some('/' | '\\')) {
 		return Err(Status::invalid_argument("link must be a cabinet-relative path starting with a single '/'"));
 	}
+	if climbs(raw) {
+		return Err(Status::invalid_argument("link must not contain a '.' or '..' segment"));
+	}
 	Ok(raw.to_owned())
+}
+
+/// Whether a browser would resolve a segment of `link` away and so leave the cabinet it is
+/// joined to: `/cabinet/../admin` opens `/admin`. It reads `%2e` as a dot and `\` as a
+/// slash. A query and a fragment are data, not path.
+fn climbs(link: &str) -> bool {
+	let path = link.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase().replace("%2e", ".");
+	path.split(['/', '\\']).any(|segment| matches!(segment, "." | ".."))
 }
 
 /// What a stored link is, judged against the configuration in force.
@@ -222,7 +233,7 @@ fn is_under(base: &str, link: &str) -> bool {
 		return false;
 	}
 	link.strip_prefix(base)
-		.is_some_and(|rest| rest.is_empty() || (rest.starts_with(['/', '?', '#']) && !rest.starts_with("//")))
+		.is_some_and(|rest| rest.is_empty() || (rest.starts_with(['/', '?', '#']) && !rest.starts_with("//") && !climbs(rest)))
 }
 
 fn join(base: &str, link: &str) -> String {
@@ -290,9 +301,32 @@ mod tests {
 		assert!(parse(&["invest=ftp://invest.evinvest.ltd/cabinet"], false).is_err());
 	}
 
+	/// Rows from before the emit rule refused dot segments.
+	#[test]
+	fn a_stored_link_that_climbs_out_of_its_cabinet_is_not_trusted() {
+		let bases = parse(&["invest=https://invest.evinvest.ltd/cabinet"], true).unwrap();
+		for climbing in ["/../admin", "https://evinvest.ltd/cabinet/../admin", "https://invest.evinvest.ltd/cabinet/%2E%2e/x"] {
+			assert_eq!(bases.mail_target(climbing), CABINET, "{climbing}");
+			assert_eq!(bases.inbox_link(climbing), "", "{climbing}");
+		}
+		assert_eq!(bases.inbox_link("https://evinvest.ltd/cabinet/a?b=/../c"), "https://evinvest.ltd/cabinet/a?b=/../c");
+	}
+
 	#[test]
 	fn an_emitter_names_a_path_and_never_a_host() {
-		for ok in ["", "/wallet", "/wallet/action/payment/0b7c", "/invest/quy-nhon", "/a?next=https://x", "/a#b"] {
+		for ok in [
+			"",
+			"/wallet",
+			"/wallet/action/payment/0b7c",
+			"/invest/quy-nhon",
+			"/a?next=https://x",
+			"/a#b",
+			"/a?up=/../x",
+			"/a#/../x",
+			"/v1.2/..x",
+			"/.well-known/x",
+			"/...",
+		] {
 			assert!(cabinet_path(ok).is_ok(), "{ok:?}");
 		}
 		for bad in [
@@ -310,6 +344,17 @@ mod tests {
 			"/x\u{FEFF}",
 			"@phish.example/x",
 			"funds/quy-nhon",
+			"/..",
+			"/../admin",
+			"/wallet/../../admin",
+			"/wallet/./x",
+			"/wallet/..?a=1",
+			"/wallet/..#a",
+			"/%2e%2e/admin",
+			"/%2E./admin",
+			"/.%2e",
+			"/%2e/x",
+			"/wallet\\..\\admin",
 		] {
 			assert!(cabinet_path(bad).is_err(), "{bad:?}");
 		}
