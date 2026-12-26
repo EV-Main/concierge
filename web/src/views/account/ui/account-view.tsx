@@ -18,16 +18,22 @@ export function sectionOf(raw: string | null): AccountSection {
   return SECTIONS.find((s) => s === raw) ?? "profile";
 }
 
+/** The scope whose section the host fills: a scope id, or null for a host that fills none. */
+export function productScopeOf(raw: string | null): string | null {
+  return raw !== null && /^[a-z][a-z0-9_]{0,31}$/.test(raw) ? raw : null;
+}
+
 export interface AccountViewProps {
   section: AccountSection;
   onSection: (next: AccountSection) => void;
+  productScope: string | null;
 }
 
 /**
  * The account page a host mounts on its own `/account`: profile, security, connections, notifications.
  * It never redirects: signed out, it says so and leaves sign-in to the host.
  */
-export function AccountView({ section, onSection }: AccountViewProps) {
+export function AccountView({ section, onSection, productScope }: AccountViewProps) {
   const t = useT();
   const { api, host } = useElement();
   const { session, refresh } = useSession(api);
@@ -65,7 +71,7 @@ export function AccountView({ section, onSection }: AccountViewProps) {
           <ConnectionsTab title={labels.connections} />
         </TabsContent>
         <TabsContent value="notifications">
-          <NotificationsTab title={labels.notifications} />
+          <NotificationsTab title={labels.notifications} productScope={productScope} />
         </TabsContent>
       </Tabs>
     </div>
