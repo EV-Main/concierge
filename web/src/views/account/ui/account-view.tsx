@@ -4,13 +4,12 @@ import { Skeleton, Tabs, TabsContent, TabsList, TabsTrigger } from "@evinvest/ui
 import { useEffect } from "react";
 
 import { ProfileCard } from "../../../features/account-profile";
-import { NotificationSettingsCard } from "../../../features/notification-settings";
 import type { AccountSection } from "../../../shared/config/origin";
 import { useElement } from "../../../shared/element/element-context";
 import { offerLinkToHost } from "../../../shared/element/offer-link";
 import { useSession } from "../../../shared/model/use-session";
-import { ManageOnPlatform } from "../../../shared/ui/manage-on-platform";
 import { ConnectionsTab } from "./connections-tab";
+import { NotificationsTab } from "./notifications-tab";
 import { SecurityTab } from "./security-tab";
 
 const SECTIONS: readonly AccountSection[] = ["profile", "security", "connections", "notifications"];
@@ -19,13 +18,18 @@ export function sectionOf(raw: string | null): AccountSection {
   return SECTIONS.find((s) => s === raw) ?? "profile";
 }
 
+export interface AccountViewProps {
+  section: AccountSection;
+  onSection: (next: AccountSection) => void;
+}
+
 /**
  * The account page a host mounts on its own `/account`: profile, security, connections, notifications.
  * It never redirects: signed out, it says so and leaves sign-in to the host.
  */
-export function AccountView({ section, onSection }: { section: AccountSection; onSection: (next: AccountSection) => void }) {
+export function AccountView({ section, onSection }: AccountViewProps) {
   const t = useT();
-  const { api, host, platform } = useElement();
+  const { api, host } = useElement();
   const { session, refresh } = useSession(api);
 
   useEffect(() => {
@@ -60,7 +64,9 @@ export function AccountView({ section, onSection }: { section: AccountSection; o
         <TabsContent value="connections">
           <ConnectionsTab title={labels.connections} />
         </TabsContent>
-        <TabsContent value="notifications">{platform ? <NotificationSettingsCard /> : <ManageOnPlatform section="notifications" title={labels.notifications} />}</TabsContent>
+        <TabsContent value="notifications">
+          <NotificationsTab title={labels.notifications} />
+        </TabsContent>
       </Tabs>
     </div>
   );
