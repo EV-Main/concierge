@@ -23,6 +23,8 @@ export interface ProductNotifications {
   displayName: string;
   channels: ProductChannel[];
   topics: TopicSubscription[];
+  /** The product's own settings screen, built and checked by the plane; empty when it has none. */
+  settingsUrl: string;
 }
 
 export interface ProductSettings {
@@ -48,8 +50,9 @@ function parseProduct(raw: unknown): ProductNotifications | null {
   const displayName = str(raw, "display_name");
   const channels = listOf(raw["channels"], parseChannel);
   const topics = listOf(raw["topics"], parseTopic);
-  if (scope === null || displayName === null || !channels || !topics) return null;
-  return { scope, displayName, channels, topics };
+  const settingsUrl = str(raw, "settings_url");
+  if (scope === null || displayName === null || !channels || !topics || settingsUrl === null) return null;
+  return { scope, displayName, channels, topics, settingsUrl };
 }
 
 function parseProducts(raw: unknown): ProductSettings | null {

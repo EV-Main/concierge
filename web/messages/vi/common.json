@@ -923,6 +923,10 @@
     "en": "Loading the settings of your products",
     "t": "Đang tải cài đặt của các sản phẩm của bạn"
   },
+  "notif.product.moreSettings": {
+    "en": "More settings in {product}",
+    "t": "Cài đặt khác trong {product}"
+  },
   "notif.product.none": {
     "en": "You have not joined a product yet. Its notification settings will appear here.",
     "t": "Bạn chưa tham gia sản phẩm nào. Cài đặt thông báo của sản phẩm sẽ xuất hiện tại đây."

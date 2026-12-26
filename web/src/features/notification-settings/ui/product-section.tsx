@@ -1,5 +1,5 @@
 import { useT } from "@evinvest/i18n/react";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle, ListRows } from "@evinvest/uikit";
+import { Button, Card, CardContent, CardDescription, CardHeader, CardTitle, ListRows } from "@evinvest/uikit";
 
 import type { ProductNotifications } from "../api/product-settings-api";
 import type { ProductSettingsModel } from "../model/use-product-settings";
@@ -9,7 +9,7 @@ import { TopicList } from "./topic-list";
 
 export function ProductSection({ product, mailbox, model }: { product: ProductNotifications; mailbox: Mailbox; model: ProductSettingsModel }) {
   const t = useT();
-  const { scope, channels, topics } = product;
+  const { scope, channels, topics, settingsUrl } = product;
   const name = product.displayName || scope;
   return (
     <SettingsSection title={name}>
@@ -41,6 +41,14 @@ export function ProductSection({ product, mailbox, model }: { product: ProductNo
         <p role="alert" className="m-0 text-sm text-accent-error">
           {t("notif.saveFailed", "That change was not saved. Try again.")}
         </p>
+      )}
+      {settingsUrl && (
+        // Colour and decoration are set for a host with no preflight, as in ManageOnPlatform.
+        <Button asChild variant="outline" className="self-start text-ink no-underline">
+          <a href={settingsUrl} rel="noopener">
+            {t("notif.product.moreSettings", "More settings in {product}", { product: name })}
+          </a>
+        </Button>
       )}
     </SettingsSection>
   );

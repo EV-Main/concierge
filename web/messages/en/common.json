@@ -230,6 +230,7 @@
   "notif.product.inAppSub": "Shown in your list of notifications.",
   "notif.product.loadFailed": "The settings of your products could not be loaded.",
   "notif.product.loading": "Loading the settings of your products",
+  "notif.product.moreSettings": "More settings in {product}",
   "notif.product.none": "You have not joined a product yet. Its notification settings will appear here.",
   "notif.product.offForAccount": "Off for your whole account. Turn it on under Platform to use it here.",
   "notif.product.retry": "Try again",

@@ -923,6 +923,10 @@
     "en": "Loading the settings of your products",
     "t": "Chargement des réglages de vos produits"
   },
+  "notif.product.moreSettings": {
+    "en": "More settings in {product}",
+    "t": "Plus de réglages dans {product}"
+  },
   "notif.product.none": {
     "en": "You have not joined a product yet. Its notification settings will appear here.",
     "t": "Vous n’avez encore rejoint aucun produit. Ses réglages de notification apparaîtront ici."

@@ -35,6 +35,8 @@ switches, the built-in and money-plane topics) and one section per product the r
 active member of: its channel switches and its topics (`/auth/notifications/products*`,
 `docs/SCOPES-AND-APPROVALS.md` §6.1). A channel that is off for the account shows as off
 and locked in every product. A required topic shows as on and locked, with its reason.
+A product whose `settings_url` is not empty gets a link to its own settings screen; the
+plane builds that URL, and the element uses it as it is.
 Product writes are optimistic: `features/notification-settings/model/use-product-settings.ts`
 sends them one at a time and rolls back only the refused one.
 
