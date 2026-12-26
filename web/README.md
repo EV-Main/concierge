@@ -195,6 +195,11 @@ nodes, which any rule of the host overrides. Hosts declare
 `@layer reamfe, …` first, as the `@evinvest/mfe` README asks. Overlays (the sign-in
 dialog) portal into the element, so mount it outside any transformed ancestor.
 
+**Mount the elements on the platform's dark background.** Text outside the cards (the
+section headings, the "More settings" link) takes the kit's light ink and has no background
+of its own. Its contrast is about 14.9:1 on the dark hosts and 1.31:1, unreadable, on a
+white page without the theme.
+
 ## Build
 
 `package-lock.json` is committed: the image's Nix build (`webMfe` in `flake.nix`) reads
