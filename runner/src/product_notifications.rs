@@ -28,6 +28,7 @@ use tonic::{Request, Response, Status};
 use crate::{
 	authz::caller_gate,
 	infrastructure::notifications::{ChannelSwitchRow, SubscriberRow},
+	notice_link::NoticeLinkBases,
 	notification::{InboxView, REQUIRED_TOPIC, TopicChangeRefusal, check_topic_change, settings_of, subscriber_of, topics_json},
 	ports::{NotificationRepository, UserDirectoryRepository},
 	support::domain_to_status,
@@ -45,13 +46,14 @@ pub enum ProductRefusal {
 
 /// Every product of `user` with its channels and topics. Written nowhere: an account that
 /// never touched its settings reads the defaults its first change would create.
-pub async fn product_settings(notifications: &dyn NotificationRepository, user: &User) -> Result<ProductNotificationSettings, DomainError> {
+pub async fn product_settings(notifications: &dyn NotificationRepository, links: &NoticeLinkBases, user: &User) -> Result<ProductNotificationSettings, DomainError> {
 	let sub = notifications.subscriber_of_user(user.id().raw()).await?;
 	let mut products = Vec::new();
 	for product in notifications.products_of(user.id().raw()).await? {
 		let view = InboxView::Scope { namespace: product.scope.clone() };
 		let topics = settings_of(notifications, &view, user.email().as_str(), user.email_verified(), sub.as_ref()).await?.topics;
 		products.push(ProductNotifications {
+			settings_url: links.settings_url(&product.scope, &notifications.scope_settings_path(&product.scope).await?),
 			channels: channels_of(notifications, &product.scope, sub.as_ref()).await?,
 			scope: product.scope,
 			display_name: product.display_name,
@@ -69,6 +71,7 @@ pub async fn product_settings(notifications: &dyn NotificationRepository, user: 
 
 pub async fn set_product_channel(
 	notifications: &dyn NotificationRepository,
+	links: &NoticeLinkBases,
 	user: &User,
 	scope: &str,
 	channel: &str,
@@ -80,11 +83,12 @@ pub async fn set_product_channel(
 	if let Err(refusal) = set_channel(notifications, user, scope, channel, enabled).await? {
 		return Ok(Err(refusal));
 	}
-	product_settings(notifications, user).await.map(Ok)
+	product_settings(notifications, links, user).await.map(Ok)
 }
 
 pub async fn set_product_topic(
 	notifications: &dyn NotificationRepository,
+	links: &NoticeLinkBases,
 	user: &User,
 	scope: &str,
 	topic: &str,
@@ -103,7 +107,7 @@ pub async fn set_product_topic(
 	}
 	let sub = subscriber_of(notifications, user).await?;
 	notifications.set_topic_subscription(sub.id, topic, subscribed, email_enabled).await?;
-	product_settings(notifications, user).await.map(Ok)
+	product_settings(notifications, links, user).await.map(Ok)
 }
 
 /// Switch one channel of `scope` for a user the caller has already found to be its active
@@ -158,6 +162,7 @@ pub fn product_settings_json(settings: &ProductNotificationSettings) -> serde_js
 		"products": settings.products.iter().map(|p| serde_json::json!({
 			"scope": p.scope,
 			"display_name": p.display_name,
+			"settings_url": p.settings_url,
 			"channels": p.channels.iter().map(|c| serde_json::json!({
 				"channel": c.channel,
 				"label": c.label,
@@ -187,10 +192,11 @@ async fn is_product_of(notifications: &dyn NotificationRepository, user: &User, 
 pub struct ProductSettings {
 	notifications: Arc<dyn NotificationRepository>,
 	users: Arc<dyn UserDirectoryRepository>,
+	links: Arc<NoticeLinkBases>,
 }
 impl ProductSettings {
-	pub fn new(notifications: Arc<dyn NotificationRepository>, users: Arc<dyn UserDirectoryRepository>) -> Self {
-		Self { notifications, users }
+	pub fn new(notifications: Arc<dyn NotificationRepository>, users: Arc<dyn UserDirectoryRepository>, links: Arc<NoticeLinkBases>) -> Self {
+		Self { notifications, users, links }
 	}
 
 	/// The caller's own account, after the live-record gate. No RPC here takes a user id.
@@ -207,13 +213,16 @@ impl ProductSettings {
 impl ProductNotificationService for ProductSettings {
 	async fn get_product_notification_settings(&self, request: Request<GetProductNotificationSettingsRequest>) -> Result<Response<ProductNotificationSettings>, Status> {
 		let user = self.caller(&request).await?;
-		product_settings(self.notifications.as_ref(), &user).await.map(Response::new).map_err(domain_to_status)
+		product_settings(self.notifications.as_ref(), &self.links, &user)
+			.await
+			.map(Response::new)
+			.map_err(domain_to_status)
 	}
 
 	async fn set_product_channel(&self, request: Request<SetProductChannelRequest>) -> Result<Response<ProductNotificationSettings>, Status> {
 		let user = self.caller(&request).await?;
 		let req = request.get_ref();
-		set_product_channel(self.notifications.as_ref(), &user, &req.scope, &req.channel, req.enabled)
+		set_product_channel(self.notifications.as_ref(), &self.links, &user, &req.scope, &req.channel, req.enabled)
 			.await
 			.map_err(domain_to_status)?
 			.map(Response::new)
@@ -223,7 +232,7 @@ impl ProductNotificationService for ProductSettings {
 	async fn set_product_topic(&self, request: Request<SetProductTopicRequest>) -> Result<Response<ProductNotificationSettings>, Status> {
 		let user = self.caller(&request).await?;
 		let req = request.get_ref();
-		set_product_topic(self.notifications.as_ref(), &user, &req.scope, &req.topic, req.subscribed, req.email_enabled)
+		set_product_topic(self.notifications.as_ref(), &self.links, &user, &req.scope, &req.topic, req.subscribed, req.email_enabled)
 			.await
 			.map_err(domain_to_status)?
 			.map(Response::new)

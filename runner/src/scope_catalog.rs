@@ -22,6 +22,7 @@ use evconcierge_contracts::concierge::v1::{
 use tonic::{Request, Response, Status};
 
 use crate::{
+	notice_link::cabinet_path,
 	notification::TOPICS,
 	ports::{PublishOutcome, ScopeCatalogRepository},
 	service_caller::{ServiceCaller, ServiceCallers},
@@ -217,10 +218,16 @@ impl ScopeCatalogService for ScopeCatalogs {
 					default_enabled: c.default_enabled,
 				})
 				.collect(),
+			// A path and never a URL: the account page links to it, so a catalog that could name
+			// a host would send members anywhere under the platform's name.
+			notification_settings_path: cabinet_path(&req.notification_settings_path).map_err(|why| Status::invalid_argument(format!("notification_settings_path: {}", why.message())))?,
 		};
 		// The money plane has no members, so nobody could ever switch its channel.
 		if caller == ServiceCaller::Bridge && !catalog.notification_channels.is_empty() {
 			return Err(Status::invalid_argument("the `bank` namespace declares no notification channels: it has no members"));
+		}
+		if caller == ServiceCaller::Bridge && !catalog.notification_settings_path.is_empty() {
+			return Err(Status::invalid_argument("the `bank` namespace names no settings screen: it has no cabinet"));
 		}
 		let reserved: Vec<&str> = TOPICS.iter().map(|t| t.key).collect();
 		catalog.check(&namespace, &reserved).map_err(Status::invalid_argument)?;
@@ -276,6 +283,7 @@ impl ScopeCatalogService for ScopeCatalogs {
 					default_enabled: c.default_enabled,
 				})
 				.collect(),
+			notification_settings_path: catalog.notification_settings_path,
 		}))
 	}
 }

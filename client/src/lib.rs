@@ -175,6 +175,9 @@ pub struct ScopeCatalog {
 	pub notification_topics: Vec<proto::NotificationTopicSpec>,
 	/// Channels the namespace delivers on itself, beside `in_app` and `email`.
 	pub notification_channels: Vec<proto::NotificationChannelSpec>,
+	/// The path of the product's own settings screen in its cabinet, `/settings/notifications`;
+	/// empty for none. Never a URL.
+	pub notification_settings_path: String,
 }
 
 /// A cheaply cloneable handle on concierge for one relying party. Connects on first use, so
@@ -294,6 +297,7 @@ impl ConciergeClient {
 			approval_kinds: catalog.approval_kinds,
 			notification_topics: catalog.notification_topics,
 			notification_channels: catalog.notification_channels,
+			notification_settings_path: catalog.notification_settings_path,
 		});
 		self.scope_catalog.clone().publish_scope_catalog(request).await?;
 		Ok(())

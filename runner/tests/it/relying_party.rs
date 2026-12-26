@@ -637,6 +637,7 @@ async fn router(fx: &Fx) -> Router {
 			cases: Arc::new(PgKycCases::new(fx.db.pool.clone())),
 			notifications: Arc::new(PgNotifications::new(fx.db.pool.clone())),
 			announcer: common::announcer(&fx.db.pool),
+			notice_links: common::notice_links(),
 			governance: Arc::new(PgGovernance::new(fx.db.pool.clone())),
 			provider: None,
 			support_email: "support@evinvest.test".into(),
@@ -1625,6 +1626,7 @@ async fn a_real_client_token_from_a_trip_proves_the_initiator_and_a_plain_one_do
 			proposer: String::new(),
 		}],
 		notification_channels: Vec::new(),
+		notification_settings_path: String::new(),
 		notification_topics: vec![],
 	});
 	publish.metadata_mut().insert("x-ev-client-id", MetadataValue::try_from(fx.client.id.as_str()).unwrap());

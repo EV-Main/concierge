@@ -513,6 +513,10 @@ impl NotificationRepository for PgNotifications {
 		super::scope_catalogs::current_channels(&self.pool, scope).await
 	}
 
+	async fn scope_settings_path(&self, scope: &str) -> Result<String, DomainError> {
+		super::scope_catalogs::current_settings_path(&self.pool, scope).await
+	}
+
 	async fn channel_switches(&self, subscriber_id: Uuid) -> Result<Vec<ChannelSwitchRow>, DomainError> {
 		sqlx::query_as::<_, ChannelSwitchRow>("SELECT scope, channel, enabled FROM notification_channel_switches WHERE subscriber_id = $1")
 			.bind(subscriber_id)

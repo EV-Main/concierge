@@ -269,6 +269,10 @@ pub struct ScopeCatalog {
 	/// previous binary wrote it and its republication still reads as unchanged.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub notification_channels: Vec<NotificationChannel>,
+	/// The path of the product's own settings screen in its cabinet; empty for none, and then
+	/// left out of the JSON for the same reason. The runner holds it to its rule for links.
+	#[serde(default, skip_serializing_if = "String::is_empty")]
+	pub notification_settings_path: String,
 }
 
 impl ScopeCatalog {
@@ -472,6 +476,7 @@ mod tests {
 			approval_kinds: kinds,
 			notification_topics: topics,
 			notification_channels: Vec::new(),
+			notification_settings_path: String::new(),
 		}
 	}
 

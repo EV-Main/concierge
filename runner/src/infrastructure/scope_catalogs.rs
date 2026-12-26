@@ -51,6 +51,16 @@ pub(crate) async fn current_channels<'e>(executor: impl PgExecutor<'e>, namespac
 	Ok(catalog.map(parse).transpose()?.map(|c| c.notification_channels).unwrap_or_default())
 }
 
+/// The settings screen one namespace's catalog in force names; empty for none.
+pub(crate) async fn current_settings_path<'e>(executor: impl PgExecutor<'e>, namespace: &str) -> Result<String, DomainError> {
+	let path: Option<Option<String>> = sqlx::query_scalar("SELECT catalog ->> 'notification_settings_path' FROM scope_catalogs WHERE namespace = $1 ORDER BY version DESC LIMIT 1")
+		.bind(namespace)
+		.fetch_optional(executor)
+		.await
+		.map_err(repo_err)?;
+	Ok(path.flatten().unwrap_or_default())
+}
+
 /// The approval kinds of every namespace's catalog in force: what a scope policy's
 /// thresholds are checked against when it is installed.
 pub(crate) async fn current_kinds<'e>(executor: impl PgExecutor<'e>) -> Result<Vec<domain::scope_catalog::ApprovalKind>, DomainError> {

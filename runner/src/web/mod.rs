@@ -78,6 +78,7 @@ use webauthn_rs::{
 };
 
 use crate::{
+	notice_link::NoticeLinkBases,
 	notification::RateLimiter,
 	notification_admin::Announcer,
 	ports::{CredentialRepository, GovernanceRepository, KycCaseRepository, KycProvider, NotificationRepository, UserDirectoryRepository},
@@ -138,6 +139,7 @@ impl WebState {
 				},
 				notifications: kyc.notifications,
 				announcer: kyc.announcer,
+				notice_links: kyc.notice_links,
 				governance: kyc.governance,
 				kyc: kyc.provider,
 				support_email: kyc.support_email,
@@ -182,6 +184,8 @@ pub struct KycDeps {
 	pub notifications: Arc<dyn NotificationRepository>,
 	/// The SAME sender `NotificationAdminService` uses.
 	pub announcer: Announcer,
+	/// The SAME cabinets a notice links into: a product's settings screen is in one of them.
+	pub notice_links: Arc<NoticeLinkBases>,
 	/// The owner roster and the un-mutable mail queue, for the one verdict that needs a
 	/// human and would otherwise reach nobody.
 	pub governance: Arc<dyn GovernanceRepository>,
@@ -387,6 +391,7 @@ struct Inner {
 	kyc_starts: Flights<UserId>,
 	notifications: Arc<dyn NotificationRepository>,
 	announcer: Announcer,
+	notice_links: Arc<NoticeLinkBases>,
 	/// Reached for ONE thing: queueing the owners' alert when a verification verdict
 	/// contradicts a level an account already holds. That mail must not be switchable
 	/// off by its recipient, which is what the governance queue gives and the

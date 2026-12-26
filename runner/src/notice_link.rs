@@ -123,6 +123,26 @@ impl NoticeLinkBases {
 		Ok(stored)
 	}
 
+	/// The URL of `scope`'s own settings screen, or empty for no link. `path` comes from the
+	/// scope's stored catalog and is held to [`cabinet_path`] again here, because the row
+	/// outlives the rule it was published under.
+	///
+	/// A scope with no base gets NO link, unlike a notice: `CABINET_URL` is the page this link
+	/// is shown on, so the fallback would point at a screen that does not exist.
+	pub fn settings_url(&self, scope: &str, path: &str) -> String {
+		if path.is_empty() {
+			return String::new();
+		}
+		let Some(base) = self.base(scope) else {
+			return String::new();
+		};
+		if cabinet_path(path).is_err() {
+			tracing::warn!(scope, path, "a stored settings path is not a cabinet path; no link is shown");
+			return String::new();
+		}
+		join(base, path)
+	}
+
 	/// The URL a notice mail links to.
 	///
 	/// A stored absolute link passes through unchanged only while it is under
@@ -261,6 +281,18 @@ mod tests {
 		assert_eq!(bases.base("invest"), Some("https://invest.evinvest.ltd/cabinet"));
 		assert_eq!(bases.base("sa"), Some("https://sa.evinvest.ltd"));
 		assert_eq!(bases.base("main"), None);
+	}
+
+	#[test]
+	fn a_settings_url_stays_in_the_cabinet_of_its_own_scope() {
+		let bases = parse(&["invest=https://invest.evinvest.ltd/cabinet", "sa=https://sa.evinvest.ltd"], true).unwrap();
+		assert_eq!(bases.settings_url("sa", "/settings/notifications"), "https://sa.evinvest.ltd/settings/notifications");
+		assert_eq!(bases.settings_url("invest", "/alerts#mail"), "https://invest.evinvest.ltd/cabinet/alerts#mail");
+		assert_eq!(bases.settings_url("sa", ""), "", "the catalog names no screen");
+		assert_eq!(bases.settings_url("other", "/settings"), "", "no cabinet is configured for the scope");
+		for bad in ["https://evil.example", "//evil.example", "/\\evil.example", "@evil.example", "/../admin", "/%2e%2E/admin", "/a b"] {
+			assert_eq!(bases.settings_url("invest", bad), "", "{bad:?}");
+		}
 	}
 
 	#[test]

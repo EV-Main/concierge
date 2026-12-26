@@ -13,7 +13,8 @@ the EV identity plane. Server-side only: the client secret never reaches a brows
   `proto::NotificationTopicSpec`: `topic`, `label`, `description`, `default_subscribed`,
   and `required` with its `required_reason` — a notice members cannot switch off, at most
   3 per catalog (concierge `docs/SCOPES-AND-APPROVALS.md` §6). A catalog may also declare up
-  to 8 `notification_channels` that the party delivers itself, such as Telegram (§6.1).
+  to 8 `notification_channels` that the party delivers itself, such as Telegram, and name its own settings
+  screen by a path in its cabinet, `notification_settings_path` (§6.1).
 - **The direction's inbox** (`ScopeInboxService`): `list_scope_notifications` (an
   `InboxQuery`, 20 per page unless told otherwise), `scope_unread_count` and
   `scope_notification_settings` by concierge's `user_id`; `mark_scope_notifications_read`

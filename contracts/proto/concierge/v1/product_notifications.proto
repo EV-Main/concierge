@@ -101,6 +101,11 @@ message ProductNotifications {
   repeated ProductChannel channels = 3;
   // In the catalog's order. `required` ones are shown on and locked.
   repeated TopicSubscription topics = 4;
+  // The product's own settings screen: an absolute URL inside that scope's cabinet as THIS
+  // plane configures it (`NOTICE_LINK_BASES`) plus the catalog's notification_settings_path.
+  // Empty when the catalog names no path or this plane has no cabinet for the scope: show no
+  // link then.
+  string settings_url = 5;
 }
 
 message ProductChannel {

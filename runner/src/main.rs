@@ -499,6 +499,7 @@ async fn run(config: config::AppConfig) -> Result<()> {
 			cases: kyc_cases,
 			notifications: notification_repo.clone(),
 			announcer: announcer.clone(),
+			notice_links: notice_links.clone(),
 			governance: pg_governance,
 			provider: kyc_provider,
 			support_email: config.support_email.clone(),
@@ -580,6 +581,7 @@ async fn run(config: config::AppConfig) -> Result<()> {
 			.add_service(auth.layer(ProductNotificationServiceServer::new(concierge::product_notifications::ProductSettings::new(
 				notification_repo.clone(),
 				users.clone(),
+				notice_links.clone(),
 			))))
 			.add_service(auth.layer(NotificationAdminServiceServer::new(concierge::notification_admin::NotificationAdmin::new(
 				users.clone(),

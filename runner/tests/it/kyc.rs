@@ -538,6 +538,7 @@ async fn setup_with(provider: Option<Arc<dyn KycProvider>>) -> Option<Harness> {
 			cases: cases.clone(),
 			notifications: notifications.clone(),
 			announcer: common::announcer(&pool),
+			notice_links: common::notice_links(),
 			governance: Arc::new(PgGovernance::new(pool.clone())),
 			provider,
 			support_email: SUPPORT.to_string(),

@@ -1074,6 +1074,20 @@ channel has no account switch, so its `account_enabled` is always true. On top o
 - A withdrawn channel disappears from the offer. Its row stays and counts again when a later
   catalog declares the channel again.
 
+**A product's own settings screen.** A product may keep settings that this plane does not know
+(`sa`: rules, tiers, quiet hours). Its catalog then names the screen in
+`notification_settings_path`, and the snapshot answers `settings_url` for that product, so the
+account page can link to it. It must not become an open redirect:
+
+- The catalog holds a **path**, never a URL, by the rule of a notice link above
+  (`notice_link::cabinet_path`: one leading `/`, printable ASCII, no `.` or `..` segment, at
+  most 512 bytes). Anything else is `INVALID_ARGUMENT` at publish. `bank` names none.
+- The host comes only from this plane's `NOTICE_LINK_BASES` entry of the SAME scope. The path is
+  checked again on each read, and `settings_url` is the base plus the path.
+- `settings_url` is empty when the catalog names no path, and also when the scope has no entry.
+  There is no fallback to `CABINET_URL`: that is the page the link is shown on.
+- Deploy concierge first, as for channels: an older one drops the field without an error.
+
 A switch is a row of `notification_channel_switches` (migration 0055), and no row means
 "never touched". A person whose account is taken over by the real owner of the mailbox
 loses these rows with their other settings.
@@ -1088,7 +1102,7 @@ the client credential, exactly as `ScopeInboxService` does above.
 | `POST /auth/notifications/products/channel` | `{scope, channel, enabled}` |
 | `POST /auth/notifications/products/topic` | `{scope, topic, subscribed, email_enabled}` |
 
-Each answers the whole snapshot. Refusals: `400 unknown_scope | unknown_channel |
+Each answers the whole snapshot; `settings_url` is always there and may be `""`. Refusals: `400 unknown_scope | unknown_channel |
 unknown_topic`, `409 required_topic`.
 
 ### 6.2 An operator writes to users

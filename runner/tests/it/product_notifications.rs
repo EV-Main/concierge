@@ -61,7 +61,7 @@ impl Fx {
 		let notifications = Arc::new(PgNotifications::new(db.pool.clone()));
 		let users = Arc::new(PgUsers::new(db.pool.clone()));
 		Some(Self {
-			settings: ProductSettings::new(notifications.clone(), users.clone()),
+			settings: ProductSettings::new(notifications.clone(), users.clone(), common::notice_links()),
 			admin: NotificationAdmin::new(users.clone(), common::announcer(&db.pool)),
 			db,
 			notifications,
@@ -179,6 +179,7 @@ async fn product(pool: &PgPool) -> Product {
 			topic(product.topic("terms"), true, true),
 		],
 		notification_channels: vec![channel("telegram", false), channel("push", true)],
+		notification_settings_path: String::new(),
 	};
 	PgScopeCatalogs::new(pool.clone()).publish(&product.id, "itest", &catalog, now()).await.expect("publish");
 	product
@@ -434,6 +435,50 @@ async fn a_products_in_app_switch_hides_its_inbox_and_nothing_else() {
 	assert_eq!(summary().await.1, 4, "switching it on again brings the history back");
 }
 
+/// The account page links to a product's own settings screen, and only inside the cabinet this
+/// plane configured for that very scope, whatever a stored catalog says.
+#[tokio::test]
+async fn a_products_settings_link_leads_into_its_own_cabinet_alone() {
+	let fx = fx!();
+	let invest = Product {
+		id: "invest".into(),
+		origin: String::new(),
+	};
+	let unconfigured = product(&fx.db.pool).await;
+	let user = fx.member("settings-link", &invest).await;
+	join(&fx.db.pool, &unconfigured, user).await;
+	let mut version = now() as u64;
+	let mut publish = async |scope: &str, path: &str| {
+		version += 1;
+		let catalog = ScopeCatalog {
+			version,
+			approval_kinds: Vec::new(),
+			notification_topics: Vec::new(),
+			notification_channels: Vec::new(),
+			notification_settings_path: path.into(),
+		};
+		PgScopeCatalogs::new(fx.db.pool.clone()).publish(scope, "itest", &catalog, now()).await.expect("publish");
+	};
+	let url = async |scope: &str| {
+		let settings = fx.read(user).await;
+		settings.products.into_iter().find(|p| p.scope == scope).expect("the product is listed").settings_url
+	};
+
+	assert_eq!(url("invest").await, "", "no catalog names a screen");
+	publish("invest", "/settings/notifications").await;
+	assert_eq!(url("invest").await, "https://invest.evinvest.test/cabinet/settings/notifications");
+	let written = fx.switch(user, &invest, "email", false).await.unwrap();
+	let row = written.products.iter().find(|p| p.scope == "invest").unwrap();
+	assert_eq!(row.settings_url, "https://invest.evinvest.test/cabinet/settings/notifications", "a write answers it too");
+
+	publish(&unconfigured.id, "/settings/notifications").await;
+	assert_eq!(url(&unconfigured.id).await, "", "a scope without a configured cabinet gets no link");
+	for bad in ["https://evil.example", "//evil.example", "/../admin"] {
+		publish("invest", bad).await;
+		assert_eq!(url("invest").await, "", "{bad}: a stored path is checked again");
+	}
+}
+
 // --- the web surface ------------------------------------------------------------------------
 
 async fn signed_in(fx: &Surface, tag: &str) -> (Browser, Uuid) {
@@ -462,6 +507,7 @@ async fn the_web_routes_read_and_write_products_on_the_platforms_origin_alone() 
 		json!({ "channel": "telegram", "label": "TELEGRAM", "description": "", "enabled": false, "account_enabled": true })
 	);
 	assert_eq!(product["topics"][2]["required"], true);
+	assert_eq!(product["settings_url"], "", "the key is always there");
 
 	let channel = |scope: &str, channel: &str| json!({ "scope": scope, "channel": channel, "enabled": false });
 	let done = fx.post("/auth/notifications/products/channel", ORIGIN, channel(&mine.id, "email"), &mut browser).await;
@@ -687,6 +733,7 @@ async fn a_send_outside_its_bounds_writes_nothing() {
 		approval_kinds: Vec::new(),
 		notification_topics: vec![topic(BANK_TOPIC.into(), true, false), topic("bank:send_required".into(), true, true)],
 		notification_channels: Vec::new(),
+		notification_settings_path: String::new(),
 	};
 	PgScopeCatalogs::new(fx.db.pool.clone())
 		.publish("bank", "bridge", &bank, now())

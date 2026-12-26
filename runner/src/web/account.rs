@@ -191,7 +191,7 @@ pub async fn products(State(st): State<WebState>, jar: CookieJar, headers: Heade
 	let answer = async {
 		let user = gate(st, &caller).await?;
 		on_platform(st, &headers)?;
-		let settings = product_settings(st.notifications.as_ref(), &user)
+		let settings = product_settings(st.notifications.as_ref(), &st.notice_links, &user)
 			.await
 			.map_err(|e| internal("product notifications: not read", e))?;
 		Ok::<_, Denied>(Json(product_settings_json(&settings)))
@@ -213,7 +213,7 @@ pub async fn set_products_channel(State(st): State<WebState>, jar: CookieJar, he
 	let Signed { caller, user } = signed_in(st, &jar, &headers).await?;
 	let answer = async {
 		on_platform(st, &headers)?;
-		let settings = set_product_channel(st.notifications.as_ref(), &user, &body.scope, &body.channel, body.enabled)
+		let settings = set_product_channel(st.notifications.as_ref(), &st.notice_links, &user, &body.scope, &body.channel, body.enabled)
 			.await
 			.map_err(|e| internal("product notifications: channel not set", e))?
 			.map_err(product_refusal)?;
@@ -237,7 +237,7 @@ pub async fn set_products_topic(State(st): State<WebState>, jar: CookieJar, head
 	let Signed { caller, user } = signed_in(st, &jar, &headers).await?;
 	let answer = async {
 		on_platform(st, &headers)?;
-		let settings = set_product_topic(st.notifications.as_ref(), &user, &body.scope, &body.topic, body.subscribed, body.email_enabled)
+		let settings = set_product_topic(st.notifications.as_ref(), &st.notice_links, &user, &body.scope, &body.topic, body.subscribed, body.email_enabled)
 			.await
 			.map_err(|e| internal("product notifications: topic not set", e))?
 			.map_err(product_refusal)?;
