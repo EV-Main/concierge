@@ -249,3 +249,69 @@ describe("the host's own section", () => {
     expect(element?.querySelector('[role="switch"]')).toBeNull();
   });
 });
+
+describe("the account tab bar", () => {
+  const NAMES = ["Profile", "Security", "Connections", "Notifications"];
+  const tabs = () => [...(element?.querySelectorAll<HTMLElement>('[role="tab"]') ?? [])];
+  const tab = (name: string) => {
+    const node = tabs().find((one) => one.textContent === name);
+    if (!node) throw new Error(`no tab named ${name}`);
+    return node;
+  };
+  const selected = () => tabs().filter((one) => one.getAttribute("aria-selected") === "true").map((one) => one.textContent);
+  const tabIndexes = () => tabs().map((one) => [one.textContent, one.getAttribute("tabindex")]);
+  const onlyInTabOrder = (name: string) => NAMES.map((one) => [one, one === name ? "0" : "-1"]);
+
+  it.each([
+    ["ArrowRight", "Security", "Connections"],
+    ["ArrowLeft", "Connections", "Security"],
+    ["ArrowRight", "Notifications", "Profile"],
+    ["ArrowLeft", "Profile", "Notifications"],
+    ["Home", "Connections", "Profile"],
+    ["End", "Security", "Notifications"],
+  ])("moves the focus on %s from %s to %s and selects nothing", async (key, from, to) => {
+    mount();
+    await shown();
+    act(() => tab(from).focus());
+
+    act(() => {
+      tab(from).dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    });
+
+    expect(document.activeElement).toBe(tab(to));
+    expect(selected()).toEqual(["Notifications"]);
+    expect(tabIndexes()).toEqual(onlyInTabOrder("Notifications"));
+  });
+
+  it.each(NAMES)("puts only the active tab, %s, in the Tab order", async (name) => {
+    mount();
+    await shown();
+
+    act(() => element?.setAttribute("data-section", name.toLowerCase()));
+
+    expect(tabIndexes()).toEqual(onlyInTabOrder(name));
+  });
+});
+
+describe("the card that leads to the platform from a scope's host", () => {
+  const LINK = 'a[href="https://evinvest.test/account?section=notifications"]';
+  const panel = () => found('[role="tabpanel"]:not([hidden])').textContent;
+
+  it("is about the platform's notifications under a host's own section", async () => {
+    mount({ "data-origin": "https://evinvest.test", "data-product-scope": "sa" });
+
+    await until(() => found(LINK));
+
+    expect(panel()).toBe(
+      "Platform notificationsThe switches for your whole account and the notifications of the platform itself are managed on evinvest.ltd.Open on evinvest.ltd",
+    );
+  });
+
+  it("speaks for all notifications when the host fills no section", async () => {
+    mount({ "data-origin": "https://evinvest.test" });
+
+    await until(() => found(LINK));
+
+    expect(panel()).toBe("NotificationsThese settings are managed on evinvest.ltd, where your account lives.Open on evinvest.ltd");
+  });
+});

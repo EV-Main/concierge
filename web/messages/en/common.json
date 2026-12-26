@@ -226,6 +226,8 @@
   "notif.inApp": "In the app",
   "notif.inAppSub": "On by default. Turn this off and notifications stop appearing in your cabinet.",
   "notif.platform": "Platform",
+  "notif.platformOnly": "Platform notifications",
+  "notif.platformOnlySub": "The switches for your whole account and the notifications of the platform itself are managed on evinvest.ltd.",
   "notif.product.deliverySub": "Where notifications from {product} reach you.",
   "notif.product.inAppSub": "Shown in your list of notifications.",
   "notif.product.loadFailed": "The settings of your products could not be loaded.",

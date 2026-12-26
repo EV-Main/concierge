@@ -907,6 +907,14 @@
     "en": "Platform",
     "t": "Nền tảng"
   },
+  "notif.platformOnly": {
+    "en": "Platform notifications",
+    "t": "Thông báo của nền tảng"
+  },
+  "notif.platformOnlySub": {
+    "en": "The switches for your whole account and the notifications of the platform itself are managed on evinvest.ltd.",
+    "t": "Các công tắc cho toàn bộ tài khoản và thông báo của chính nền tảng được quản lý trên evinvest.ltd."
+  },
   "notif.product.deliverySub": {
     "en": "Where notifications from {product} reach you.",
     "t": "Nơi bạn nhận thông báo từ {product}."

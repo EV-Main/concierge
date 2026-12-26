@@ -45,6 +45,8 @@ writes its topics and channels (`ScopeInboxService`, `ScopeChannelService`), and
 renders them itself. With `data-product-scope` on the account element the host does it
 inside the tab: `ev:product-section` hands it an empty node, shown first
 (`views/account/ui/host-product-section.tsx`; the host's side is in `../sdk/README.md`).
+Under it stays the card that leads to `evinvest.ltd`, named "Platform notifications" there:
+the account-wide switches win over the product's, and the host cannot change them.
 
 Sign-out on a scope host (the account page's Security tab, the chip in host mode) first
 fires `signout` for the host to end its own session, then navigates to
@@ -192,6 +194,11 @@ brings it. For a host without one, each sheet opens with a small reset of the el
 nodes, which any rule of the host overrides. Hosts declare
 `@layer reamfe, …` first, as the `@evinvest/mfe` README asks. Overlays (the sign-in
 dialog) portal into the element, so mount it outside any transformed ancestor.
+
+**Mount the elements on the platform's dark background.** Text outside the cards (the
+section headings, the "More settings" link) takes the kit's light ink and has no background
+of its own. Its contrast is about 14.9:1 on the dark hosts and 1.31:1, unreadable, on a
+white page without the theme.
 
 ## Build
 

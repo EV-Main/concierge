@@ -1,6 +1,6 @@
 import { useT } from "@evinvest/i18n/react";
 import { SIGNED_IN_EVENT } from "@evinvest/mfe";
-import { Skeleton, Tabs, TabsContent, TabsList, TabsTrigger } from "@evinvest/uikit";
+import { Skeleton, Tabs, TabsContent } from "@evinvest/uikit";
 import { useEffect } from "react";
 
 import { ProfileCard } from "../../../features/account-profile";
@@ -10,6 +10,7 @@ import { offerLinkToHost } from "../../../shared/element/offer-link";
 import { useSession } from "../../../shared/model/use-session";
 import { ConnectionsTab } from "./connections-tab";
 import { NotificationsTab } from "./notifications-tab";
+import { SectionTabs } from "./section-tabs";
 import { SecurityTab } from "./security-tab";
 
 const SECTIONS: readonly AccountSection[] = ["profile", "security", "connections", "notifications"];
@@ -54,13 +55,7 @@ export function AccountView({ section, onSection, productScope }: AccountViewPro
   return (
     <div className="flex w-full min-w-0 flex-col gap-4" onClick={(e) => offerLinkToHost(e, host)}>
       <Tabs value={section} onValueChange={(v) => onSection(sectionOf(v))}>
-        <TabsList>
-          {SECTIONS.map((s) => (
-            <TabsTrigger key={s} value={s}>
-              {labels[s]}
-            </TabsTrigger>
-          ))}
-        </TabsList>
+        <SectionTabs sections={SECTIONS} active={section} labels={labels} title={t("ui.account", "Account")} />
         <TabsContent value="profile">
           <ProfileCard user={session.user} />
         </TabsContent>
