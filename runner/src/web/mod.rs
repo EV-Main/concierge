@@ -79,6 +79,7 @@ use webauthn_rs::{
 
 use crate::{
 	notification::RateLimiter,
+	notification_admin::Announcer,
 	ports::{CredentialRepository, GovernanceRepository, KycCaseRepository, KycProvider, NotificationRepository, UserDirectoryRepository},
 	relying_party::RelyingParties,
 	web::{allowlist::SignInAllowlist, passkey::Ceremonies},
@@ -136,6 +137,7 @@ impl WebState {
 					None => Flights::local("kyc", KYC_START_WAIT),
 				},
 				notifications: kyc.notifications,
+				announcer: kyc.announcer,
 				governance: kyc.governance,
 				kyc: kyc.provider,
 				support_email: kyc.support_email,
@@ -178,6 +180,8 @@ pub struct KycDeps {
 	pub users: Arc<dyn UserDirectoryRepository>,
 	pub cases: Arc<dyn KycCaseRepository>,
 	pub notifications: Arc<dyn NotificationRepository>,
+	/// The SAME sender `NotificationAdminService` uses.
+	pub announcer: Announcer,
 	/// The owner roster and the un-mutable mail queue, for the one verdict that needs a
 	/// human and would otherwise reach nobody.
 	pub governance: Arc<dyn GovernanceRepository>,
@@ -282,6 +286,10 @@ pub fn router(state: WebState) -> Router {
 		.route("/auth/notifications/settings", get(account::notification_settings))
 		.route("/auth/notifications/settings/channel", post(account::set_channel))
 		.route("/auth/notifications/settings/topic", post(account::set_topic))
+		.route("/auth/notifications/products", get(account::products))
+		.route("/auth/notifications/products/channel", post(account::set_products_channel))
+		.route("/auth/notifications/products/topic", post(account::set_products_topic))
+		.route("/auth/notifications/send", post(account::send))
 		// The links every topic mail carries: a page with a button on GET, the change on
 		// POST — and, for unsubscribe, RFC 8058's one-click POST. Authorised by the token
 		// alone, so no session, no CSRF, no CORS (`web::notifications`).
@@ -378,6 +386,7 @@ struct Inner {
 	/// what stops two simultaneous starts from both passing it (#56).
 	kyc_starts: Flights<UserId>,
 	notifications: Arc<dyn NotificationRepository>,
+	announcer: Announcer,
 	/// Reached for ONE thing: queueing the owners' alert when a verification verdict
 	/// contradicts a level an account already holds. That mail must not be switchable
 	/// off by its recipient, which is what the governance queue gives and the

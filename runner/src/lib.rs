@@ -55,6 +55,7 @@ pub mod infrastructure;
 pub mod log;
 pub mod notice_link;
 pub mod notification;
+pub mod notification_admin;
 pub mod platform;
 pub mod ports;
 pub mod product_notifications;

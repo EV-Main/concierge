@@ -15,6 +15,10 @@
 //! its cookies, as a sign-out does, on a read and a mutation alike: the session has
 //! nothing left to answer (`sign_in::gate`, shared with every signed-in mutation).
 //!
+//! The per-product settings and the operator's send (`/auth/notifications/products*`,
+//! `/auth/notifications/send`) answer on `PUBLIC_ORIGIN` alone: they name a scope in the
+//! request, so a scope's host asking would reach past its own ([`on_platform`]).
+//!
 //! Every answer is JSON, the refusals `{"error":"<code>"}` as on the sign-in routes.
 
 use axum::{
@@ -29,12 +33,16 @@ use domain::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tonic::Code;
 
 use crate::{
+	infrastructure::users::Audit,
 	notification::{InboxView, TopicChangeRefusal, check_topic_change, settings_json, settings_of, subscriber_of},
+	notification_admin::{Audience, Draft, SendRefusal},
+	product_notifications::{ProductRefusal, product_settings, product_settings_json, set_product_channel, set_product_topic},
 	web::{
 		WebState,
-		routes::{Caller, session_user},
+		routes::{Caller, ClientIp, session_user},
 		sign_in::{Answered, Body, Denied, Refusal, Signed, end_session, gate, internal, signed_in},
 	},
 };
@@ -173,6 +181,165 @@ pub async fn set_topic(State(st): State<WebState>, Query(query): Query<ViewQuery
 	}
 	.await;
 	Ok((caller.refreshed(st, jar), answer))
+}
+
+/// `GET /auth/notifications/products` — the settings of every scope the account is an active
+/// member of. Written nowhere, as [`notification_settings`].
+pub async fn products(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap) -> Read {
+	let st = &st.inner;
+	let caller = reader(st, &jar).await?;
+	let answer = async {
+		let user = gate(st, &caller).await?;
+		on_platform(st, &headers)?;
+		let settings = product_settings(st.notifications.as_ref(), &user)
+			.await
+			.map_err(|e| internal("product notifications: not read", e))?;
+		Ok::<_, Denied>(Json(product_settings_json(&settings)))
+	}
+	.await;
+	read_answer(st, jar, caller, answer).await
+}
+
+#[derive(Deserialize)]
+pub struct ProductChannelChange {
+	scope: String,
+	channel: String,
+	enabled: bool,
+}
+
+/// `POST /auth/notifications/products/channel` — answers the whole snapshot.
+pub async fn set_products_channel(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap, Body(body): Body<ProductChannelChange>) -> Answered {
+	let st = &st.inner;
+	let Signed { caller, user } = signed_in(st, &jar, &headers).await?;
+	let answer = async {
+		on_platform(st, &headers)?;
+		let settings = set_product_channel(st.notifications.as_ref(), &user, &body.scope, &body.channel, body.enabled)
+			.await
+			.map_err(|e| internal("product notifications: channel not set", e))?
+			.map_err(product_refusal)?;
+		Ok(Json(product_settings_json(&settings)))
+	}
+	.await;
+	Ok((caller.refreshed(st, jar), answer))
+}
+
+#[derive(Deserialize)]
+pub struct ProductTopicChange {
+	scope: String,
+	topic: String,
+	subscribed: bool,
+	email_enabled: bool,
+}
+
+/// `POST /auth/notifications/products/topic` — answers the whole snapshot.
+pub async fn set_products_topic(State(st): State<WebState>, jar: CookieJar, headers: HeaderMap, Body(body): Body<ProductTopicChange>) -> Answered {
+	let st = &st.inner;
+	let Signed { caller, user } = signed_in(st, &jar, &headers).await?;
+	let answer = async {
+		on_platform(st, &headers)?;
+		let settings = set_product_topic(st.notifications.as_ref(), &user, &body.scope, &body.topic, body.subscribed, body.email_enabled)
+			.await
+			.map_err(|e| internal("product notifications: topic not set", e))?
+			.map_err(product_refusal)?;
+		Ok(Json(product_settings_json(&settings)))
+	}
+	.await;
+	Ok((caller.refreshed(st, jar), answer))
+}
+
+/// Exactly one of `user_ids` and `scope`; both or neither is `invalid_audience`.
+#[derive(Deserialize)]
+pub struct SendBody {
+	user_ids: Option<Vec<String>>,
+	scope: Option<String>,
+	topic: String,
+	title: String,
+	#[serde(default)]
+	body: String,
+	#[serde(default)]
+	link: String,
+	#[serde(default)]
+	link_scope: String,
+	idempotency_key: String,
+}
+
+/// `POST /auth/notifications/send` — an operator writes to users
+/// ([`crate::notification_admin`]). The PERSISTED seat decides, as for the summary inbox.
+pub async fn send(State(st): State<WebState>, jar: CookieJar, ClientIp(client_ip): ClientIp, headers: HeaderMap, Body(body): Body<SendBody>) -> Answered {
+	let st = &st.inner;
+	let Signed { caller, user } = signed_in(st, &jar, &headers).await?;
+	let answer = async {
+		on_platform(st, &headers)?;
+		if !user.role().may(NotificationPermission::Send) {
+			return Err(Refusal::new(StatusCode::FORBIDDEN, "forbidden"));
+		}
+		let audit = Audit {
+			client_ip,
+			user_agent: headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned(),
+		};
+		let draft = Draft {
+			audience: match (body.user_ids, body.scope) {
+				(Some(ids), None) => Some(Audience::Users(ids)),
+				(None, Some(scope)) => Some(Audience::Scope(scope)),
+				_ => None,
+			},
+			topic: body.topic,
+			title: body.title,
+			body: body.body,
+			link: body.link,
+			link_scope: body.link_scope,
+			idempotency_key: body.idempotency_key,
+		};
+		let sent = st
+			.announcer
+			.send(user.id().raw(), audit, draft)
+			.await
+			.map_err(|e| internal("operator notification: not sent", e))?
+			.map_err(|refusal| send_refusal(&refusal))?;
+		if sent.receipt.email > 0 && !sent.replayed {
+			st.mail_wake.notify_one();
+		}
+		Ok(Json(json!({
+			"send_id": sent.receipt.id.to_string(),
+			"replayed": sent.replayed,
+			"recipients": sent.receipt.recipients,
+			"delivered": sent.receipt.delivered,
+			"in_app": sent.receipt.in_app,
+			"email": sent.receipt.email,
+			"suppressed": sent.receipt.suppressed,
+			"ineligible": sent.receipt.ineligible,
+		})))
+	}
+	.await;
+	Ok((caller.refreshed(st, jar), answer))
+}
+
+fn product_refusal(refusal: ProductRefusal) -> Refusal {
+	match refusal {
+		ProductRefusal::UnknownScope => Refusal::new(StatusCode::BAD_REQUEST, "unknown_scope"),
+		ProductRefusal::UnknownChannel => Refusal::new(StatusCode::BAD_REQUEST, "unknown_channel"),
+		ProductRefusal::UnknownTopic => Refusal::new(StatusCode::BAD_REQUEST, "unknown_topic"),
+		ProductRefusal::RequiredTopic => Refusal::new(StatusCode::CONFLICT, "required_topic"),
+	}
+}
+
+fn send_refusal(refusal: &SendRefusal) -> Refusal {
+	let status = match refusal.grpc_code() {
+		Code::NotFound => StatusCode::NOT_FOUND,
+		Code::FailedPrecondition | Code::AlreadyExists => StatusCode::CONFLICT,
+		Code::ResourceExhausted => StatusCode::TOO_MANY_REQUESTS,
+		_ => StatusCode::BAD_REQUEST,
+	};
+	Refusal::new(status, refusal.code())
+}
+
+/// Refuse a request from any page but this origin's own.
+fn on_platform(st: &super::Inner, headers: &HeaderMap) -> Result<(), Refusal> {
+	match headers.get(header::ORIGIN) {
+		None => Ok(()),
+		Some(origin) if origin.as_bytes() == st.public_origin.as_bytes() => Ok(()),
+		Some(_) => Err(Refusal::new(StatusCode::FORBIDDEN, "origin_not_allowed")),
+	}
 }
 
 /// A read's answer and the cookies that go with it: rotated, or — when the gate found the

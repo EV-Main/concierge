@@ -88,6 +88,15 @@ pub fn google_as(subject: &str, email: &str, verified: bool) -> domain::auth::Pr
 	}
 }
 
+/// The operator's sender, with room for far more mail than a test queues.
+pub fn announcer(pool: &sqlx::PgPool) -> concierge::notification_admin::Announcer {
+	concierge::notification_admin::Announcer::new(
+		Arc::new(concierge::infrastructure::notification_sends::PgNotificationSends::new(pool.clone())),
+		Arc::new(concierge::notice_link::NoticeLinkBases::cabinet_only("https://evinvest.test/cabinet")),
+		1500,
+	)
+}
+
 /// The sign-in half of a web state that answers no credential request: the Turnstile it
 /// names refuses every connection.
 pub fn inert_sign_in(pool: &sqlx::PgPool) -> concierge::web::SignInDeps {

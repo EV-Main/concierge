@@ -190,6 +190,7 @@ async fn setup() -> Option<Fx> {
 			users: users.clone(),
 			cases: Arc::new(PgKycCases::new(pool.clone())),
 			notifications: Arc::new(PgNotifications::new(pool.clone())),
+			announcer: common::announcer(&pool),
 			governance: Arc::new(PgGovernance::new(pool.clone())),
 			provider: None,
 			support_email: "support@evinvest.test".into(),

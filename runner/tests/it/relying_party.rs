@@ -636,6 +636,7 @@ async fn router(fx: &Fx) -> Router {
 			users: fx.users.clone(),
 			cases: Arc::new(PgKycCases::new(fx.db.pool.clone())),
 			notifications: Arc::new(PgNotifications::new(fx.db.pool.clone())),
+			announcer: common::announcer(&fx.db.pool),
 			governance: Arc::new(PgGovernance::new(fx.db.pool.clone())),
 			provider: None,
 			support_email: "support@evinvest.test".into(),
