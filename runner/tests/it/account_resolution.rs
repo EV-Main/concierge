@@ -67,6 +67,11 @@ impl Fx {
 			.execute(&self.db.pool)
 			.await
 			.unwrap();
+		sqlx::query("INSERT INTO notification_channel_switches (subscriber_id, scope, channel, enabled) VALUES ($1, 'invest', 'in_app', FALSE)")
+			.bind(subscriber)
+			.execute(&self.db.pool)
+			.await
+			.unwrap();
 	}
 
 	async fn has_password(&self, id: UserId) -> bool {
@@ -227,6 +232,8 @@ async fn proving_a_mailbox_takes_over_an_unverified_password_registration() {
 		.await
 		.unwrap();
 	assert_eq!(topics, 0);
+	let switches: i64 = sqlx::query_scalar("SELECT count(*) FROM notification_channel_switches").fetch_one(&fx.db.pool).await.unwrap();
+	assert_eq!(switches, 0, "a squatter who switched a product off does not silence it for the owner");
 }
 
 #[tokio::test]

@@ -23,6 +23,7 @@ mod notifications_edge;
 mod oauth_sign_in;
 mod people_approvals;
 mod platform;
+mod product_notifications;
 mod reauth;
 mod relying_party;
 mod scope_events;
