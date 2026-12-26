@@ -39,7 +39,7 @@ use std::{
 use domain::{
 	authz::Notifications as NotificationPermission,
 	error::DomainError,
-	scope_catalog::{NotificationTopic, TopicDelivery},
+	scope_catalog::{IN_APP_CHANNEL, NotificationTopic, TopicDelivery},
 	users::{Email, User},
 };
 use evconcierge_auth::{Claims, claims_of};
@@ -88,6 +88,16 @@ pub const TOPICS: &[Topic] = &[
 /// request field: banking builds these request messages with struct literals, so a new
 /// field would break its build at the next pin bump (`docs/SCOPES-AND-APPROVALS.md` §1).
 pub const INBOX_VIEW_HEADER: &str = "x-ev-inbox-view";
+
+/// The product a topic belongs to — its scope, whose id is its namespace. `None` for this
+/// plane's own topics and the money plane's, which belong to the platform: a scope whose
+/// namespace shares a built-in topic's prefix must not switch that topic.
+pub fn product_of(key: &str) -> Option<&str> {
+	if topic(key).is_some() {
+		return None;
+	}
+	key.split_once(':').map(|(namespace, _)| namespace).filter(|namespace| *namespace != BANK_NAMESPACE)
+}
 
 /// The refusal text of [`TopicChangeRefusal::Required`] on gRPC (`FAILED_PRECONDITION`).
 /// The prefix is the stable part a client matches on, as `reauth_required: …` is.
@@ -550,16 +560,25 @@ pub fn settings_json(settings: &NotificationSettings) -> serde_json::Value {
 		"email_enabled": settings.email_enabled,
 		"email": settings.email,
 		"email_verified": settings.email_verified,
-		"topics": settings.topics.iter().map(|t| serde_json::json!({
-			"topic": t.topic,
-			"label": t.label,
-			"description": t.description,
-			"subscribed": t.subscribed,
-			"email_enabled": t.email_enabled,
-			"required": t.required,
-			"required_reason": t.required_reason,
-		})).collect::<Vec<_>>(),
+		"topics": topics_json(&settings.topics),
 	})
+}
+
+pub(crate) fn topics_json(topics: &[TopicSubscription]) -> Vec<serde_json::Value> {
+	topics
+		.iter()
+		.map(|t| {
+			serde_json::json!({
+				"topic": t.topic,
+				"label": t.label,
+				"description": t.description,
+				"subscribed": t.subscribed,
+				"email_enabled": t.email_enabled,
+				"required": t.required,
+				"required_reason": t.required_reason,
+			})
+		})
+		.collect()
 }
 
 /// Where an emit lands once the caller has been settled: the key it is stored under and
@@ -701,7 +720,7 @@ pub(crate) async fn inbox_page(
 	})
 }
 
-/// Unread within `view`; only the required topics' while the in-app channel is off.
+/// Unread within `view`; only the required topics' where an in-app switch is off.
 pub(crate) async fn inbox_unread(notifications: &dyn NotificationRepository, sub: &SubscriberRow, view: &InboxView) -> Result<u32, Status> {
 	let Some(within) = readable(notifications, sub, view).await? else {
 		return Ok(0);
@@ -709,14 +728,30 @@ pub(crate) async fn inbox_unread(notifications: &dyn NotificationRepository, sub
 	Ok(notifications.unread_count(sub.id, &within).await.map_err(domain_to_status)? as u32)
 }
 
-/// What an inbox read of `view` shows `sub`. The in-app switch hides the inbox — all but
-/// the required topics within it, by the catalogs in force: the switch silences news, not
-/// a notice the member cannot switch off. `None` when nothing is left to show.
+/// What an inbox read of `view` shows `sub`. The account's in-app switch hides the inbox,
+/// a product's hides that product's part of it — all but the required topics, by the
+/// catalogs in force: a switch silences news, not a notice the member cannot switch off.
+/// `None` when nothing is left to show.
 async fn readable(notifications: &dyn NotificationRepository, sub: &SubscriberRow, view: &InboxView) -> Result<Option<InboxTopics>, Status> {
-	if sub.in_app_enabled {
+	let muted: Vec<String> = match view {
+		InboxView::Scope { .. } | InboxView::All if sub.in_app_enabled => notifications
+			.channel_switches(sub.id)
+			.await
+			.map_err(domain_to_status)?
+			.into_iter()
+			.filter(|s| s.channel == IN_APP_CHANNEL && !s.enabled)
+			.map(|s| s.scope)
+			.collect(),
+		_ => Vec::new(),
+	};
+	let part_muted = match view {
+		InboxView::Scope { namespace } => muted.contains(namespace),
+		_ => !muted.is_empty(),
+	};
+	if sub.in_app_enabled && !part_muted {
 		return Ok(Some(view.topics()));
 	}
-	let keys: Vec<String> = notifications
+	let mut keys: Vec<String> = notifications
 		.scope_topics()
 		.await
 		.map_err(domain_to_status)?
@@ -724,6 +759,11 @@ async fn readable(notifications: &dyn NotificationRepository, sub: &SubscriberRo
 		.filter(|t| t.required && view.shows(&t.topic))
 		.map(|t| t.topic)
 		.collect();
+	if sub.in_app_enabled && *view == InboxView::All {
+		// A built-in topic is no product's, whatever namespace its key happens to share.
+		keys.extend(TOPICS.iter().map(|t| t.key.to_owned()));
+		return Ok(Some(InboxTopics::AllBut { namespaces: muted, keys }));
+	}
 	Ok((!keys.is_empty()).then_some(InboxTopics::Within {
 		keys,
 		namespaces: Vec::new(),
@@ -732,7 +772,7 @@ async fn readable(notifications: &dyn NotificationRepository, sub: &SubscriberRo
 }
 
 /// Marks `ids` (or everything unread with `all`) within `view` only.
-pub(crate) async fn inbox_mark_read(notifications: &dyn NotificationRepository, subscriber_id: Uuid, view: &InboxView, ids: &[String], all: bool) -> Result<MarkReadResponse, Status> {
+pub(crate) async fn inbox_mark_read(notifications: &dyn NotificationRepository, sub: &SubscriberRow, view: &InboxView, ids: &[String], all: bool) -> Result<MarkReadResponse, Status> {
 	if ids.len() > MAX_MARK_IDS {
 		return Err(Status::invalid_argument(format!("at most {MAX_MARK_IDS} ids per call")));
 	}
@@ -743,9 +783,10 @@ pub(crate) async fn inbox_mark_read(notifications: &dyn NotificationRepository, 
 	if !all && ids.is_empty() {
 		return Err(Status::invalid_argument("provide notification ids or set all"));
 	}
-	let within = view.topics();
-	let marked = notifications.mark_read(subscriber_id, &ids, all, &within).await.map_err(domain_to_status)? as u32;
-	let unread_count = notifications.unread_count(subscriber_id, &within).await.map_err(domain_to_status)? as u32;
+	let marked = notifications.mark_read(sub.id, &ids, all, &view.topics()).await.map_err(domain_to_status)? as u32;
+	// The count a badge shows, so it must be the one `GetUnreadCount` answers: without what
+	// a switch hides.
+	let unread_count = inbox_unread(notifications, sub, view).await?;
 	Ok(MarkReadResponse { marked, unread_count })
 }
 
@@ -793,7 +834,7 @@ impl NotificationService for Notifications {
 		let view = self.view(&request).await?;
 		let sub = self.caller(&request).await?;
 		let req = request.get_ref();
-		Ok(Response::new(inbox_mark_read(self.notifications.as_ref(), sub.id, &view, &req.ids, req.all).await?))
+		Ok(Response::new(inbox_mark_read(self.notifications.as_ref(), &sub, &view, &req.ids, req.all).await?))
 	}
 
 	async fn get_notification_settings(&self, request: Request<GetNotificationSettingsRequest>) -> Result<Response<NotificationSettings>, Status> {
@@ -885,6 +926,14 @@ mod tests {
 			assert_eq!(TOPICS.iter().filter(|o| o.key == t.key).count(), 1, "duplicate topic key {}", t.key);
 		}
 		assert!(topic("fund:does-not-exist").is_none(), "the catalogue is closed — unknown topics are rejected, not created");
+	}
+
+	#[test]
+	fn a_topic_belongs_to_its_scope_and_the_platforms_own_to_none() {
+		assert_eq!(product_of("invest:news"), Some("invest"));
+		for platform in ["account:verification", "account:money-movement", "bank:payments", "bare"] {
+			assert_eq!(product_of(platform), None, "{platform}");
+		}
 	}
 
 	#[test]

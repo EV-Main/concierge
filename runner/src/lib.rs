@@ -57,6 +57,7 @@ pub mod notice_link;
 pub mod notification;
 pub mod platform;
 pub mod ports;
+pub mod product_notifications;
 pub mod relying_party;
 pub mod scope_catalog;
 pub mod scope_events;

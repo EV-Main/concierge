@@ -22,11 +22,17 @@
 //! sqlx feature set narrow (no `time`/`chrono` decode path).
 
 use async_trait::async_trait;
-use domain::{error::DomainError, scope_catalog::TopicDelivery};
+use domain::{
+	error::DomainError,
+	scope_catalog::{EMAIL_CHANNEL, IN_APP_CHANNEL, NotificationChannel, TopicDelivery},
+};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
-use crate::ports::{GovernanceMailQueued, InboxTopics, NotificationDispatchRepository, NotificationRepository};
+use crate::{
+	notification::product_of,
+	ports::{GovernanceMailQueued, InboxTopics, NotificationDispatchRepository, NotificationRepository},
+};
 
 /// The payload fields that arm a decision: the approval link and the code typed into
 /// it. Every kind that ever carried a secret carried it under these two names, so a parked
@@ -64,6 +70,21 @@ pub struct SubscriptionRow {
 	pub subscribed: bool,
 	/// The per-topic mail copy; meaningful only while `subscribed`.
 	pub email_enabled: bool,
+}
+
+/// A scope as the settings screen names it.
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
+pub struct ProductRow {
+	pub scope: String,
+	pub display_name: String,
+}
+
+/// A subscriber's switch for one channel of one product, once touched.
+#[derive(Clone, sqlx::FromRow)]
+pub struct ChannelSwitchRow {
+	pub scope: String,
+	pub channel: String,
+	pub enabled: bool,
 }
 
 /// One inbox entry.
@@ -119,14 +140,16 @@ pub struct DeliveryJob {
 fn inbox_topics(within: &InboxTopics) -> (bool, &[String], &[String], &[String]) {
 	match within {
 		InboxTopics::Every => (true, &[], &[], &[]),
+		InboxTopics::AllBut { namespaces, keys } => (true, keys, namespaces, &[]),
 		InboxTopics::Within { keys, namespaces, except } => (false, keys, namespaces, except),
 	}
 }
 
-/// The predicate over `topic` for binds `$n`…`$n+3` in [`inbox_topics`]'s order.
+/// The predicate over `topic` for binds `$n`…`$n+3` in [`inbox_topics`]'s order. The first
+/// bind says which way the namespaces count: shut out of everything, or alone let in.
 fn inbox_topics_sql(n: usize) -> String {
 	format!(
-		"(${n} OR ((topic = ANY(${k}) OR (strpos(topic, ':') > 0 AND split_part(topic, ':', 1) = ANY(${ns}))) AND NOT topic = ANY(${ex})))",
+		"((topic = ANY(${k}) OR ${n} <> (strpos(topic, ':') > 0 AND split_part(topic, ':', 1) = ANY(${ns}))) AND NOT topic = ANY(${ex}))",
 		k = n + 1,
 		ns = n + 2,
 		ex = n + 3
@@ -225,123 +248,21 @@ impl NotificationRepository for PgNotifications {
 		delivery: TopicDelivery,
 	) -> Result<EmitOutcome, DomainError> {
 		let mut tx = self.pool.begin().await.map_err(repo_err)?;
-		let required = delivery == TopicDelivery::Required;
-
-		let found = if required {
-			// A required notice goes to the address the account holds NOW: the subscriber
-			// row copies it only when something touches the row, and a legal notice must not
-			// go to an address the member has since replaced.
-			None
-		} else {
-			sqlx::query_as::<_, SubscriberRow>(
-				"SELECT id, user_id, email, email_verified, in_app_enabled, email_enabled, \
-				        (confirmed_at IS NOT NULL) AS confirmed, unsubscribe_token \
-				 FROM notification_subscribers WHERE user_id = $1",
-			)
-			.bind(user_id)
-			.fetch_optional(&mut *tx)
-			.await
-			.map_err(repo_err)?
+		let emission = Emission {
+			user_id,
+			topic,
+			kind,
+			title,
+			body,
+			link,
+			dedupe_key,
+			occurred_at,
+			delivery,
+			untouched: Untouched::Skipped,
 		};
-		let sub = match found {
-			Some(sub) => sub,
-			// Never touched their notification settings ⇒ no subscriber row ⇒ nothing to
-			// deliver. Not an error: emitters fire for every user, not just followers.
-			None if delivery == TopicDelivery::OptIn => return Ok(EmitOutcome::default()),
-			// A default or required topic reaches them anyway; the row is made (or brought
-			// up to date) as `record` does it.
-			None => {
-				let account: Option<(Option<String>, bool)> = sqlx::query_as("SELECT email, email_verified FROM users WHERE id = $1")
-					.bind(user_id)
-					.fetch_optional(&mut *tx)
-					.await
-					.map_err(repo_err)?;
-				let Some((email, verified)) = account else {
-					return Ok(EmitOutcome::default());
-				};
-				upsert_subscriber(&mut tx, user_id, email.as_deref().unwrap_or_default(), verified).await?
-			}
-		};
-
-		let topic_email = if required {
-			// No subscription or opt-out row is read: they stay as the member left them, and
-			// count again if a later catalog makes the topic ordinary.
-			true
-		} else {
-			let (followed_email, opted_out): (Option<bool>, bool) = sqlx::query_as(
-				"SELECT (SELECT email_enabled FROM notification_subscriptions WHERE subscriber_id = $1 AND topic = $2), \
-				        EXISTS (SELECT 1 FROM notification_topic_optouts WHERE subscriber_id = $1 AND topic = $2)",
-			)
-			.bind(sub.id)
-			.bind(topic)
-			.fetch_one(&mut *tx)
-			.await
-			.map_err(repo_err)?;
-			match followed_email {
-				Some(email_enabled) => email_enabled,
-				// Followed by default, with its mail copy on as a fresh follow has it.
-				None if delivery == TopicDelivery::ByDefault && !opted_out => true,
-				None => {
-					tx.commit().await.map_err(repo_err)?;
-					return Ok(EmitOutcome::default());
-				}
-			}
-		};
-
-		// The durable record is written regardless of channel state — see the module
-		// header. `DO NOTHING` is what makes a retried emit idempotent.
-		let inserted = sqlx::query(
-			"INSERT INTO notifications (subscriber_id, topic, kind, title, body, link, dedupe_key, occurred_at) \
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (subscriber_id, dedupe_key) DO NOTHING RETURNING id",
-		)
-		.bind(sub.id)
-		.bind(topic)
-		.bind(kind)
-		.bind(title)
-		.bind(body)
-		.bind(link)
-		.bind(dedupe_key)
-		.bind(occurred_at)
-		.fetch_optional(&mut *tx)
-		.await
-		.map_err(repo_err)?;
-
-		let Some(row) = inserted else {
-			tx.commit().await.map_err(repo_err)?;
-			return Ok(EmitOutcome {
-				deduped: true,
-				..Default::default()
-			});
-		};
-		let notification_id: Uuid = row.try_get("id").map_err(repo_err)?;
-
-		// A required notice is read whatever the in-app switch says (`notification::readable`),
-		// and mailed whatever the email switch says — the money plane's fee notice reaches
-		// the mailbox on the same terms. What still has to hold for any mail: a confirmed
-		// opt-in and an address we are actually allowed to mail.
-		let in_app = sub.in_app_enabled || required;
-		let email = (sub.email_enabled || required) && topic_email && sub.confirmed && sub.email_verified && !sub.email.is_empty();
-
-		if email {
-			sqlx::query(
-				"INSERT INTO notification_deliveries (notification_id, subscriber_id, kind, recipient) \
-				 VALUES ($1, $2, 'notification', $3)",
-			)
-			.bind(notification_id)
-			.bind(sub.id)
-			.bind(&sub.email)
-			.execute(&mut *tx)
-			.await
-			.map_err(repo_err)?;
-		}
-
+		let outcome = deliver(&mut tx, &emission).await?;
 		tx.commit().await.map_err(repo_err)?;
-		Ok(EmitOutcome {
-			notification_id: Some(notification_id),
-			in_app,
-			email,
-			deduped: false,
-		})
+		Ok(outcome)
 	}
 
 	async fn record(
@@ -575,6 +496,45 @@ impl NotificationRepository for PgNotifications {
 	async fn scope_topics(&self) -> Result<Vec<domain::scope_catalog::NotificationTopic>, DomainError> {
 		super::scope_catalogs::current_topics(&self.pool).await
 	}
+
+	async fn products_of(&self, user_id: Uuid) -> Result<Vec<ProductRow>, DomainError> {
+		sqlx::query_as::<_, ProductRow>(
+			"SELECT t.id AS scope, t.display_name FROM scope_members m \
+			 JOIN users u ON u.id = m.user_id JOIN tenants t ON t.id = m.scope \
+			 WHERE m.user_id = $1 AND u.status = 'active' AND t.state <> 'closed' ORDER BY t.id",
+		)
+		.bind(user_id)
+		.fetch_all(&self.pool)
+		.await
+		.map_err(repo_err)
+	}
+
+	async fn scope_channels(&self, scope: &str) -> Result<Vec<NotificationChannel>, DomainError> {
+		super::scope_catalogs::current_channels(&self.pool, scope).await
+	}
+
+	async fn channel_switches(&self, subscriber_id: Uuid) -> Result<Vec<ChannelSwitchRow>, DomainError> {
+		sqlx::query_as::<_, ChannelSwitchRow>("SELECT scope, channel, enabled FROM notification_channel_switches WHERE subscriber_id = $1")
+			.bind(subscriber_id)
+			.fetch_all(&self.pool)
+			.await
+			.map_err(repo_err)
+	}
+
+	async fn set_channel_switch(&self, subscriber_id: Uuid, scope: &str, channel: &str, enabled: bool) -> Result<(), DomainError> {
+		sqlx::query(
+			"INSERT INTO notification_channel_switches (subscriber_id, scope, channel, enabled) VALUES ($1, $2, $3, $4) \
+			 ON CONFLICT (subscriber_id, scope, channel) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()",
+		)
+		.bind(subscriber_id)
+		.bind(scope)
+		.bind(channel)
+		.bind(enabled)
+		.execute(&self.pool)
+		.await
+		.map_err(repo_err)?;
+		Ok(())
+	}
 }
 
 #[async_trait]
@@ -676,6 +636,177 @@ impl NotificationDispatchRepository for PgNotifications {
 			.map_err(repo_err)?;
 		row.try_get::<i64, _>("n").map_err(repo_err)
 	}
+}
+
+/// One notification to one person, before any preference is read.
+pub(super) struct Emission<'a> {
+	pub user_id: Uuid,
+	pub topic: &'a str,
+	pub kind: &'a str,
+	pub title: &'a str,
+	pub body: &'a str,
+	pub link: &'a str,
+	pub dedupe_key: &'a str,
+	pub occurred_at: i64,
+	pub delivery: TopicDelivery,
+	pub untouched: Untouched,
+}
+
+/// What an account that neither follows an opt-in topic nor switched it off gets.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Untouched {
+	/// Nothing: a service emits for every user, and only followers asked.
+	Skipped,
+	/// The in-app copy and no mail: an operator chose this very person.
+	InApp,
+}
+
+/// The inbox row and the queued mail of one notification, in the caller's transaction:
+/// every preference is applied here and nowhere else.
+pub(super) async fn deliver(conn: &mut PgConnection, emission: &Emission<'_>) -> Result<EmitOutcome, DomainError> {
+	let &Emission {
+		user_id,
+		topic,
+		kind,
+		title,
+		body,
+		link,
+		dedupe_key,
+		occurred_at,
+		delivery,
+		untouched,
+	} = emission;
+	let required = delivery == TopicDelivery::Required;
+
+	let found = if required {
+		// A required notice goes to the address the account holds NOW: the subscriber
+		// row copies it only when something touches the row, and a legal notice must not
+		// go to an address the member has since replaced.
+		None
+	} else {
+		sqlx::query_as::<_, SubscriberRow>(
+			"SELECT id, user_id, email, email_verified, in_app_enabled, email_enabled, \
+			        (confirmed_at IS NOT NULL) AS confirmed, unsubscribe_token \
+			 FROM notification_subscribers WHERE user_id = $1",
+		)
+		.bind(user_id)
+		.fetch_optional(&mut *conn)
+		.await
+		.map_err(repo_err)?
+	};
+	let sub = match found {
+		Some(sub) => sub,
+		// Never touched their notification settings ⇒ no subscriber row ⇒ nothing to
+		// deliver. Not an error: emitters fire for every user, not just followers.
+		None if delivery == TopicDelivery::OptIn && untouched == Untouched::Skipped => return Ok(EmitOutcome::default()),
+		// A default or required topic, or an operator's send, reaches them anyway; the row is made (or brought
+		// up to date) as `record` does it.
+		None => {
+			let account: Option<(Option<String>, bool)> = sqlx::query_as("SELECT email, email_verified FROM users WHERE id = $1")
+				.bind(user_id)
+				.fetch_optional(&mut *conn)
+				.await
+				.map_err(repo_err)?;
+			let Some((email, verified)) = account else {
+				return Ok(EmitOutcome::default());
+			};
+			upsert_subscriber(&mut *conn, user_id, email.as_deref().unwrap_or_default(), verified).await?
+		}
+	};
+
+	let topic_email = if required {
+		// No subscription or opt-out row is read: they stay as the member left them, and
+		// count again if a later catalog makes the topic ordinary.
+		true
+	} else {
+		let (followed_email, opted_out): (Option<bool>, bool) = sqlx::query_as(
+			"SELECT (SELECT email_enabled FROM notification_subscriptions WHERE subscriber_id = $1 AND topic = $2), \
+			        EXISTS (SELECT 1 FROM notification_topic_optouts WHERE subscriber_id = $1 AND topic = $2)",
+		)
+		.bind(sub.id)
+		.bind(topic)
+		.fetch_one(&mut *conn)
+		.await
+		.map_err(repo_err)?;
+		match followed_email {
+			Some(email_enabled) => email_enabled,
+			// Followed by default, with its mail copy on as a fresh follow has it.
+			None if delivery == TopicDelivery::ByDefault && !opted_out => true,
+			// Never asked for mail on it, so the in-app copy alone.
+			None if untouched == Untouched::InApp && !opted_out => false,
+			None => return Ok(EmitOutcome::default()),
+		}
+	};
+
+	// The durable record is written regardless of channel state — see the module
+	// header. `DO NOTHING` is what makes a retried emit idempotent.
+	let inserted = sqlx::query(
+		"INSERT INTO notifications (subscriber_id, topic, kind, title, body, link, dedupe_key, occurred_at) \
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (subscriber_id, dedupe_key) DO NOTHING RETURNING id",
+	)
+	.bind(sub.id)
+	.bind(topic)
+	.bind(kind)
+	.bind(title)
+	.bind(body)
+	.bind(link)
+	.bind(dedupe_key)
+	.bind(occurred_at)
+	.fetch_optional(&mut *conn)
+	.await
+	.map_err(repo_err)?;
+
+	let Some(row) = inserted else {
+		return Ok(EmitOutcome {
+			deduped: true,
+			..Default::default()
+		});
+	};
+	let notification_id: Uuid = row.try_get("id").map_err(repo_err)?;
+
+	// The product's own switches, beside the account's. A built-in or `bank:` topic belongs
+	// to no product.
+	let (product_in_app, product_email): (bool, bool) = match product_of(topic) {
+		Some(scope) => sqlx::query_as(
+			"SELECT COALESCE(bool_and(enabled) FILTER (WHERE channel = $3), TRUE), COALESCE(bool_and(enabled) FILTER (WHERE channel = $4), TRUE) \
+			 FROM notification_channel_switches WHERE subscriber_id = $1 AND scope = $2",
+		)
+		.bind(sub.id)
+		.bind(scope)
+		.bind(IN_APP_CHANNEL)
+		.bind(EMAIL_CHANNEL)
+		.fetch_one(&mut *conn)
+		.await
+		.map_err(repo_err)?,
+		None => (true, true),
+	};
+
+	// A required notice is read whatever the in-app switches say (`notification::readable`),
+	// and mailed whatever the email switches say — the money plane's fee notice reaches
+	// the mailbox on the same terms. What still has to hold for any mail: a confirmed
+	// opt-in and an address we are actually allowed to mail.
+	let in_app = (sub.in_app_enabled && product_in_app) || required;
+	let email = ((sub.email_enabled && product_email) || required) && topic_email && sub.confirmed && sub.email_verified && !sub.email.is_empty();
+
+	if email {
+		sqlx::query(
+			"INSERT INTO notification_deliveries (notification_id, subscriber_id, kind, recipient) \
+			 VALUES ($1, $2, 'notification', $3)",
+		)
+		.bind(notification_id)
+		.bind(sub.id)
+		.bind(&sub.email)
+		.execute(&mut *conn)
+		.await
+		.map_err(repo_err)?;
+	}
+
+	Ok(EmitOutcome {
+		notification_id: Some(notification_id),
+		in_app,
+		email,
+		deduped: false,
+	})
 }
 
 /// Follow `topic` or switch it off, in the caller's transaction. Switching off deletes the

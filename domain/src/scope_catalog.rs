@@ -325,6 +325,23 @@ pub(crate) fn plain_text(text: &str, max_bytes: usize, may_be_empty: bool) -> Re
 	if text.chars().any(char::is_control) {
 		return Err("carries a control character");
 	}
+	no_disguise(text)
+}
+
+/// The text of a message a person on staff writes to users: characters, not bytes, and a
+/// body may break lines. Otherwise [`plain_text`]'s rule: it is mailed under this plane's
+/// name, so it must not carry a link of its own or hide what it says.
+pub fn message_text(text: &str, max_chars: usize, line_breaks: bool) -> Result<(), &'static str> {
+	if text.chars().count() > max_chars {
+		return Err("is too long");
+	}
+	if text.chars().any(|c| c.is_control() && !(line_breaks && c == '\n')) {
+		return Err("carries a control character");
+	}
+	no_disguise(text)
+}
+
+fn no_disguise(text: &str) -> Result<(), &'static str> {
 	// Direction overrides and zero-width characters are not control characters, and they let
 	// one line read as another once rendered next to a name or an address.
 	if text
@@ -565,6 +582,19 @@ mod tests {
 			let mut kind = amount_kind();
 			kind.label = label.into();
 			assert!(catalog(vec![kind], vec![]).check("bank", &[]).is_err(), "{label:?}");
+		}
+	}
+
+	#[test]
+	fn a_staff_message_counts_characters_and_breaks_lines_only_in_a_body() {
+		assert_eq!(message_text(&"я".repeat(200), 200, false), Ok(()));
+		assert!(message_text(&"я".repeat(201), 200, false).is_err());
+		assert_eq!(message_text("one\ntwo", 200, true), Ok(()));
+		for bad in ["one\ntwo", "tab\there", "a\u{202e}b", "https://evil.example", "WWW.evil.example"] {
+			assert!(message_text(bad, 200, false).is_err(), "{bad:?}");
+		}
+		for bad in ["one\r\ntwo", "a\u{200b}b", "see https://evil.example"] {
+			assert!(message_text(bad, 200, true).is_err(), "{bad:?}");
 		}
 	}
 

@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use domain::{
 	error::DomainError,
-	scope_catalog::{NotificationTopic, ScopeCatalog},
+	scope_catalog::{NotificationChannel, NotificationTopic, ScopeCatalog},
 };
 use sqlx::{PgExecutor, PgPool};
 
@@ -39,6 +39,16 @@ pub(crate) async fn current_topics<'e>(executor: impl PgExecutor<'e>) -> Result<
 		topics.extend(parse(catalog)?.notification_topics);
 	}
 	Ok(topics)
+}
+
+/// The extra channels one namespace's catalog in force declares.
+pub(crate) async fn current_channels<'e>(executor: impl PgExecutor<'e>, namespace: &str) -> Result<Vec<NotificationChannel>, DomainError> {
+	let catalog: Option<serde_json::Value> = sqlx::query_scalar("SELECT catalog FROM scope_catalogs WHERE namespace = $1 ORDER BY version DESC LIMIT 1")
+		.bind(namespace)
+		.fetch_optional(executor)
+		.await
+		.map_err(repo_err)?;
+	Ok(catalog.map(parse).transpose()?.map(|c| c.notification_channels).unwrap_or_default())
 }
 
 /// The approval kinds of every namespace's catalog in force: what a scope policy's

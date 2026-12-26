@@ -33,7 +33,8 @@ use domain::{
 	authz::Role,
 	error::DomainError,
 	iam::{Catalog, Target},
-	scope_catalog::{ApprovalKind, ApprovalLevel, NotificationTopic, ScopeCatalog, TopicDelivery},
+	scope_catalog::{ApprovalKind, ApprovalLevel, NotificationChannel, NotificationTopic, ScopeCatalog, TopicDelivery},
+	scopes::ScopeState,
 	users::{Email, ProfileFields, User, UserId, Username},
 };
 use ev::accounts_server::{Held, Kept, Sealed};
@@ -43,7 +44,8 @@ use crate::{
 	genesis::{GenesisOutcome, GenesisSubject},
 	infrastructure::{
 		governance::OwnerRow,
-		notifications::{DeliveryJob, EmitOutcome, NotificationRow, SubscriberRow, SubscriptionRow},
+		notification_sends::{NewSend, SendOutcome, StoredSend},
+		notifications::{ChannelSwitchRow, DeliveryJob, EmitOutcome, NotificationRow, ProductRow, SubscriberRow, SubscriptionRow},
 		platform::{FeatureFlagRow, PlatformConfigRow},
 		users::{AdminAction, AdminUserRow, AuthzRecord, Reinstatement},
 	},
@@ -669,8 +671,9 @@ pub trait NotificationRepository: Send + Sync {
 	/// Idempotent on `(subscriber, dedupe_key)`. [`TopicDelivery::ByDefault`] follows the
 	/// topic for an account that never touched it (no subscription, no opt-out), creating
 	/// its subscriber row if need be. [`TopicDelivery::Required`] reaches the account
-	/// whatever it chose: in-app, and by mail to its current verified address with both
-	/// switches and any opt-out ignored.
+	/// whatever it chose: in-app, and by mail to its current verified address with every
+	/// switch and any opt-out ignored. On a scope's topic a channel goes out only when both
+	/// the account's switch and the product's are on.
 	#[allow(clippy::too_many_arguments)]
 	async fn emit(
 		&self,
@@ -741,6 +744,37 @@ pub trait NotificationRepository: Send + Sync {
 
 	/// The notification topics of every scope catalog in force, beside this plane's own
 	/// built-ins (`notification::TOPICS`).
+	async fn scope_topics(&self) -> Result<Vec<NotificationTopic>, DomainError>;
+
+	/// The scopes `user_id` is an ACTIVE member of, by id, a CLOSED one left out: the
+	/// products whose settings the user has.
+	async fn products_of(&self, user_id: Uuid) -> Result<Vec<ProductRow>, DomainError>;
+
+	/// The channels `scope`'s catalog in force declares beside `in_app` and `email`.
+	async fn scope_channels(&self, scope: &str) -> Result<Vec<NotificationChannel>, DomainError>;
+
+	/// Every per-product channel switch the subscriber ever touched.
+	async fn channel_switches(&self, subscriber_id: Uuid) -> Result<Vec<ChannelSwitchRow>, DomainError>;
+
+	async fn set_channel_switch(&self, subscriber_id: Uuid, scope: &str, channel: &str, enabled: bool) -> Result<(), DomainError>;
+}
+
+/// Port for an operator's send. Split from [`NotificationRepository`] because only the one
+/// use case behind `concierge:notifications:send` may reach many people at once.
+#[async_trait]
+pub trait NotificationSendRepository: Send + Sync {
+	/// The send `sender` already made under `idempotency_key`.
+	async fn stored(&self, sender: Uuid, idempotency_key: &str) -> Result<Option<StoredSend>, DomainError>;
+
+	/// Deliver to the whole audience and record the send, in one transaction; every outcome
+	/// but `Sent` writes nothing. Sends are serialised across the plane, so the limits and
+	/// the idempotency key are decided from what is committed.
+	async fn send(&self, send: &NewSend) -> Result<SendOutcome, DomainError>;
+
+	/// `None` for a scope nobody registered.
+	async fn scope_state(&self, scope: &str) -> Result<Option<ScopeState>, DomainError>;
+
+	/// The topics the scope catalogs in force publish.
 	async fn scope_topics(&self) -> Result<Vec<NotificationTopic>, DomainError>;
 }
 
@@ -1762,10 +1796,12 @@ pub struct StartGate {
 
 /// The topics one inbox read covers, as `notification::InboxView` resolves them. A topic
 /// counts when it is one of `keys` or its namespace — the part before the first `:` — is
-/// one of `namespaces`, and it is none of `except`.
+/// one of `namespaces`, and it is none of `except`. `AllBut` is every topic outside
+/// `namespaces`, and `keys` even inside them.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InboxTopics {
 	Every,
+	AllBut { namespaces: Vec<String>, keys: Vec<String> },
 	Within { keys: Vec<String>, namespaces: Vec<String>, except: Vec<String> },
 }
 

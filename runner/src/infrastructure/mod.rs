@@ -38,6 +38,7 @@ pub mod email;
 pub mod governance;
 pub mod grants;
 pub mod kyc;
+pub mod notification_sends;
 pub mod notifications;
 pub mod people;
 pub mod platform;
